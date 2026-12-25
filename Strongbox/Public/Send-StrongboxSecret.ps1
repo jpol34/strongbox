@@ -54,6 +54,7 @@ function Send-StrongboxRailwayItem {
 
 # What the host runs as: sh -c '<this>' strongbox '<path>' <byte count>. It holds no single quote, so that every login
 # shell passes it on unchanged. The new file is made beside the old one, so that mv is one rename.
+# Each check is written '[ good ] || fail', because a test that ends in an error counts as false.
 $script:StrongboxReceiveScript = @'
 umask 077;
 cd || exit 1;
@@ -64,14 +65,17 @@ trap clean EXIT;
 trap "exit 1" HUP INT PIPE TERM;
 mkdir -p "$folder" || exit 1;
 for old in "$folder/.$name.strongbox."??????; do
-  if [ -d "$old" ]; then rm -f "$old/new"; rmdir "$old"; fi;
+  [ -d "$old" ] || continue;
+  rm -f "$old/new" || fail "What an earlier send left could not be removed, so the old file was kept.";
+  rmdir "$old";
 done;
-if [ -d "$file" ]; then fail "The path is a folder on the host."; fi;
-new=$(mktemp -d "$folder/.$name.strongbox.XXXXXX") || exit 1;
+[ ! -d "$file" ] || fail "The path is a folder on the host.";
+new=$(mktemp -d "$folder/.$name.strongbox.XXXXXX") && [ -d "$new" ] || fail "The temporary folder could not be made.";
 : > "$new/new" && chmod 600 "$new/new" && cat > "$new/new" || fail "The new file could not be written.";
-if [ "$(wc -c < "$new/new")" -ne "$2" ]; then fail "The input was incomplete, so the old file was kept."; fi;
-sync "$new/new" 2>/dev/null || sync;
-mv -f "$new/new" "$file" || fail "The new file could not be moved into place."
+[ "$(wc -c < "$new/new")" -eq "$2" ] || fail "The input was incomplete, so the old file was kept.";
+sync "$new/new" || fail "The new file could not be saved to disk, so the old one was kept.";
+mv -f "$new/new" "$file" || fail "The new file could not be moved into place.";
+sync "$folder" || fail "The new file is in place, but that could not be saved to disk."
 '@ -split '\r?\n\s*' -join ' '
 
 function Send-StrongboxSshItem {

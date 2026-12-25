@@ -15,6 +15,7 @@ BeforeAll {
     # is dash, as on the Pi, and STUB_SHIMS holds programs it finds first. STUB_LINK changes this:
     #   offline  nothing runs
     #   cut      half of the input arrives, and then its end, while the remote shell runs on
+    #   long     one byte more than the input arrives
     #   lost     everything arrives and runs, but the connection ends before the exit code is back
     $source = Join-Path $TestDrive 'stub.cs'
     Set-Content -LiteralPath $source -Value @'
@@ -60,6 +61,7 @@ static class Stub {
         using (var shell = System.Diagnostics.Process.Start(start)) {
             try {
                 shell.StandardInput.BaseStream.Write(input, 0, link == "cut" ? input.Length / 2 : input.Length);
+                if (link == "long") { shell.StandardInput.BaseStream.WriteByte(10); }
                 shell.StandardInput.Close();
             } catch (IOException) { }
             shell.WaitForExit();
@@ -92,6 +94,8 @@ static class Stub {
                     "exec /usr/bin/$name `"`$@`""
                     '') -join "`n"))
     }
+    # Git's sync cannot save a single file on Windows, so this one saves everything.
+    [IO.File]::WriteAllText((Join-Path $shims 'sync'), "#!/usr/bin/dash`nexec /usr/bin/sync`n")
 
     function New-Folder { (New-Item -ItemType Directory -Path (Join-Path $TestDrive ([guid]::NewGuid().ToString('N')))).FullName }
     function Save([string] $Name, [string] $Value) {
@@ -386,6 +390,12 @@ Describe 'Sending to a host over ssh' {
         function Set-Listed([string[]] $Listed, [hashtable] $More = @{}) {
             Set-ProjectFile $declared @() -Pi (@{ path = '.config/strongbox/example.env'; secrets = @($Listed) } + $More)
         }
+        # Puts a stand-in for one of the host's programs before the real one, for this test only.
+        function Set-HostProgram([string] $Name, [string] $Body) {
+            $env:STUB_SHIMS = New-Folder
+            Copy-Item -Path (Join-Path $shims '*') -Destination $env:STUB_SHIMS
+            [IO.File]::WriteAllText((Join-Path $env:STUB_SHIMS $Name), "#!/usr/bin/dash`n$Body`n")
+        }
         function Get-PiFiles { @(Get-ChildItem -LiteralPath $env:STUB_PI -Recurse -File -Force | ForEach-Object { [IO.Path]::GetRelativePath($env:STUB_PI, $_.FullName).Replace('\', '/') } | Sort-Object) }
         Set-Listed 'FIRST', 'SECOND'
     }
@@ -444,6 +454,47 @@ Describe 'Sending to a host over ssh' {
         $env:STUB_LINK = $null
         $null = Send-StrongboxSecret -Target pi
         Get-States | Should -BeExactly 'first=current; second=current'
+    }
+
+    It 'keeps the old file and never says sent when <Case>' -ForEach @(
+        @{ Case = 'the bytes of a cut-off input cannot be counted'; Link = 'cut'; Program = 'wc'; Body = 'exit 1'; Says = 'incomplete' }
+        @{ Case = 'the count of a cut-off input is empty'; Link = 'cut'; Program = 'wc'; Body = 'exit 0'; Says = 'incomplete' }
+        @{ Case = 'more arrives than was announced'; Link = 'long'; Says = 'incomplete' }
+        @{ Case = 'no temporary folder is named'; Program = 'mktemp'; Body = 'exit 0'; Says = 'temporary folder' }
+        @{ Case = 'the new file cannot be saved to disk'; Program = 'sync'; Body = '[ ! -f "$1" ]'; Says = 'saved to disk' }
+        @{ Case = 'the new file cannot be moved'; Program = 'mv'; Body = 'exit 1'; Says = 'moved into place' }
+    ) {
+        $null = Send-StrongboxSecret -Target pi
+        $old = [IO.File]::ReadAllText($sentFile)
+        Save 'first' 'made-up-8'
+        $env:STUB_LINK = $Link
+        if ($Program) { Set-HostProgram $Program $Body }
+        $failure = Get-ThrownError { Send-StrongboxSecret -Target pi }
+        $failure.FullyQualifiedErrorId | Should -Match '^StrongboxSendFailed(,|$)'
+        $failure.Exception.Message | Should -Match "(?s)exit code 1\..*$Says"
+        [IO.File]::ReadAllText($sentFile) | Should -BeExactly $old
+        @(Get-ChildItem -LiteralPath (Split-Path $sentFile) -Force).Name | Should -BeExactly 'example.env'
+        Get-States | Should -BeExactly 'first=may hold; first=out of date; second=may hold'
+    }
+
+    It 'says may hold when the move cannot be saved to disk' {
+        Set-HostProgram 'sync' '[ ! -d "$1" ]'
+        (Get-ThrownError { Send-StrongboxSecret -Target pi }).Exception.Message | Should -Match 'exit code 1\..*is in place'
+        Get-PiFiles | Should -BeExactly '.config/strongbox/example.env'
+        Get-States | Should -BeExactly 'first=may hold; second=may hold'
+    }
+
+    It 'keeps the old file when what a killed send left cannot be removed' {
+        $null = Send-StrongboxSecret -Target pi
+        $old = [IO.File]::ReadAllText($sentFile)
+        $left = Join-Path (Split-Path $sentFile) '.example.env.strongbox.abc123'
+        $null = [IO.Directory]::CreateDirectory($left)
+        [IO.File]::WriteAllText((Join-Path $left 'new'), 'half')
+        Save 'first' 'made-up-8'
+        Set-HostProgram 'rm' 'exit 1'
+        (Get-ThrownError { Send-StrongboxSecret -Target pi }).Exception.Message | Should -Match 'exit code 1\..*earlier send'
+        [IO.File]::ReadAllText($sentFile) | Should -BeExactly $old
+        Get-States | Should -BeExactly 'first=may hold; first=out of date; second=may hold'
     }
 
     It 'leaves the old file untouched when the host cannot be reached, and gives the reason' {
