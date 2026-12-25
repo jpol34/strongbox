@@ -76,7 +76,7 @@ function New-StrongboxProgramStart {
 
 function Invoke-StrongboxMaskedProgram {
     # Starts the program, copies its output to this process's stdout and stderr with the pieces masked, and returns its exit code.
-    param([Parameter(Mandatory)][Diagnostics.ProcessStartInfo] $Start, [Parameter(Mandatory)][AllowEmptyCollection()][object[]] $Pieces)
+    param([Parameter(Mandatory)][Diagnostics.ProcessStartInfo] $Start, [Parameter(Mandatory)][object] $Mask)
     $latin = [Text.Encoding]::Latin1
     $process = [Diagnostics.Process]::new()
     $process.StartInfo = $Start
@@ -96,7 +96,7 @@ function Invoke-StrongboxMaskedProgram {
             if ([Threading.Tasks.Task]::WaitAny([Threading.Tasks.Task[]]@($open.Read), 100) -lt 0) { continue }
             foreach ($stream in @($open | Where-Object { $_.Read.IsCompleted })) {
                 $count = $stream.Read.GetAwaiter().GetResult()
-                $shown = Hide-StrongboxValue -Pieces $Pieces -State $stream.State -Text $latin.GetString($stream.Buffer, 0, $count) -Final:($count -eq 0)
+                $shown = Hide-StrongboxValue -Mask $Mask -State $stream.State -Text $latin.GetString($stream.Buffer, 0, $count) -Final:($count -eq 0)
                 if ($shown) {
                     $bytes = $latin.GetBytes($shown)
                     $stream.To.Write($bytes, 0, $bytes.Length)
@@ -122,9 +122,11 @@ function Invoke-StrongboxRun {
         The program shares this process's stdin. The call lasts until the program and everything that holds its output have ended.
 
         Nothing is started when a secret is absent, unless it is marked optional: that one is left out and named on stderr.
-        Values under four characters are not masked, and are named there too.
+        Values under four characters are not masked, and are named there too, as are values whose lines are all that short.
         A line that short in a longer value is masked only as part of the whole value. A program that writes a value in another
-        form, such as base64 or JSON with escaped quotes, shows it.
+        form, such as base64 or JSON with escaped quotes, shows it. So does one that cuts a value short, as a formatted table
+        does with a long column: the part it prints is not masked.
+        Output that ends, without a line end, in four or more characters that start a value is masked there, whatever they are.
     .PARAMETER Target
         A target of strongbox.json, whose secrets are the only ones given. One of kind run is recorded: see Get-StrongboxSentList.
         Without it the program gets every secret of the file that has a variable name.
@@ -194,7 +196,7 @@ function Invoke-StrongboxRun {
             Save-StrongboxSent @sent -State may-hold
         }
         try {
-            $code = Invoke-StrongboxMaskedProgram -Start $start -Pieces $mask.Pieces
+            $code = Invoke-StrongboxMaskedProgram -Start $start -Mask $mask
         } catch {
             # Windows refused the program, so the target received nothing. The send lock keeps other writers of this file away.
             if ($recorded -and $_.FullyQualifiedErrorId -like 'StrongboxRunFailed*') {

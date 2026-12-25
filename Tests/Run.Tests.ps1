@@ -44,6 +44,9 @@ static class Stub {
             case "large":
                 for (int i = 0; i < 20000; i++) { Write("line " + i + " " + (i % 100 == 0 ? Env(args[1]) : "plain") + "\n"); }
                 return 0;
+            case "file":
+                using (var file = File.OpenRead(args[1])) { file.CopyTo(output, 4096); }
+                return 0;
             case "stdin":
                 Console.OpenStandardInput().CopyTo(output);
                 return 0;
@@ -71,6 +74,22 @@ static class Stub {
     Set-Content -LiteralPath (Join-Path $tools 'notes.txt') -Value 'text'
     $script:gitFolder = Split-Path (Get-Command git -CommandType Application | Select-Object -First 1).Source
 
+    # A made-up key of 52 lines, nine one-line values, and ordinary output with ruled lines, as test runners print.
+    function New-KeyText {
+        $random = [Random]::new(7)
+        $letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+        $body = foreach ($line in 1..50) { -join $(foreach ($i in 1..64) { $letters[$random.Next(64)] }) }
+        (@('-----BEGIN MADE-UP KEY-----') + $body + '-----END MADE-UP KEY-----') -join "`n"
+    }
+    function New-ValueSet {
+        $values = [ordered]@{ KEY = New-KeyText }
+        foreach ($i in 1..9) { $values["V$i"] = "made-up-value-$i-$('x' * $i)" }
+        $values
+    }
+    function New-OrdinaryText([int] $Length) {
+        $block = (@(foreach ($i in 1..12) { "[+] step $i of the build ended in $($i * 37) ms - no errors" }) + ('-' * 70) -join "`n") + "`n"
+        ($block * [Math]::Ceiling($Length / $block.Length)).Substring(0, $Length)
+    }
     function New-Folder { (New-Item -ItemType Directory -Path (Join-Path $TestDrive ([guid]::NewGuid().ToString('N')))).FullName }
     function Save([string] $Name, [string] $Value) {
         InModuleScope Strongbox -Parameters @{ N = $Name; V = $Value } { Save-StrongboxRecord -Name $N -Value $V }
@@ -159,8 +178,8 @@ Describe 'Masking' {
             $shown = InModuleScope Strongbox -Parameters @{ S = $Secrets; C = $Chunks } {
                 $mask = New-StrongboxMask @($S.Keys | ForEach-Object { [pscustomobject]@{ Name = $_; Value = $S[$_] } })
                 $state = New-StrongboxMaskState
-                $text = foreach ($chunk in $C) { Hide-StrongboxValue -Pieces $mask.Pieces -State $state -Text ([Text.Encoding]::Latin1.GetString($chunk)) }
-                (@($text) -join '') + (Hide-StrongboxValue -Pieces $mask.Pieces -State $state -Text '' -Final)
+                $text = foreach ($chunk in $C) { Hide-StrongboxValue -Mask $mask -State $state -Text ([Text.Encoding]::Latin1.GetString($chunk)) }
+                (@($text) -join '') + (Hide-StrongboxValue -Mask $mask -State $state -Text '' -Final)
             }
             $Encoding.GetString([Text.Encoding]::Latin1.GetBytes($shown))
         }
@@ -229,11 +248,112 @@ Describe 'Masking' {
         Assert-Hidden ([ordered]@{ A = 'abc'; C = 'abcd' }) 'abc abcd' 'abc [strongbox:C]'
     }
 
+    It 'names a value of several lines when no line is long enough to hide alone' {
+        $short = InModuleScope Strongbox {
+            (New-StrongboxMask @([pscustomobject]@{ Name = 'A'; Value = "abc`ndef`r`n ghi " }, [pscustomobject]@{ Name = 'B'; Value = "ab`nlong enough" })).Short
+        }
+        $short | Should -BeExactly @('A')
+        Assert-Hidden @{ A = "abc`ndef" } "abc`ndef abc" '[strongbox:A] abc'
+    }
+
+    It 'shows the same as a plain search of the whole output, for generated values, output and splits' {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+public static class PlainMask {
+    // Tries every piece at every place. A piece cut off by the end counts at its longest start only.
+    public static string Hide(string text, string[] pieces, string[] masks, int[] starts) {
+        var shown = new StringBuilder();
+        var cutOff = new bool[pieces.Length];
+        string mask = null;
+        int end = 0;
+        for (int at = 0; at < text.Length; at++) {
+            int best = 0, left = text.Length - at;
+            string bestMask = null;
+            for (int i = 0; i < pieces.Length; i++) {
+                int length = 0;
+                if (left >= pieces[i].Length) {
+                    if (string.CompareOrdinal(text, at, pieces[i], 0, pieces[i].Length) == 0) { length = pieces[i].Length; }
+                } else if (!cutOff[i] && string.CompareOrdinal(text, at, pieces[i], 0, left) == 0) {
+                    cutOff[i] = true;
+                    if (left >= starts[i]) { length = left; }
+                }
+                if (length > best) { best = length; bestMask = masks[i]; }
+            }
+            if (at >= end) { mask = null; }
+            if (at + best > end) {
+                if (mask != bestMask) { mask = bestMask; shown.Append(mask); }
+                end = at + best;
+            }
+            if (at >= end) { shown.Append(text[at]); }
+        }
+        return shown.ToString();
+    }
+}
+'@
+        $random = [Random]::new(20261225)
+        $differing = foreach ($round in 1..300) {
+            # Few letters and long repeats make overlaps, false starts and values that share a start.
+            $letters = @('ab', "a-`n", "ab-`r`n", 'a', "-ABCDEFGH`n")[$random.Next(5)]
+            $values = [Collections.Generic.List[string]]::new()
+            foreach ($i in 0..$random.Next(3)) {
+                $value = ''
+                if ($values.Count -and $random.Next(2)) { $value = $values[0].Substring(0, $random.Next($values[0].Length)) }
+                foreach ($j in 0..$random.Next(6)) { $value += [string]$letters[$random.Next($letters.Length)] * $random.Next(1, @(3, 45)[$random.Next(2)]) }
+                $values.Add($value)
+            }
+            $text = ''
+            foreach ($i in 0..$random.Next(8)) {
+                $value = $values[$random.Next($values.Count)]
+                $from = $random.Next(3) ? 0 : $random.Next($value.Length)
+                $text += $value.Substring($from, $random.Next(2) ? $value.Length - $from : $random.Next($value.Length - $from + 1))
+                if (-not $random.Next(3)) { $text += @('x', "`n", 'a', '--')[$random.Next(4)] }
+            }
+            # A program may write UTF-16, where a split can fall inside a character.
+            if (-not $random.Next(4)) { $text = [Text.Encoding]::Latin1.GetString([Text.Encoding]::Unicode.GetBytes($text)) }
+            $cuts = @(foreach ($i in 0..$random.Next(6)) { $random.Next($text.Length + 1) }) + 0 + $text.Length | Sort-Object
+            $same = InModuleScope Strongbox -Parameters @{ V = $values; T = $text; C = $cuts } {
+                $number = 0
+                $mask = New-StrongboxMask @($V | ForEach-Object { [pscustomobject]@{ Name = "N$(($number++))"; Value = $_ } })
+                $expected = [PlainMask]::Hide($T, [string[]]@($mask.Pieces.Text), [string[]]@($mask.Pieces.Mask), [int[]]@($mask.Pieces.Start))
+                $state = New-StrongboxMaskState
+                $split = for ($i = 1; $i -lt $C.Count; $i++) { Hide-StrongboxValue -Mask $mask -State $state -Text $T.Substring($C[$i - 1], $C[$i] - $C[$i - 1]) }
+                $split = (@($split) -join '') + (Hide-StrongboxValue -Mask $mask -State $state -Text '' -Final)
+                $whole = Hide-StrongboxValue -Mask $mask -State (New-StrongboxMaskState) -Text $T -Final
+                $split -ceq $expected -and $whole -ceq $expected
+            }
+            if (-not $same) { $round }
+        }
+        $differing | Should -BeNullOrEmpty
+    }
+
+    It 'keeps up with <Case> while it looks for a key of many lines' -ForEach @(
+        @{ Case = '1 MB of ordinary output'; Dashes = $false; Length = 1MB }
+        @{ Case = '100 KB of dashes'; Dashes = $true; Length = 100KB }
+    ) {
+        $text = $Dashes ? '-' * $Length : (New-OrdinaryText $Length)
+        $result = InModuleScope Strongbox -Parameters @{ S = New-ValueSet; T = $text } {
+            $mask = New-StrongboxMask @($S.Keys | ForEach-Object { [pscustomobject]@{ Name = $_; Value = $S[$_] } })
+            $state = New-StrongboxMaskState
+            $watch = [Diagnostics.Stopwatch]::StartNew()
+            # 4 KB is what a pipe hands over at a time. About a second is enough; the limit leaves room for a busy machine.
+            $shown = for ($at = 0; $at -lt $T.Length -and $watch.Elapsed.TotalSeconds -lt 20; $at += 4096) {
+                Hide-StrongboxValue -Mask $mask -State $state -Text $T.Substring($at, [Math]::Min(4096, $T.Length - $at))
+            }
+            $shown = (@($shown) -join '') + (Hide-StrongboxValue -Mask $mask -State $state -Text '' -Final)
+            [pscustomobject]@{ Shown = $shown; Seconds = $watch.Elapsed.TotalSeconds }
+        }
+        $result.Seconds | Should -BeLessThan 20
+        # The end of the dashes is where a key's first line could start.
+        $expected = $Dashes ? $text.Substring(5) + '[strongbox:KEY]' : $text
+        $result.Shown -ceq $expected | Should -BeTrue
+    }
+
     It 'holds back less than a value''s length of an endless repeat' {
         $held = InModuleScope Strongbox {
             $mask = New-StrongboxMask @([pscustomobject]@{ Name = 'A'; Value = 'aaaa' })
             $state = New-StrongboxMaskState
-            foreach ($i in 1..50) { $null = Hide-StrongboxValue -Pieces $mask.Pieces -State $state -Text ('a' * 100) }
+            foreach ($i in 1..50) { $null = Hide-StrongboxValue -Mask $mask -State $state -Text ('a' * 100) }
             $state.Held.Length
         }
         $held | Should -BeLessThan 4
@@ -288,6 +408,17 @@ Describe 'Running a program' {
         $expected = @(foreach ($i in 0..19999) { "line $i $($i % 100 -eq 0 ? '[strongbox:first]' : 'plain')`n" }) -join ''
         $result.Out -ceq $expected | Should -BeTrue
         $result.Err -ceq $expected | Should -BeTrue
+    }
+
+    It 'hides a key of many lines in a large output' {
+        $values = New-ValueSet
+        foreach ($name in $values.Keys) { Save $name $values[$name] }
+        Set-ProjectFile @($values.Keys | ForEach-Object { @{ name = $_; env = $_ } })
+        $path = Join-Path $TestDrive 'large.txt'
+        $plain = New-OrdinaryText 512KB
+        [IO.File]::WriteAllText($path, "$plain$($values.KEY)`n$plain$($values.V3)`n")
+        $result = Invoke-Run "-Command stub, file, '$path'"
+        $result.Out -ceq "$plain[strongbox:KEY]`n$plain[strongbox:V3]`n" | Should -BeTrue
     }
 
     It 'shows output while the program still runs' {
