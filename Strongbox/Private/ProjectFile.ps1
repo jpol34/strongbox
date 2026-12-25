@@ -1,13 +1,39 @@
-$script:StrongboxTargetFields = @{
+$script:StrongboxTargetFields = [ordered]@{
     railway = @('project', 'environment', 'service')
     ssh     = @('host', 'path')
     run     = @()
+}
+
+function ConvertFrom-StrongboxJsonString {
+    <#
+    .SYNOPSIS
+        Returns the text of a quoted JSON string, or null when it holds half of a Unicode surrogate pair.
+    #>
+    param([string]$Raw)
+
+    # .NET throws on such a half and its message can quote the text, which would stay in $Error.
+    $wholeEscape = '\\(?:u(?!d[89a-f])[0-9a-f]{4}|ud[89ab][0-9a-f]{2}\\ud[c-f][0-9a-f]{2}|[^u])'
+    if (($Raw -replace $wholeEscape).Contains('\')) { return $null }
+    return [System.Text.Json.JsonSerializer]::Deserialize($Raw, [string])
+}
+
+function Get-StrongboxJsonKey {
+    <#
+    .SYNOPSIS
+        Returns a property's key, or null when it holds half of a Unicode surrogate pair.
+    #>
+    param([System.Text.Json.JsonProperty]$Property)
+
+    # ToString gives the property as written in the file, starting at the key's opening quote.
+    return ConvertFrom-StrongboxJsonString ([regex]::Match($Property.ToString(), '^"(?:[^"\\]|\\.)*"').Value)
 }
 
 function Get-StrongboxJsonFields {
     <#
     .SYNOPSIS
         Returns a JSON object's fields by name, adding a problem for each unknown, repeated or missing key.
+    .DESCRIPTION
+        An unknown or repeated key is given by its position, because a secret may be pasted as a key.
     #>
     param(
         [System.Text.Json.JsonElement]$Element,
@@ -24,11 +50,16 @@ function Get-StrongboxJsonFields {
     }
 
     $prefix = $Place ? "$Place." : ''
+    $known = $Required + $Allowed
+    $position = 0
     foreach ($property in $Element.EnumerateObject()) {
-        if ($property.Name -cnotin ($Required + $Allowed)) {
-            $Problems.Add("$prefix$($property.Name): this key is not allowed here")
-        } elseif (-not $fields.TryAdd($property.Name, $property.Value)) {
-            $Problems.Add("$prefix$($property.Name): this key appears twice")
+        $keyPlace = "$($Place ? $Place : 'top level'), key $position"
+        $position++
+        $key = Get-StrongboxJsonKey $property
+        if ($key -cnotin $known) {
+            $Problems.Add("${keyPlace}: is not a key allowed here: $($known -join ', ')")
+        } elseif (-not $fields.TryAdd($key, $property.Value)) {
+            $Problems.Add("${keyPlace}: repeats an earlier key; each may appear once, and these are allowed here: $($known -join ', ')")
         }
     }
     foreach ($key in $Required) {
@@ -51,10 +82,10 @@ function Get-StrongboxJsonText {
 
     if (-not $Fields.ContainsKey($Key)) { return $null }
     if ($Fields[$Key].ValueKind -eq 'String') {
-        $text = $Fields[$Key].GetString()
+        $text = ConvertFrom-StrongboxJsonString $Fields[$Key].GetRawText()
         if (-not [string]::IsNullOrWhiteSpace($text)) { return $text }
     }
-    $Problems.Add("$Place.${Key}: must be text that is not blank")
+    $Problems.Add("$Place.${Key}: must be text that is not blank and has no broken Unicode escape")
     return $null
 }
 
@@ -64,8 +95,8 @@ function Read-StrongboxProjectFile {
         Reads and checks the strongbox.json at the root of the current repo.
     .DESCRIPTION
         Returns $null when there is no file. Any problem throws one error that lists every problem
-        with its place. The error never repeats what the file holds beside a key, because that may
-        be a pasted secret.
+        with its place. The error never repeats text from the file, keys and target names included,
+        because any of it may be a pasted secret.
     .PARAMETER Path
         A project file, or a folder whose repo is used instead of the current one.
     #>
@@ -143,17 +174,24 @@ function Read-StrongboxProjectFile {
                 $problems.Add('targets: must be an object')
             } else {
                 $ids = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+                $targetIndex = 0
                 foreach ($property in $root['targets'].EnumerateObject()) {
-                    $id = $property.Name
-                    $place = "targets.$id"
-                    if ([string]::IsNullOrWhiteSpace($id)) { $problems.Add("${place}: a target needs a name") }
-                    if (-not $ids.Add($id)) { $problems.Add("${place}: this target appears twice (case is ignored)") }
+                    $id = Get-StrongboxJsonKey $property
+                    $place = "targets[$targetIndex]"
+                    $targetIndex++
+                    if ([string]::IsNullOrWhiteSpace($id)) {
+                        $problems.Add("${place}: a target needs a name that is not blank and has no broken Unicode escape")
+                    } elseif (-not $ids.Add($id)) {
+                        $problems.Add("${place}: has the same name as an earlier target (case is ignored)")
+                    }
 
                     $kind = $null
-                    $kindElement = [System.Text.Json.JsonElement]::new()
-                    if ($property.Value.ValueKind -eq 'Object' -and $property.Value.TryGetProperty('kind', [ref]$kindElement) -and
-                        $kindElement.ValueKind -eq 'String' -and $kindElement.GetString() -cin $script:StrongboxTargetFields.Keys) {
-                        $kind = $kindElement.GetString()
+                    if ($property.Value.ValueKind -eq 'Object') {
+                        foreach ($field in $property.Value.EnumerateObject()) {
+                            if ((Get-StrongboxJsonKey $field) -cne 'kind') { continue }
+                            $text = $field.Value.ValueKind -eq 'String' ? (ConvertFrom-StrongboxJsonString $field.Value.GetRawText()) : $null
+                            $kind = $text -cin $script:StrongboxTargetFields.Keys ? $text : $null
+                        }
                     }
 
                     if ($kind) {
@@ -184,7 +222,7 @@ function Read-StrongboxProjectFile {
                             foreach ($element in $fields['secrets'].EnumerateArray()) {
                                 $entryPlace = "$place.secrets[$index]"
                                 $index++
-                                $variable = $element.ValueKind -eq 'String' ? $element.GetString() : $null
+                                $variable = $element.ValueKind -eq 'String' ? (ConvertFrom-StrongboxJsonString $element.GetRawText()) : $null
                                 if ($null -eq $variable -or $variable -cnotin $secrets.Env) {
                                     $problems.Add("${entryPlace}: is not the env of a declared secret")
                                 } elseif ($listed.Contains($variable)) {
@@ -207,7 +245,7 @@ function Read-StrongboxProjectFile {
     } finally {
         $document.Dispose()
     }
-    if ($problems.Count) { throw "$file has problems:`n  $($problems -join "`n  ")" }
+    if ($problems.Count) { throw "$file has problems (positions count from 0):`n  $($problems -join "`n  ")" }
 
     Push-Location -LiteralPath ([System.IO.Path]::GetDirectoryName($file))
     try { $project = Resolve-StrongboxProjectScope } finally { Pop-Location }

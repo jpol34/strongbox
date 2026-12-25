@@ -91,6 +91,11 @@ Describe 'Read-StrongboxProjectFile' {
             $file.Targets.Count | Should -Be 0
         }
 
+        It 'reads whole Unicode escapes and escaped backslashes in keys and text' {
+            $file = Read-From (New-TestRepo '{ "secrets": [{ "n\u0061me": "\ud83d\uDE00 \\ud800" }] }')
+            $file.Secrets[0].Name | Should -BeExactly "$([char]::ConvertFromUtf32(0x1F600)) \ud800"
+        }
+
         It 'reads a file that starts with a byte order mark' {
             $repo = New-TestRepo
             [System.IO.File]::WriteAllText((Join-Path $repo 'strongbox.json'), $example, [System.Text.UTF8Encoding]::new($true))
@@ -150,13 +155,13 @@ Describe 'Read-StrongboxProjectFile' {
     Context 'a bad file' {
         It 'refuses <Case> at <Place>' -ForEach @(
             @{ Case = 'a root that is a list'; Place = 'top level'; Json = '[]' }
-            @{ Case = 'an unknown top-level key'; Place = 'secret'; Json = '{ "secrets": [], "secret": [] }' }
+            @{ Case = 'an unknown top-level key'; Place = 'top level, key 1'; Json = '{ "secrets": [], "secret": [] }' }
             @{ Case = 'missing secrets'; Place = 'secrets'; Json = '{}' }
             @{ Case = 'secrets as an object'; Place = 'secrets'; Json = '{ "secrets": {} }' }
             @{ Case = 'a secret that is text'; Place = 'secrets[0]'; Json = '{ "secrets": ["PASTED"] }' }
-            @{ Case = 'a pasted value key'; Place = 'secrets[0].value'; Json = '{ "secrets": [{ "name": "A", "value": "PASTED" }] }' }
-            @{ Case = 'a key in the wrong case'; Place = 'secrets[0].Env'; Json = '{ "secrets": [{ "name": "A", "Env": "PASTED" }] }' }
-            @{ Case = 'a repeated key'; Place = 'secrets[0].name'; Json = '{ "secrets": [{ "name": "PASTED", "name": "A" }] }' }
+            @{ Case = 'a pasted value key'; Place = 'secrets[0], key 1'; Json = '{ "secrets": [{ "name": "A", "value": "PASTED" }] }' }
+            @{ Case = 'a key in the wrong case'; Place = 'secrets[0], key 1'; Json = '{ "secrets": [{ "name": "A", "Env": "PASTED" }] }' }
+            @{ Case = 'a repeated key'; Place = 'secrets[0], key 1'; Json = '{ "secrets": [{ "name": "PASTED", "name": "A" }] }' }
             @{ Case = 'a missing name'; Place = 'secrets[0].name'; Json = '{ "secrets": [{ "env": "A" }] }' }
             @{ Case = 'a blank name'; Place = 'secrets[0].name'; Json = '{ "secrets": [{ "name": " " }] }' }
             @{ Case = 'an env that is no variable name'; Place = 'secrets[0].env'; Json = '{ "secrets": [{ "name": "A", "env": "PASTED-1" }] }' }
@@ -166,18 +171,18 @@ Describe 'Read-StrongboxProjectFile' {
             @{ Case = 'a duplicate env'; Place = 'secrets[1].env'; Json = '{ "secrets": [{ "name": "a-b", "env": "PASTED" }, { "name": "c-d", "env": "PASTED" }] }' }
             @{ Case = 'an env that repeats a defaulted one in another case'; Place = 'secrets[1].env'; Json = '{ "secrets": [{ "name": "PASTED" }, { "name": "c-d", "env": "pasted" }] }' }
             @{ Case = 'targets as a list'; Place = 'targets'; Json = '{ "secrets": [], "targets": [] }' }
-            @{ Case = 'a target that is text'; Place = 'targets.t'; Json = '{ "secrets": [], "targets": { "t": "PASTED" } }' }
-            @{ Case = 'target ids that differ only in case'; Place = 'targets.T'; Json = '{ "secrets": [], "targets": { "t": { "kind": "run", "secrets": [] }, "T": { "kind": "run", "secrets": [] } } }' }
-            @{ Case = 'an unknown kind'; Place = 'targets.t.kind'; Json = '{ "secrets": [], "targets": { "t": { "kind": "PASTED", "secrets": [] } } }' }
-            @{ Case = 'a missing kind'; Place = 'targets.t.kind'; Json = '{ "secrets": [], "targets": { "t": { "secrets": [] } } }' }
-            @{ Case = 'a target without secrets'; Place = 'targets.t.secrets'; Json = '{ "secrets": [], "targets": { "t": { "kind": "run" } } }' }
-            @{ Case = 'an unknown target key'; Place = 'targets.t.value'; Json = '{ "secrets": [], "targets": { "t": { "kind": "run", "secrets": [], "value": "PASTED" } } }' }
-            @{ Case = 'a key of another kind'; Place = 'targets.t.host'; Json = '{ "secrets": [], "targets": { "t": { "kind": "run", "secrets": [], "host": "PASTED" } } }' }
-            @{ Case = 'a railway target without a service'; Place = 'targets.t.service'; Json = '{ "secrets": [], "targets": { "t": { "kind": "railway", "project": "p", "environment": "e", "secrets": [] } } }' }
-            @{ Case = 'an undeclared env'; Place = 'targets.t.secrets[1]'; Json = '{ "secrets": [{ "name": "A" }], "targets": { "t": { "kind": "run", "secrets": ["A", "PASTED"] } } }' }
-            @{ Case = 'a declared-only name in a target'; Place = 'targets.t.secrets[0]'; Json = '{ "secrets": [{ "name": "PASTED-1" }], "targets": { "t": { "kind": "run", "secrets": ["PASTED-1"] } } }' }
-            @{ Case = 'an env listed twice in a target'; Place = 'targets.t.secrets[1]'; Json = '{ "secrets": [{ "name": "PASTED" }], "targets": { "t": { "kind": "run", "secrets": ["PASTED", "PASTED"] } } }' }
-            @{ Case = 'a listed env that is a number'; Place = 'targets.t.secrets[0]'; Json = '{ "secrets": [], "targets": { "t": { "kind": "run", "secrets": [12] } } }' }
+            @{ Case = 'a target that is text'; Place = 'targets[0]'; Json = '{ "secrets": [], "targets": { "t": "PASTED" } }' }
+            @{ Case = 'target ids that differ only in case'; Place = 'targets[1]'; Json = '{ "secrets": [], "targets": { "t": { "kind": "run", "secrets": [] }, "T": { "kind": "run", "secrets": [] } } }' }
+            @{ Case = 'an unknown kind'; Place = 'targets[0].kind'; Json = '{ "secrets": [], "targets": { "t": { "kind": "PASTED", "secrets": [] } } }' }
+            @{ Case = 'a missing kind'; Place = 'targets[0].kind'; Json = '{ "secrets": [], "targets": { "t": { "secrets": [] } } }' }
+            @{ Case = 'a target without secrets'; Place = 'targets[0].secrets'; Json = '{ "secrets": [], "targets": { "t": { "kind": "run" } } }' }
+            @{ Case = 'an unknown target key'; Place = 'targets[0], key 2'; Json = '{ "secrets": [], "targets": { "t": { "kind": "run", "secrets": [], "value": "PASTED" } } }' }
+            @{ Case = 'a key of another kind'; Place = 'targets[0], key 2'; Json = '{ "secrets": [], "targets": { "t": { "kind": "run", "secrets": [], "host": "PASTED" } } }' }
+            @{ Case = 'a railway target without a service'; Place = 'targets[0].service'; Json = '{ "secrets": [], "targets": { "t": { "kind": "railway", "project": "p", "environment": "e", "secrets": [] } } }' }
+            @{ Case = 'an undeclared env'; Place = 'targets[0].secrets[1]'; Json = '{ "secrets": [{ "name": "A" }], "targets": { "t": { "kind": "run", "secrets": ["A", "PASTED"] } } }' }
+            @{ Case = 'a declared-only name in a target'; Place = 'targets[0].secrets[0]'; Json = '{ "secrets": [{ "name": "PASTED-1" }], "targets": { "t": { "kind": "run", "secrets": ["PASTED-1"] } } }' }
+            @{ Case = 'an env listed twice in a target'; Place = 'targets[0].secrets[1]'; Json = '{ "secrets": [{ "name": "PASTED" }], "targets": { "t": { "kind": "run", "secrets": ["PASTED", "PASTED"] } } }' }
+            @{ Case = 'a listed env that is a number'; Place = 'targets[0].secrets[0]'; Json = '{ "secrets": [], "targets": { "t": { "kind": "run", "secrets": [12] } } }' }
         ) {
             $message = Get-ReadError $Json
             $message | Should -Match ([regex]::Escape("`n  ${Place}: "))
@@ -189,7 +194,7 @@ Describe 'Read-StrongboxProjectFile' {
             '/etc/PASTED', '\\PASTED', 'C:/PASTED', 'C:PASTED', '~/PASTED', '../PASTED', 'PASTED/../../x', 'PASTED\\..\\x', 'PASTED/..' | ForEach-Object { @{ Path = $_ } }
         ) {
             $message = Get-ReadError ('{ "secrets": [], "targets": { "t": { "kind": "ssh", "host": "h", "path": "' + $Path + '", "secrets": [] } } }')
-            $message | Should -Match 'targets\.t\.path: '
+            $message | Should -Match 'targets\[0]\.path: '
             $message | Should -Not -Match 'PASTED'
         }
 
@@ -203,9 +208,55 @@ Describe 'Read-StrongboxProjectFile' {
   }
 }
 '@
-            foreach ($place in 'secrets[0].value', 'secrets[1].env', 'targets.x.kind', 'targets.x.secrets[0]', 'targets.y.path') {
+            foreach ($place in 'secrets[0], key 1', 'secrets[1].env', 'targets[0].kind', 'targets[0].secrets[0]', 'targets[1].path') {
                 $message | Should -Match ([regex]::Escape("${place}: "))
             }
+        }
+
+        It 'never repeats <Case>' -ForEach @(
+            @{ Case = 'a top-level key'; Place = 'top level, key 1'; Json = '{ "secrets": [], "PASTED": "A" }' }
+            @{ Case = 'a key of a secret'; Place = 'secrets[0], key 0'; Json = '{ "secrets": [{ "PASTED": "A", "name": "A" }] }' }
+            @{ Case = 'a repeated unknown key'; Place = 'secrets[0], key 2'; Json = '{ "secrets": [{ "name": "A", "PASTED": 1, "PASTED": 2 }] }' }
+            @{ Case = 'a key of a target'; Place = 'targets[0], key 2'; Json = '{ "secrets": [], "targets": { "t": { "kind": "run", "secrets": [], "PASTED": "A" } } }' }
+            @{ Case = 'a key of a target of unknown kind'; Place = 'targets[0], key 2'; Json = '{ "secrets": [], "targets": { "t": { "kind": "PASTED", "secrets": [], "PASTED": "A" } } }' }
+            @{ Case = 'the id of an empty target'; Place = 'targets[0].kind'; Json = '{ "secrets": [], "targets": { "PASTED": {} } }' }
+            @{ Case = 'the id of a target that is text'; Place = 'targets[0]'; Json = '{ "secrets": [], "targets": { "PASTED": "PASTED" } }' }
+            @{ Case = 'the id of a target with bad fields'; Place = 'targets[0].path'; Json = '{ "secrets": [], "targets": { "PASTED": { "kind": "ssh", "host": "-PASTED", "path": "/PASTED", "secrets": ["PASTED"] } } }' }
+            @{ Case = 'a target id that appears twice'; Place = 'targets[1]'; Json = '{ "secrets": [], "targets": { "PASTED": { "kind": "run", "secrets": [] }, "pasted": { "kind": "run", "secrets": [] } } }' }
+        ) {
+            $Error.Clear()
+            $message = Get-ReadError $Json
+            $message | Should -Match ([regex]::Escape("`n  ${Place}: "))
+            $message | Should -Not -Match 'PASTED'
+            ($Error | ForEach-Object { $_ | Format-List * -Force | Out-String }) -join '' | Should -Not -Match 'PASTED'
+        }
+
+        It 'says where counting starts, and which keys are allowed beside an unknown or repeated one' {
+            $message = Get-ReadError '{ "secrets": [{ "name": "A", "name": "B", "value": "PASTED" }] }'
+            $message | Should -Match 'positions count from 0'
+            foreach ($key in 1, 2) {
+                $message | Should -Match "secrets\[0], key ${key}: .*allowed here: name, env, purpose, optional"
+            }
+        }
+
+        It 'lists a broken Unicode escape in <Case> with the other problems' -ForEach @(
+            @{ Case = 'a name'; Place = 'secrets[0].name'; Json = '{ "secrets": [{ "name": "PASTED\ud800" }], "bad": 1 }' }
+            @{ Case = 'an env, after an escaped backslash'; Place = 'secrets[0].env'; Json = '{ "secrets": [{ "name": "A", "env": "PASTED\\\udc00" }], "bad": 1 }' }
+            @{ Case = 'a top-level key'; Place = 'top level, key 1'; Json = '{ "secrets": [], "PASTED\ud800": 1, "bad": 1 }' }
+            @{ Case = 'a key of a secret'; Place = 'secrets[0], key 1'; Json = '{ "secrets": [{ "name": "A", "PASTED\ud800": 1 }], "bad": 1 }' }
+            @{ Case = 'a target id'; Place = 'targets[0]'; Json = '{ "secrets": [], "targets": { "PASTED\ud800": { "kind": "run", "secrets": [] } }, "bad": 1 }' }
+            @{ Case = 'a key of a target'; Place = 'targets[0], key 0'; Json = '{ "secrets": [], "targets": { "t": { "PASTED\ud800": 1, "kind": "run", "secrets": [] } }, "bad": 1 }' }
+            @{ Case = 'a kind'; Place = 'targets[0].kind'; Json = '{ "secrets": [], "targets": { "t": { "kind": "PASTED\ud800", "secrets": [] } }, "bad": 1 }' }
+            @{ Case = 'a host'; Place = 'targets[0].host'; Json = '{ "secrets": [], "targets": { "t": { "kind": "ssh", "host": "PASTED\ud800\u0041", "path": "p", "secrets": [] } }, "bad": 1 }' }
+            @{ Case = 'a listed env'; Place = 'targets[0].secrets[0]'; Json = '{ "secrets": [], "targets": { "t": { "kind": "run", "secrets": ["PASTED\ud800"] } }, "bad": 1 }' }
+        ) {
+            $Error.Clear()
+            $message = Get-ReadError $Json
+            $message | Should -Match ([regex]::Escape("`n  ${Place}: "))
+            $message | Should -Match "`n  top level, key \d: "
+            ($message -split "`n").Count | Should -Be 3 -Because 'there are two problems'
+            $message | Should -Not -Match 'PASTED'
+            ($Error | ForEach-Object { $_ | Format-List * -Force | Out-String }) -join '' | Should -Not -Match 'PASTED|GetString|UTF-16'
         }
 
         It 'gives the line of bad JSON and none of its text' -ForEach @(
@@ -234,7 +285,7 @@ Describe 'Read-StrongboxProjectFile' {
         foreach ($bad in '-oPASTED', ' -PASTED', 'a\nPASTED') {
             $rest = $keys[1..9] | ForEach-Object { '"{0}": "{1}"' -f $_, ($_ -eq $Key ? $bad : 'fine-name') }
             $message = Get-ReadError ('{ "secrets": [], "targets": { "t": { "kind": "' + $keys[0] + '", "secrets": [], ' + ($rest -join ', ') + ' } } }')
-            $message | Should -Match "targets\.t\.${Key}: must not start with a dash"
+            $message | Should -Match "targets\[0]\.${Key}: must not start with a dash"
             $message | Should -Not -Match 'PASTED'
         }
     }
