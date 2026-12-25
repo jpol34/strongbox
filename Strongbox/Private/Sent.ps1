@@ -144,6 +144,56 @@ function Get-StrongboxSentRecord {
     }
 }
 
+function ConvertTo-StrongboxSentItem {
+    # The shape of a sent record in its file and in a backup.
+    param([Parameter(Mandatory)][string] $Project, [Parameter(Mandatory)][string] $Target, [Parameter(Mandatory)][AllowEmptyCollection()][object[]] $Entries)
+    [ordered]@{
+        format  = 1
+        project = $Project
+        target  = $Target
+        secrets = @(foreach ($entry in $Entries | Sort-Object Name, Place, Time) {
+                [ordered]@{
+                    name    = $entry.Name
+                    place   = $entry.Place
+                    valueId = $entry.ValueId
+                    state   = $entry.State
+                    time    = $entry.Time.ToString('o', [cultureinfo]::InvariantCulture)
+                }
+            })
+    }
+}
+
+function Write-StrongboxSentFile {
+    param(
+        [Parameter(Mandatory)][string] $Path,
+        [Parameter(Mandatory)][string] $Project,
+        [Parameter(Mandatory)][string] $Target,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]] $Entries
+    )
+    $json = ConvertTo-StrongboxSentItem -Project $Project -Target $Target -Entries $Entries | ConvertTo-Json -Depth 4
+    Write-StrongboxFile -Path $Path -Bytes $script:StrongboxUtf8.GetBytes($json)
+}
+
+function Restore-StrongboxSent {
+    <#
+    .SYNOPSIS
+        Writes one sent record from a backup. Only for import, which holds the store's lock.
+    .DESCRIPTION
+        A damaged file in its place is set aside as .damaged. It may have known of sends made after the backup, so the
+        restored entries then say may-hold.
+    #>
+    param([Parameter(Mandatory)][object] $Sent, [Parameter(Mandatory)][string] $StoreHome)
+    $ErrorActionPreference = 'Stop'
+    $path = Get-StrongboxSentPath -Project $Sent.Project -Target $Sent.Target -StoreHome $StoreHome
+    $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+    $damaged = Read-StrongboxFile -Path $path
+    if ($null -ne $damaged) {
+        Write-StrongboxFile -Path "$path.damaged" -Bytes $damaged
+        foreach ($entry in $Sent.Entries) { $entry.State = 'may-hold' }
+    }
+    Write-StrongboxSentFile -Path $path -Project $Sent.Project -Target $Sent.Target -Entries $Sent.Entries
+}
+
 function Save-StrongboxSent {
     <#
     .SYNOPSIS
@@ -218,21 +268,7 @@ function Save-StrongboxSent {
             [pscustomobject]@{ Name = $record.Name; Place = $Place; ValueId = $record.ValueId; State = $State; Time = $now }
         }
 
-        $json = [ordered]@{
-            format  = 1
-            project = $Project
-            target  = $Target
-            secrets = @(foreach ($entry in @($kept) + @($added) | Sort-Object Name, Place, Time) {
-                    [ordered]@{
-                        name    = $entry.Name
-                        place   = $entry.Place
-                        valueId = $entry.ValueId
-                        state   = $entry.State
-                        time    = $entry.Time.ToString('o', [cultureinfo]::InvariantCulture)
-                    }
-                })
-        } | ConvertTo-Json -Depth 4
-        Write-StrongboxFile -Path $path -Bytes $script:StrongboxUtf8.GetBytes($json)
+        Write-StrongboxSentFile -Path $path -Project $Project -Target $Target -Entries (@($kept) + @($added))
     } catch {
         $fault = $_.Exception.GetBaseException()
         if ($fault -isnot [IO.IOException] -and $fault -isnot [UnauthorizedAccessException]) { throw }

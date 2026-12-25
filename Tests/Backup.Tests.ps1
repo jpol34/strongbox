@@ -1,0 +1,622 @@
+#Requires -Version 7.0
+#Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0.0' }
+
+BeforeAll {
+    $script:modulePath = (Resolve-Path (Join-Path $PSScriptRoot '..' 'Strongbox' 'Strongbox.psd1')).Path
+    Import-Module $script:modulePath -Force
+    $script:saved = @{}
+    foreach ($name in 'STRONGBOX_HOME', 'CLAUDECODE', 'PATH', 'TEMP', 'TMP', 'BACKUP_TEST_KEY') { $script:saved[$name] = [Environment]::GetEnvironmentVariable($name) }
+    # winget puts age on the user's PATH, which a shell opened earlier does not have.
+    $env:PATH = "$env:PATH;$([Environment]::GetEnvironmentVariable('PATH', 'User'))"
+
+    # The time limit of every test that runs age: a child of this process that is still there after a minute is stopped, and its call then fails.
+    $script:watchdog = Start-ThreadJob {
+        while ($true) {
+            Start-Sleep -Seconds 2
+            Get-Process -Name age, age-keygen -ErrorAction Ignore |
+                Where-Object { $_.Parent.Id -eq $PID -and $_.StartTime -lt (Get-Date).AddMinutes(-1) } | Stop-Process -Force
+        }
+    }
+
+    function New-Key {
+        # Held in memory only.
+        $made = InModuleScope Strongbox { Invoke-StrongboxTool -Tool age-keygen -Arguments @() }
+        $made.ExitCode | Should -Be 0
+        $lines = [Text.Encoding]::UTF8.GetString($made.Output).Split("`n").Trim()
+        [pscustomobject]@{
+            Secret = @($lines -like 'AGE-SECRET-KEY-*')[0]
+            Public = @($lines -like '# public key: *')[0].Substring(14)
+        }
+    }
+    function Use-NewHome {
+        $env:STRONGBOX_HOME = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $env:CLAUDECODE = $null
+        $script:store = Join-Path $env:STRONGBOX_HOME 'store'
+        $script:sent = Join-Path $env:STRONGBOX_HOME 'sent'
+        $script:file = Join-Path $TestDrive "$([guid]::NewGuid().ToString('N')).age"
+    }
+    function Use-NewStore { Use-NewHome; InModuleScope Strongbox { Initialize-StrongboxStore } }
+    function Save { $p = $args[0]; InModuleScope Strongbox -Parameters @{ P = $p } { Save-StrongboxRecord @P } }
+    function Read-Record { $p = $args[0] ?? @{}; InModuleScope Strongbox -Parameters @{ P = $p } { Get-StrongboxRecord @P } }
+    function Read-Value([string] $Name, [string] $StoreHome = $env:STRONGBOX_HOME) {
+        InModuleScope Strongbox -Parameters @{ N = $Name; H = $StoreHome } { Read-StrongboxValue -Record (Get-StrongboxRecord -Name $N -StoreHome $H) -Use mask }
+    }
+    function Send([string] $Name, [string] $Target = 'api', [string] $State = 'sent') {
+        InModuleScope Strongbox -Parameters @{ N = $Name; T = $Target; S = $State } {
+            Save-StrongboxSent -Project 'owner/repo' -Target $T -Place 'host:path' -Records @(Get-StrongboxRecord -Name $N) -State $S
+        }
+    }
+    function Get-SentFile([string] $Target = 'api', [string] $StoreHome = $env:STRONGBOX_HOME) { Join-Path $StoreHome 'sent' "t_owner%2Frepo=$Target.json" }
+    function Get-Picture([string] $StoreHome = $env:STRONGBOX_HOME) {
+        # All that a home holds, values opened, as text to compare.
+        InModuleScope Strongbox -Parameters @{ H = $StoreHome } {
+            foreach ($record in Get-StrongboxRecord -StoreHome $H) {
+                $record.Value = Read-StrongboxValue -Record $record -Use mask
+                $record | ConvertTo-Json -Compress
+            }
+            foreach ($item in Get-StrongboxSentRecord -StoreHome $H) { $item | ConvertTo-Json -Compress -Depth 4 }
+        }
+    }
+    function Get-Bytes([string] $Folder = $env:STRONGBOX_HOME) {
+        # Every file's name and content, to show that nothing changed.
+        foreach ($item in Get-ChildItem -LiteralPath $Folder -Recurse -File -Force -ErrorAction Ignore | Where-Object Name -NE 'reads.log' | Sort-Object FullName) {
+            "$($item.FullName) $((Get-FileHash -LiteralPath $item.FullName).Hash)"
+        }
+    }
+    function Set-RecoveryKey([string] $Key) {
+        $script:typed = $Key
+        Mock -ModuleName Strongbox Read-StrongboxRecoveryKey { $script:typed }
+    }
+    function Import { $p = $args[0] ?? @{}; "$(Import-StrongboxBackup -Path $script:file @p 6>&1)" }
+    function Open-Backup([string] $Key, [string] $Path = $script:file) {
+        InModuleScope Strongbox -Parameters @{ P = $Path; K = $Key } { Read-StrongboxBackup -Path $P -Key $K }
+    }
+    function Write-Payload($Payload) {
+        # An encrypted file with any content, for backups that Export-StrongboxBackup would not write.
+        $made = InModuleScope Strongbox -Parameters @{ B = [Text.Encoding]::UTF8.GetBytes(($Payload | ConvertTo-Json -Depth 6 -Compress)); R = $script:recovery.Public } {
+            Invoke-StrongboxTool -Tool age -Arguments '-r', $R -InputBytes $B
+        }
+        [IO.File]::WriteAllBytes($script:file, $made.Output)
+    }
+    function Break-File([string] $Path) { [IO.File]::WriteAllText($Path, '{"format":1,"na') }
+    function Lock-Value([string] $Name) {
+        # The record still parses, but Windows cannot open its value, as after a reset of the profile.
+        $path = Join-Path $script:store "s_$Name.json"
+        $record = [IO.File]::ReadAllText($path) | ConvertFrom-Json -DateKind String
+        $bytes = [Convert]::FromBase64String($record.value)
+        $bytes[-1] = $bytes[-1] -bxor 1
+        $record.value = [Convert]::ToBase64String($bytes)
+        [IO.File]::WriteAllText($path, ($record | ConvertTo-Json))
+    }
+    function Get-ThrownError([scriptblock] $Action) {
+        try { & $Action | Out-Null } catch { return $_ }
+        throw 'Expected an error, and none was thrown.'
+    }
+    function Get-ErrorText {
+        foreach ($entry in $global:Error) {
+            $entry | Format-List * -Force | Out-String -Width 4000
+            if ($entry -is [Management.Automation.ErrorRecord]) { "$($entry.TargetObject) $($entry.InvocationInfo.BoundParameters.Values)" }
+            for ($fault = $entry.Exception ?? $entry; $fault -is [Exception]; $fault = $fault.InnerException) { $fault.ToString() }
+        }
+    }
+    function Assert-Refused($ErrorRecord, [string] $Id, [string] $Naming = '') {
+        $ErrorRecord.FullyQualifiedErrorId | Should -Match "^$Id(,|$)"
+        $ErrorRecord.Exception.Message | Should -Not -Match 'not found|missing|unreadable|made-up|AGE-SECRET'
+        $ErrorRecord.Exception.Message | Should -Match ([regex]::Escape($Naming))
+    }
+
+    if (-not ('BackupTestLock' -as [type])) {
+        # Another thread, because the one that owns a mutex can always take it again.
+        Add-Type -TypeDefinition @'
+using System.Threading;
+public static class BackupTestLock {
+    public static bool IsFree(string name) {
+        return System.Threading.Tasks.Task.Run(() => {
+            Mutex mutex;
+            if (!Mutex.TryOpenExisting(name, out mutex)) return true;
+            using (mutex) {
+                if (!mutex.WaitOne(0)) return false;
+                mutex.ReleaseMutex();
+                return true;
+            }
+        }).Result;
+    }
+}
+'@
+    }
+    function Test-LockFree([string] $Name) { [BackupTestLock]::IsFree($Name) }
+
+    $script:recovery = New-Key
+    $script:check = New-Key
+    $script:other = New-Key
+    # What the restore-check key and the recovery public key come from.
+    InModuleScope Strongbox -Parameters @{ K = [pscustomobject]@{ CheckKey = $script:check.Secret; RecoveryRecipient = $script:recovery.Public } } {
+        $script:TestBackupKeys = $K
+        function script:Read-StrongboxBackupKeys { $script:TestBackupKeys }
+    }
+}
+
+AfterAll {
+    $script:watchdog | Remove-Job -Force
+    foreach ($name in $script:saved.Keys) { [Environment]::SetEnvironmentVariable($name, $script:saved[$name]) }
+    Remove-Module Strongbox -Force
+}
+
+Describe 'Exporting' {
+    BeforeEach { Use-NewStore; Save @{ Name = 'a'; Value = 'made-up-a' }; Save @{ Name = 'b'; Value = 'made-up-b' } }
+
+    It 'puts a new file in backups, named by its time, and returns its path' {
+        $first = Export-StrongboxBackup
+        $second = Export-StrongboxBackup
+        Split-Path $first | Should -Be (Join-Path $env:STRONGBOX_HOME 'backups')
+        Split-Path $first -Leaf | Should -Match '^strongbox-\d{8}T\d{13}Z\.age$'
+        [string]::CompareOrdinal($second, $first) | Should -BeGreaterThan 0
+        @(Get-ChildItem -LiteralPath (Split-Path $first)) | Should -HaveCount 2
+        (Open-Backup $script:check.Secret $first).Records.Name | Should -Be 'a', 'b'
+    }
+
+    It 'opens with the recovery key and with the restore-check key, and not with a third' {
+        $null = Export-StrongboxBackup -Path $script:file
+        (Open-Backup $script:recovery.Secret).Records.Value | Should -Be 'made-up-a', 'made-up-b'
+        (Open-Backup $script:check.Secret).Records.Value | Should -Be 'made-up-a', 'made-up-b'
+        Assert-Refused (Get-ThrownError { Open-Backup $script:other.Secret }) 'StrongboxBackupUnusable' 'key'
+    }
+
+    It 'logs one line for the run, without a name' {
+        $null = Export-StrongboxBackup -Path $script:file
+        $lines = @([IO.File]::ReadAllLines((Join-Path $env:STRONGBOX_HOME 'reads.log')) | ConvertFrom-Json)
+        $lines | Should -HaveCount 1
+        $lines[0].use | Should -Be 'backup'
+        $lines[0].name | Should -BeNullOrEmpty
+    }
+
+    It 'fails with the name of a record that is <Case>, and leaves no file' -ForEach @(
+        @{ Case = 'damaged'; Id = 'StrongboxBackupRefused' }, @{ Case = 'blocked'; Id = 'StrongboxBackupRefused' }, @{ Case = 'locked'; Id = 'StrongboxValueLocked' }
+    ) {
+        $path = Join-Path $script:store 's_b.json'
+        $held = $null
+        try {
+            switch ($Case) {
+                'damaged' { Break-File $path }
+                'blocked' { $held = [IO.File]::Open($path, 'Open', 'ReadWrite', 'None') }
+                'locked' { Lock-Value 'b' }
+            }
+            Assert-Refused (Get-ThrownError { Export-StrongboxBackup }) $Id "'b'"
+            Assert-Refused (Get-ThrownError { Export-StrongboxBackup -Path $script:file }) $Id "'b'"
+        } finally { if ($held) { $held.Dispose() } }
+        Get-ChildItem -LiteralPath $TestDrive -Recurse -File -Include '*.age', '*.tmp' | Where-Object FullName -Like "$env:STRONGBOX_HOME*" | Should -BeNullOrEmpty
+        Test-Path -LiteralPath $script:file | Should -BeFalse
+    }
+
+    It 'fails with the name of a target whose sent record is damaged' {
+        Send 'a'
+        Break-File (Get-SentFile)
+        Assert-Refused (Get-ThrownError { Export-StrongboxBackup -Path $script:file }) 'StrongboxBackupRefused' "'api'"
+        Test-Path -LiteralPath $script:file | Should -BeFalse
+    }
+
+    It 'fails without a store folder' {
+        Use-NewHome
+        Assert-Refused (Get-ThrownError { Export-StrongboxBackup }) 'StrongboxStoreUnavailable'
+        Test-Path -LiteralPath $env:STRONGBOX_HOME | Should -BeFalse
+    }
+
+    It 'fails when the log refuses the read' {
+        $env:CLAUDECODE = '1'
+        $held = [IO.File]::Open((Join-Path $env:STRONGBOX_HOME 'reads.log'), 'OpenOrCreate', 'ReadWrite', 'None')
+        try { Assert-Refused (Get-ThrownError { Export-StrongboxBackup -Path $script:file }) 'StrongboxReadNotLogged' } finally { $held.Dispose() }
+        Test-Path -LiteralPath $script:file | Should -BeFalse
+    }
+
+    It 'never replaces a file, and says when it cannot write one' {
+        [IO.File]::WriteAllText($script:file, 'an older backup')
+        Assert-Refused (Get-ThrownError { Export-StrongboxBackup -Path $script:file }) 'StrongboxBackupRefused' $script:file
+        [IO.File]::ReadAllText($script:file) | Should -Be 'an older backup'
+        $nowhere = Join-Path $TestDrive 'no-such-folder' 'x.age'
+        Assert-Refused (Get-ThrownError { Export-StrongboxBackup -Path $nowhere }) 'StrongboxWriteFailed' $nowhere
+    }
+
+    It 'writes nothing when age fails, or gives nothing back' {
+        Mock -ModuleName Strongbox Get-StrongboxRecipient { $script:check.Public }
+        foreach ($code in 1, 0) {
+            $script:code = $code
+            Mock -ModuleName Strongbox Invoke-StrongboxTool -ParameterFilter { $Tool -eq 'age' } { [pscustomobject]@{ ExitCode = $script:code; Output = [byte[]]@(); ErrorText = 'no luck' } }
+            Assert-Refused (Get-ThrownError { Export-StrongboxBackup -Path $script:file }) 'StrongboxBackupFailed'
+            Test-Path -LiteralPath $script:file | Should -BeFalse
+        }
+    }
+
+    It 'refuses a private key where a public one belongs, before it can become an argument' {
+        Mock -ModuleName Strongbox Invoke-StrongboxTool { throw 'started' }
+        $global:Error.Clear()
+        $thrown = Get-ThrownError { InModuleScope Strongbox -Parameters @{ F = $script:file; K = $script:other.Secret } { Write-StrongboxBackup -Path $F -Recipients $K } }
+        Assert-Refused $thrown 'StrongboxKeyRefused'
+        Get-ErrorText | Should -Not -Match $script:other.Secret
+    }
+
+    It 'takes a path relative to the current folder, with characters that are wildcards elsewhere' {
+        Push-Location -LiteralPath $TestDrive
+        try { $made = Export-StrongboxBackup -Path '.\back [1] up.age' } finally { Pop-Location }
+        $made | Should -Be (Join-Path $TestDrive 'back [1] up.age')
+        (Open-Backup $script:check.Secret $made).Records | Should -HaveCount 2
+    }
+
+    It 'holds the store while it reads the files, so that it sees one state' {
+        $script:lockName = InModuleScope Strongbox { Get-StrongboxLockName -StoreHome (Get-StrongboxHome) }
+        Mock -ModuleName Strongbox Get-StrongboxSentRecord { $script:free = Test-LockFree $script:lockName }
+        $null = Export-StrongboxBackup -Path $script:file
+        $script:free | Should -BeExactly $false
+        Test-LockFree $script:lockName | Should -BeTrue
+    }
+
+    It 'leaves no value and no key on the disk or in $Error' {
+        $env:TEMP = $env:TMP = (New-Item -ItemType Directory -Path (Join-Path $TestDrive "temp-$([guid]::NewGuid().ToString('N'))")).FullName
+        try {
+            Set-RecoveryKey $script:recovery.Secret
+            $global:Error.Clear()
+            $made = Export-StrongboxBackup
+            $script:file = $made
+            $null = Import @{ Into = (Join-Path $env:STRONGBOX_HOME 'other') }
+            $null = Get-ThrownError { Open-Backup $script:other.Secret }
+            $files = @(Get-ChildItem -LiteralPath $env:STRONGBOX_HOME, $env:TEMP -Recurse -File -Force)
+            $files.FullName | Should -Contain $made
+            foreach ($item in $files) {
+                $bytes = [IO.File]::ReadAllBytes($item.FullName)
+                foreach ($encoding in [Text.Encoding]::Latin1, [Text.Encoding]::Unicode) {
+                    $text = $encoding.GetString($bytes)
+                    foreach ($hidden in 'made-up', [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('made-up-a')), 'AGE-SECRET-KEY') {
+                        $text.Contains($hidden) | Should -BeFalse -Because "$($item.Name) must not hold it"
+                    }
+                }
+            }
+            Get-ErrorText | Should -Not -Match "made-up-[ab]|$($script:other.Secret)|$($script:recovery.Secret)|$($script:check.Secret)"
+        } finally { $env:TEMP = $script:saved.TEMP; $env:TMP = $script:saved.TMP }
+    }
+}
+
+Describe 'Importing into a home without a store' {
+    BeforeEach {
+        Use-NewStore
+        Set-RecoveryKey $script:recovery.Secret
+        Save @{ Name = 'Tools.Example'; Value = 'made-up-1'; Purpose = 'Testing "it"'; Owner = 'tools' }
+        Save @{ Name = 'X'; Value = 'made-up-global' }
+        Save @{ Name = 'X::owner/repo'; Value = " line`r`ntwo`t\ `"q`" $([char]0x20AC)$([char]::ConvertFromUtf32(0x1F511))$([char]0xFEFF)$([char]0x2028) " }
+        Save @{ Name = '2026-12-25T10:00:00Z'; Value = '2026-12-25T10:00:00.0000000Z' }
+        Save @{ Name = 'Tools.Example'; Purpose = 'Changed "it"' }
+        Send 'Tools.Example'
+        Send 'X::owner/repo' 'pi' 'may-hold'
+        $null = Export-StrongboxBackup -Path $script:file
+        $script:before = @(Get-Picture)
+    }
+
+    It 'gives identical records, valueIds and sent records in an empty home' {
+        $script:before | Should -HaveCount 6
+        $backup = $script:file
+        Use-NewHome
+        $script:file = $backup
+        Import | Should -Match 'Restored 4 secrets'
+        Get-Picture | Should -BeExactly $script:before
+        @(Get-ChildItem -LiteralPath $env:STRONGBOX_HOME).Name | Sort-Object | Should -Be 'sent', 'store'
+    }
+
+    It 'restores into the folder given with -Into, and leaves the home alone' {
+        $home1 = @(Get-Bytes)
+        $target = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $null = Import @{ Into = $target }
+        Get-Picture $target | Should -BeExactly $script:before
+        Get-Bytes | Should -BeExactly $home1
+    }
+
+    It 'refuses an empty -Into, which must not mean the real home' {
+        $home1 = @(Get-Bytes)
+        { Import-StrongboxBackup -Path $script:file -Into '' } | Should -Throw
+        Get-Bytes | Should -BeExactly $home1
+    }
+
+    It 'brings back a lost store beside sent records that are still there, and keeps those' {
+        Send 'X::owner/repo'
+        $kept = @(Get-Bytes $script:sent)
+        [IO.Directory]::Delete($script:store, $true)
+        $null = Import
+        Read-Value 'Tools.Example' | Should -Be 'made-up-1'
+        Get-Bytes $script:sent | Should -BeExactly $kept
+    }
+
+    It 'leaves no store folder when a record cannot be written, and says so' {
+        $target = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        Mock -ModuleName Strongbox Move-StrongboxFile { if ($Destination -like '*s_x*') { throw [IO.IOException]::new('disk') }; [IO.File]::Move($Source, $Destination, $true) }
+        Assert-Refused (Get-ThrownError { Import @{ Into = $target } }) 'StrongboxWriteFailed' 'No secret was restored'
+        Get-ChildItem -LiteralPath $target | Should -BeNullOrEmpty
+    }
+
+    It 'gives way to a store that appears while it runs' {
+        $target = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $made = Join-Path $target 'store'
+        Mock -ModuleName Strongbox Move-StrongboxStore { $null = [IO.Directory]::CreateDirectory($Destination); [IO.File]::WriteAllText("$Destination\s_new.json", 'theirs'); [IO.Directory]::Move($Source, $Destination) }
+        Assert-Refused (Get-ThrownError { Import @{ Into = $target } }) 'StrongboxWriteFailed' 'No secret was restored'
+        [IO.File]::ReadAllText((Join-Path $made 's_new.json')) | Should -Be 'theirs'
+        @(Get-ChildItem -LiteralPath $made) | Should -HaveCount 1
+    }
+
+    It 'leaves no store folder when it is killed halfway, and the next import completes' {
+        $target = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $signal = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $script = Join-Path $TestDrive 'halfway.ps1'
+        [IO.File]::WriteAllText($script, @'
+param([string] $Module, [string] $Backup, [string] $Target, [string] $Signal)
+$ErrorActionPreference = 'Stop'
+Import-Module $Module
+& (Get-Module Strongbox) {
+    param($Backup, $Target, $Signal)
+    $script:moves = 0
+    function script:Read-StrongboxRecoveryKey { $env:BACKUP_TEST_KEY }
+    function script:Move-StrongboxFile {
+        param($Source, $Destination)
+        if ($script:moves++ -eq 1) {
+            [IO.File]::WriteAllText($Signal, '')
+            Start-Sleep -Seconds 120
+        }
+        [IO.File]::Move($Source, $Destination, $true)
+    }
+    Import-StrongboxBackup -Path $Backup -Into $Target
+} $Backup $Target $Signal
+'@)
+        $env:BACKUP_TEST_KEY = $script:recovery.Secret
+        try {
+            $process = Start-Process -FilePath (Get-Process -Id $PID).Path -PassThru -WindowStyle Hidden -ArgumentList @(
+                '-NoProfile', '-NonInteractive', '-File', "`"$script`"", '-Module', "`"$script:modulePath`"", '-Backup', "`"$script:file`"", '-Target', "`"$target`"", '-Signal', "`"$signal`"")
+        } finally { $env:BACKUP_TEST_KEY = $null }
+        try {
+            $limit = [datetime]::UtcNow.AddSeconds(90)
+            while (-not [IO.File]::Exists($signal)) {
+                if ($process.HasExited -or [datetime]::UtcNow -gt $limit) { throw 'The import did not get halfway within 90 seconds.' }
+                Start-Sleep -Milliseconds 50
+            }
+        } finally {
+            if (-not $process.HasExited) { $process.Kill($true) }
+            $process.WaitForExit(10000) | Should -BeTrue
+            $process.Dispose()
+        }
+        @(Get-ChildItem -LiteralPath $target -Recurse -File -Filter 's_*.json') | Should -HaveCount 1
+        Test-Path -LiteralPath (Join-Path $target 'store') | Should -BeFalse
+
+        $null = Import @{ Into = $target }
+        Get-Picture $target | Should -BeExactly $script:before
+        @(Get-ChildItem -LiteralPath $target).Name | Sort-Object | Should -Be 'sent', 'store'
+    }
+}
+
+Describe 'Importing into a store that is there' {
+    BeforeEach {
+        Use-NewStore
+        Set-RecoveryKey $script:recovery.Secret
+        foreach ($name in 'a', 'b', 'c') { Save @{ Name = $name; Value = "made-up-$name"; Purpose = "for $name" } }
+        Send 'a'
+        $null = Export-StrongboxBackup -Path $script:file
+    }
+
+    It 'brings a damaged record back and keeps a newer value, and export then succeeds' {
+        $id = (Read-Record @{ Name = 'a' }).ValueId
+        Break-File (Join-Path $script:store 's_a.json')
+        Save @{ Name = 'b'; Value = 'made-up-newer' }
+        $said = Import
+        $said | Should -Match 'Restored 1 secret'
+        $said | Should -Not -Match "'b'"
+        Read-Value 'a' | Should -Be 'made-up-a'
+        (Read-Record @{ Name = 'a' }).ValueId | Should -Be $id
+        (Read-Record @{ Name = 'a' }).Purpose | Should -Be 'for a'
+        Read-Value 'b' | Should -Be 'made-up-newer'
+        $again = Export-StrongboxBackup
+        (Open-Backup $script:check.Secret $again).Records.Value | Should -Be 'made-up-a', 'made-up-newer', 'made-up-c'
+    }
+
+    It 'replaces healthy records with -Force, and names each that was changed after the backup' {
+        Save @{ Name = 'b'; Value = 'made-up-newer'; Purpose = 'other' }
+        Save @{ Name = 'd'; Value = 'made-up-d' }
+        $said = Import @{ Force = $true }
+        $said | Should -Match "'b'"
+        $said | Should -Not -Match "'a'|'c'|'d'"
+        Read-Value 'b' | Should -Be 'made-up-b'
+        (Read-Record @{ Name = 'b' }).Purpose | Should -Be 'for b'
+        Read-Value 'd' | Should -Be 'made-up-d'
+    }
+
+    It 'replaces records whose value Windows cannot open, without -Force' {
+        Lock-Value 'a'
+        Lock-Value 'c'
+        Save @{ Name = 'b'; Value = 'made-up-newer' }
+        Import | Should -Match 'Restored 2 secrets'
+        Read-Value 'a' | Should -Be 'made-up-a'
+        Read-Value 'b' | Should -Be 'made-up-newer'
+        Read-Value 'c' | Should -Be 'made-up-c'
+    }
+
+    It 'names a record it replaces that was changed after the backup and could not be opened' {
+        Save @{ Name = 'c'; Value = 'made-up-newer' }
+        Lock-Value 'c'
+        Import | Should -Match "'c'"
+        Read-Value 'c' | Should -Be 'made-up-c'
+    }
+
+    It 'names damaged records that the backup does not hold, and leaves them' {
+        Break-File (Join-Path $script:store 's_z.json')
+        $home1 = @(Get-Bytes)
+        Import | Should -Match "'z'"
+        Get-Bytes | Should -BeExactly $home1
+    }
+
+    It 'adds a record the store does not hold, whatever the case of its name' {
+        InModuleScope Strongbox { Remove-StrongboxRecord -Name 'a' }
+        Save @{ Name = 'a'; Value = 'made-up-mine' }
+        InModuleScope Strongbox { Remove-StrongboxRecord -Name 'b' }
+        Import | Should -Match 'Restored 1 secret'
+        Read-Value 'A' | Should -Be 'made-up-mine'
+        Read-Value 'b' | Should -Be 'made-up-b'
+    }
+
+    It 'writes nothing and names the record when one is blocked<Case>' -ForEach @(
+        @{ Case = ''; Options = @{} }, @{ Case = ', with -Force'; Options = @{ Force = $true } }
+    ) {
+        Break-File (Join-Path $script:store 's_a.json')
+        $path = Join-Path $script:store 's_c.json'
+        $hash = @(Get-Bytes)
+        $held = [IO.File]::Open($path, 'Open', 'ReadWrite', 'None')
+        try { $thrown = Get-ThrownError { Import $Options } } finally { $held.Dispose() }
+        Assert-Refused $thrown 'StrongboxRecordBlocked' "'c'"
+        Get-Bytes | Should -BeExactly $hash
+    }
+
+    It 'writes nothing when a sent record is blocked' {
+        Break-File (Join-Path $script:store 's_a.json')
+        $hash = @(Get-Bytes)
+        $held = [IO.File]::Open((Get-SentFile), 'Open', 'ReadWrite', 'None')
+        try { $thrown = Get-ThrownError { Import } } finally { $held.Dispose() }
+        Assert-Refused $thrown 'StrongboxRecordBlocked' "'api'"
+        Get-Bytes | Should -BeExactly $hash
+    }
+
+    It 'writes nothing when the log refuses the reads that tell healthy records apart' {
+        Break-File (Join-Path $script:store 's_a.json')
+        Lock-Value 'b'
+        $hash = @(Get-Bytes)
+        $env:CLAUDECODE = '1'
+        $held = [IO.File]::Open((Join-Path $env:STRONGBOX_HOME 'reads.log'), 'OpenOrCreate', 'ReadWrite', 'None')
+        try { $thrown = Get-ThrownError { Import } } finally { $held.Dispose() }
+        Assert-Refused $thrown 'StrongboxReadNotLogged'
+        Get-Bytes | Should -BeExactly $hash
+    }
+
+    It 'keeps healthy sent records even with -Force, and brings back absent and damaged ones' {
+        Save @{ Name = 'b'; Value = 'made-up-newer' }
+        Send 'b'
+        $kept = @(Get-Bytes $script:sent)
+        $null = Import @{ Force = $true }
+        Get-Bytes $script:sent | Should -BeExactly $kept
+
+        # Later sends that the damaged file knew of are lost, so what it held is no longer certain.
+        Break-File (Get-SentFile)
+        $null = Import
+        @(Get-StrongboxSentList | ForEach-Object { "$($_.Name)=$($_.State)" }) | Should -Be 'a=may hold'
+        [IO.File]::Exists("$(Get-SentFile).damaged") | Should -BeTrue
+
+        [IO.File]::Delete((Get-SentFile))
+        $null = Import
+        @(Get-StrongboxSentList | ForEach-Object { "$($_.Name)=$($_.State)" }) | Should -Be 'a=current'
+    }
+
+    It 'says how far it got when a write fails, and can be run again' {
+        foreach ($name in 'a', 'b', 'c') { Break-File (Join-Path $script:store "s_$name.json") }
+        Mock -ModuleName Strongbox Move-StrongboxFile { if ($Destination -like '*s_b.json') { throw [IO.IOException]::new('disk') }; [IO.File]::Move($Source, $Destination, $true) }
+        Assert-Refused (Get-ThrownError { Import }) 'StrongboxWriteFailed' '1 of 3'
+        Mock -ModuleName Strongbox Move-StrongboxFile { [IO.File]::Move($Source, $Destination, $true) }
+        Import | Should -Match 'Restored 2 secrets'
+        Read-Value 'c' | Should -Be 'made-up-c'
+    }
+
+    It 'holds the store until it has ended, so no other write lands in between' {
+        $script:lockName = InModuleScope Strongbox { Get-StrongboxLockName -StoreHome (Get-StrongboxHome) }
+        Mock -ModuleName Strongbox Move-StrongboxFile {
+            $script:free = Test-LockFree $script:lockName
+            [IO.File]::Move($Source, $Destination, $true)
+        }
+        Break-File (Join-Path $script:store 's_a.json')
+        $null = Import
+        $script:free | Should -BeExactly $false
+        Test-LockFree $script:lockName | Should -BeTrue
+    }
+}
+
+Describe 'Backups that cannot be used' {
+    BeforeEach {
+        Use-NewStore
+        Set-RecoveryKey $script:recovery.Secret
+        Save @{ Name = 'a'; Value = 'made-up-a' }
+        $null = Export-StrongboxBackup -Path $script:file
+        Break-File (Join-Path $script:store 's_a.json')
+        $script:before = @(Get-Bytes)
+    }
+    AfterEach { Get-Bytes | Should -BeExactly $script:before }
+
+    It 'imports nothing with a key that does not fit' {
+        Set-RecoveryKey $script:other.Secret
+        $global:Error.Clear()
+        Assert-Refused (Get-ThrownError { Import @{ Force = $true } }) 'StrongboxBackupUnusable' 'key does not open'
+        Get-ErrorText | Should -Not -Match $script:other.Secret
+    }
+
+    It 'imports nothing with text that is not a key, and does not show it' {
+        foreach ($text in '', 'made-up-typo', "$($script:recovery.Secret)X", $script:recovery.Public) {
+            Set-RecoveryKey $text
+            $global:Error.Clear()
+            Get-ThrownError { Import } | ForEach-Object { $_.FullyQualifiedErrorId | Should -Match 'StrongboxKeyRefused|StrongboxBackupUnusable' }
+            if ($text) { Get-ErrorText | Should -Not -Match $text }
+        }
+    }
+
+    It 'imports nothing from a file with one byte changed or cut short' {
+        $bytes = [IO.File]::ReadAllBytes($script:file)
+        $changed = $bytes.Clone()
+        $changed[-1] = $changed[-1] -bxor 1
+        foreach ($broken in $changed, $bytes[0..($bytes.Length - 2)], [byte[]]@()) {
+            [IO.File]::WriteAllBytes($script:file, $broken)
+            Assert-Refused (Get-ThrownError { Import @{ Force = $true } }) 'StrongboxBackupUnusable' $script:file
+        }
+    }
+
+    It 'refuses a path without a file before it asks for the key' {
+        Mock -ModuleName Strongbox Read-StrongboxRecoveryKey { throw 'asked' }
+        [IO.File]::Delete($script:file)
+        Assert-Refused (Get-ThrownError { Import }) 'StrongboxBackupUnusable' $script:file
+    }
+
+    It 'imports nothing from a payload with <Case>' -ForEach @(
+        @{ Case = 'another format'; Change = { $args[0].format = 4 } }
+        @{ Case = 'no list of records'; Change = { $args[0].Remove('records') } }
+        @{ Case = 'no list of sent records'; Change = { $args[0].Remove('sent') } }
+        @{ Case = 'a record without a value'; Change = { $args[0].records[1].value = '' } }
+        @{ Case = 'a record without a valueId'; Change = { $args[0].records[1].valueId = $null } }
+        @{ Case = 'a record whose name is refused'; Change = { $args[0].records[1].name = '::x' } }
+        @{ Case = 'a record whose project is not the one in its name'; Change = { $args[0].records[1].project = 'owner/repo' } }
+        @{ Case = 'a record whose time is not one'; Change = { $args[0].records[1].changed = 'yesterday' } }
+        @{ Case = 'one name twice'; Change = { $args[0].records[1].name = 'A' } }
+        @{ Case = 'a sent record that does not parse'; Change = { $args[0].sent[0].secrets[0].state = 'perhaps' } }
+    ) {
+        $now = [datetime]::UtcNow.ToString('o')
+        $payload = [ordered]@{
+            format  = 3
+            made    = $now
+            records = @(foreach ($name in 'a', 'b') {
+                    [ordered]@{ name = $name; project = $null; purpose = $null; owner = $null; created = $now; changed = $now; valueId = 'id'; value = 'made-up' }
+                })
+            sent    = @([ordered]@{ format = 1; project = 'owner/repo'; target = 'api'; secrets = @([ordered]@{ name = 'a'; place = ''; valueId = 'id'; state = 'sent'; time = $now }) })
+        }
+        Write-Payload $payload
+        (Open-Backup $script:recovery.Secret).Records | Should -HaveCount 2
+        & $Change $payload
+        Write-Payload $payload
+        $global:Error.Clear()
+        Assert-Refused (Get-ThrownError { Import @{ Force = $true } }) 'StrongboxBackupUnusable' $script:file
+        Get-ErrorText | Should -Not -Match 'made-up'
+    }
+}
+
+Describe 'Asking for the recovery key' {
+    It 'refuses when nobody is at a terminal, without prompting' {
+        Mock -ModuleName Strongbox Test-StrongboxInteractive { $false }
+        Mock -ModuleName Strongbox Read-Host { throw 'asked' }
+        Assert-Refused (Get-ThrownError { InModuleScope Strongbox { Read-StrongboxRecoveryKey } }) 'StrongboxKeyRefused' 'terminal'
+    }
+
+    It 'reads it masked, and drops blanks around it' {
+        Mock -ModuleName Strongbox Test-StrongboxInteractive { $true }
+        $script:secure = ConvertTo-SecureString ' made-up-key ' -AsPlainText -Force
+        Mock -ModuleName Strongbox Read-Host { $script:secure } -ParameterFilter { $AsSecureString }
+        InModuleScope Strongbox { Read-StrongboxRecoveryKey } | Should -BeExactly 'made-up-key'
+        Should -Invoke -ModuleName Strongbox Read-Host -Times 1 -Exactly
+    }
+
+    It 'offers no parameter that takes a key' {
+        (Get-Command Import-StrongboxBackup).Parameters.Keys | Where-Object { $_ -notin [Management.Automation.PSCmdlet]::CommonParameters } | Sort-Object | Should -Be 'Force', 'Into', 'Path'
+        (Get-Command Export-StrongboxBackup).Parameters.Keys | Where-Object { $_ -notin [Management.Automation.PSCmdlet]::CommonParameters } | Should -Be 'Path'
+    }
+}
