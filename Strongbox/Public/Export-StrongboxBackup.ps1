@@ -83,7 +83,9 @@ function Export-StrongboxBackup {
     }
 
     $envelope = [pscustomobject]@{
-        strongboxBackup = 1
+        # Format 2 entries carry a scope. An importer that only knows format 1 would restore a
+        # project secret as the global one, so it has to reject this file.
+        strongboxBackup = 2
         salt = [Convert]::ToBase64String($salt)
         nonce = [Convert]::ToBase64String($nonce)
         tag = [Convert]::ToBase64String($tag)

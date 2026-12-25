@@ -3,7 +3,7 @@ function Import-StrongboxBackup {
     .SYNOPSIS
         Restores a backup created by Export-StrongboxBackup into the current vault + manifest.
     .DESCRIPTION
-        By default, skips any secret name that already exists in the current manifest, so a
+        By default, skips any secret that already exists in the current manifest or vault, so a
         restore never silently clobbers something newer. Pass -Force to overwrite existing
         entries too.
     .PARAMETER Path
@@ -20,7 +20,7 @@ function Import-StrongboxBackup {
     )
     Assert-StrongboxVault
     $envelope = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
-    if ($envelope.strongboxBackup -ne 1) { throw "Not a recognized Strongbox backup file: $Path" }
+    if ($envelope.strongboxBackup -notin 1, 2) { throw "Not a recognized Strongbox backup file: $Path" }
 
     $salt = [Convert]::FromBase64String($envelope.salt)
     $nonce = [Convert]::FromBase64String($envelope.nonce)
@@ -61,8 +61,10 @@ function Import-StrongboxBackup {
             $candidate = Resolve-StrongboxManifestScope -Entry $_
             $_.newName -eq $e.newName -and $candidate.Scope -eq $resolved.Scope -and $candidate.Project -eq $resolved.Project
         }
-        if ($existing -and -not $Force) {
-            Write-Host "Skipping '$internalName' - already in manifest (use -Force to overwrite)."
+        $inVault = Get-SecretInfo -Name $internalName -Vault $script:StrongboxVaultName -ErrorAction SilentlyContinue |
+            Where-Object Name -eq $internalName
+        if (($existing -or $inVault) -and -not $Force) {
+            Write-Host "Skipping '$internalName' - already in $(if ($existing) { 'manifest' } else { 'vault' }) (use -Force to overwrite)."
             $skipped++
             continue
         }
