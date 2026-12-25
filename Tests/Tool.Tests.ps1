@@ -14,6 +14,8 @@ BeforeAll {
     #   values  prints STUB_TEXT on stderr and exits 4
     #   folder  prints its current folder
     #   quit    exits 5 without reading stdin
+    #   sleep   starts a copy of itself, writes both process ids to STUB_FILE and waits a minute
+    #   nap     waits a minute
     $source = Join-Path $TestDrive 'stub.cs'
     Set-Content -LiteralPath $source -Value @'
 using System;
@@ -46,6 +48,18 @@ static class Stub {
                 return 0;
             case "quit":
                 return 5;
+            case "sleep":
+                var self = System.Diagnostics.Process.GetCurrentProcess();
+                var start = new System.Diagnostics.ProcessStartInfo(self.MainModule.FileName);
+                start.UseShellExecute = false;
+                start.EnvironmentVariables["STUB_MODE"] = "nap";
+                var child = System.Diagnostics.Process.Start(start);
+                File.WriteAllText(Environment.GetEnvironmentVariable("STUB_FILE"), self.Id + " " + child.Id + " end");
+                System.Threading.Thread.Sleep(60000);
+                return 0;
+            case "nap":
+                System.Threading.Thread.Sleep(60000);
+                return 0;
             default:
                 foreach (var arg in args) { Write(output, arg + "\n"); }
                 output.WriteByte(0);
@@ -82,6 +96,7 @@ AfterAll {
     $env:STRONGBOX_HOME = $savedHome
     $env:STUB_MODE = $null
     $env:STUB_TEXT = $null
+    $env:STUB_FILE = $null
 }
 
 Describe 'Invoke-StrongboxTool' {
@@ -153,6 +168,62 @@ Describe 'Invoke-StrongboxTool' {
             $failure.Exception.Message | Should -BeLike 'Argument 2 for railway contains*'
             "$failure $($failure.Exception)" | Should -Not -Match 'made-up-value'
         }
+
+        It 'reaches a host whose name equals a value in the file it sends' {
+            $text = "POSTGRES_USER=beacond`nEXAMPLE_PASSWORD=made-up-value`n"
+            $command = 'tee .config/strongbox/beacond.env'
+            $result = Invoke-Tool ssh @('beacond', $command) (Get-Bytes $text)
+            $result.ExitCode | Should -Be 0
+            $report = Read-Report $result
+            $report.Arguments | Select-Object -Last 2 | Should -Be @('beacond', $command)
+            $report.Stdin | Should -BeExactly $text
+        }
+
+        It 'leaves no process behind when the call is stopped midway' {
+            $env:STUB_MODE = 'sleep'
+            $env:STUB_FILE = Join-Path $TestDrive "ids-$([guid]::NewGuid()).txt"
+            $processes = @()
+            $shell = [powershell]::Create()
+            try {
+                $null = $shell.AddScript({
+                    param($Module)
+                    Import-Module $Module
+                    & (Get-Module Strongbox) { Invoke-StrongboxTool railway @() }
+                }).AddArgument((Get-Module Strongbox).Path)
+                $null = $shell.BeginInvoke()
+                $limit = [DateTime]::UtcNow.AddSeconds(30)
+                do {
+                    Start-Sleep -Milliseconds 100
+                    $ids = "$(Get-Content -LiteralPath $env:STUB_FILE -ErrorAction Ignore)"
+                } until ($ids.EndsWith('end') -or [DateTime]::UtcNow -gt $limit)
+                $ids | Should -Match '^\d+ \d+ end$'
+                $processes = @($ids.Split(' ')[0, 1] | ForEach-Object { Get-Process -Id $_ })
+                if ($Kind -eq '.cmd') {
+                    $processes += $processes[0].Parent
+                    $processes[2].ProcessName | Should -Be 'cmd'
+                }
+                # An open handle keeps each id from being given to another process.
+                $null = $processes.Handle
+
+                $shell.Stop()
+                foreach ($process in $processes) { $process.WaitForExit(5000) | Should -BeTrue }
+            } finally {
+                foreach ($process in $processes) { if (-not $process.HasExited) { $process.Kill() } }
+                $shell.Dispose()
+            }
+        }
+    }
+
+    It 'refuses input that is <Name>, without repeating it' -ForEach @(
+        @{ Name = 'a string'; Value = 'made-up-value' }
+        @{ Name = 'a string of digits'; Value = '123' }
+        @{ Name = 'a list of strings'; Value = @('made-up-value', '123') }
+    ) {
+        $failure = {
+            InModuleScope Strongbox -Parameters @{ Value = $Value } { Invoke-StrongboxTool age @() -InputBytes $Value }
+        } | Should -Throw -PassThru
+        $failure.Exception.Message | Should -BeExactly 'InputBytes must be a byte array. Nothing was started.'
+        "$failure $($failure.Exception)" | Should -Not -Match 'made-up-value'
     }
 
     It 'passes shell characters to an .exe unchanged' {
@@ -200,8 +271,8 @@ Describe 'Invoke-StrongboxTool' {
         $result.ErrorText | Should -BeExactly 'line 2: [masked], [masked]; [masked]; plain'
     }
 
-    It 'refuses an argument holding one value of a file sent as input' {
-        { Invoke-Tool ssh @('example-host', 'echo first-made-up') (Get-Bytes "FIRST='first-made-up'`nSECOND='other'`n") } |
+    It 'refuses an argument holding one line of a file sent as input' {
+        { Invoke-Tool ssh @('example-host', "echo FIRST='first-made-up'") (Get-Bytes "FIRST='first-made-up'`nSECOND='other'`n") } |
             Should -Throw 'Argument 2 for ssh contains*'
     }
 

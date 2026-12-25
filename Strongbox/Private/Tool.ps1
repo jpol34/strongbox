@@ -1,10 +1,11 @@
 function Get-StrongboxInputPiece {
     <#
-    The texts that must not leave through an argument or an error message: the input as a whole, and,
-    because input can be a file of several values, each line and the value of each NAME=value line.
+    The texts to look for in arguments and error messages: the input as a whole and, because input can
+    be a file of several values, each line and the value of each NAME=value line.
     Lines and values under four characters are left out, because they match ordinary text.
+    -LinesOnly leaves out the bare values: a host or user name in an argument can equal one of them.
     #>
-    param([byte[]] $InputBytes)
+    param([byte[]] $InputBytes, [switch] $LinesOnly)
     $pieces = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     if ($InputBytes.Length) {
         $text = [System.Text.Encoding]::UTF8.GetString($InputBytes)
@@ -14,7 +15,7 @@ function Get-StrongboxInputPiece {
         foreach ($line in $text.Split("`n")) {
             $line = $line.Trim()
             if ($line.Length -ge 4) { $null = $pieces.Add($line) }
-            if ($line -match '^\w+=(.*)$') {
+            if (-not $LinesOnly -and $line -match '^\w+=(.*)$') {
                 $value = $Matches[1]
                 if ($value -match '^([''"])(.*)\1$') { $value = $Matches[2] }
                 if ($value.Trim().Length -ge 4) { $null = $pieces.Add($value) }
@@ -66,16 +67,20 @@ function Invoke-StrongboxTool {
     param(
         [Parameter(Mandatory)][ValidateSet('ssh', 'railway', 'age', 'age-keygen')][string] $Tool,
         [Parameter(Mandatory)][AllowEmptyCollection()][AllowEmptyString()][string[]] $Arguments,
-        [AllowNull()][AllowEmptyCollection()][byte[]] $InputBytes
+        # Untyped, because PowerShell's own conversion error would show the value.
+        [AllowNull()] $InputBytes
     )
     $ErrorActionPreference = 'Stop'
+    if ($null -ne $InputBytes -and $InputBytes -isnot [byte[]]) {
+        throw 'InputBytes must be a byte array. Nothing was started.'
+    }
     $path = Find-StrongboxTool $Tool
     $isCmd = $path.EndsWith('.cmd', [StringComparison]::OrdinalIgnoreCase)
-    $pieces = Get-StrongboxInputPiece $InputBytes
+    $refused = Get-StrongboxInputPiece $InputBytes -LinesOnly
 
     for ($i = 0; $i -lt $Arguments.Count; $i++) {
         $which = "Argument $($i + 1) for $Tool"
-        foreach ($piece in $pieces) {
+        foreach ($piece in $refused) {
             if ($Arguments[$i].Contains($piece, [StringComparison]::Ordinal)) {
                 throw "$which contains text from its input. A value may only travel by stdin. Nothing was started."
             }
@@ -141,7 +146,7 @@ function Invoke-StrongboxTool {
         [pscustomobject]@{
             ExitCode  = $process.ExitCode
             Output    = [byte[]] $output.ToArray()
-            ErrorText = Hide-StrongboxInput ([System.Text.Encoding]::UTF8.GetString($errors.ToArray())) $pieces
+            ErrorText = Hide-StrongboxInput ([System.Text.Encoding]::UTF8.GetString($errors.ToArray())) (Get-StrongboxInputPiece $InputBytes)
         }
     } finally {
         if ($started -and -not $process.HasExited) { $process.Kill($true) }
