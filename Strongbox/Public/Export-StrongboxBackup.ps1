@@ -28,12 +28,19 @@ function Export-StrongboxBackup {
     $entries = $manifest | Where-Object { $_.status -in 'keep', 'keep-unverified' }
 
     $backupEntries = foreach ($e in $entries) {
-        $info = Get-SecretInfo -Vault $script:StrongboxVaultName -Name $e.newName -ErrorAction SilentlyContinue
-        $value = Get-Secret -Name $e.newName -Vault $script:StrongboxVaultName -AsPlainText -ErrorAction SilentlyContinue
-        if ($null -eq $value) { continue }
+        $resolved = Resolve-StrongboxManifestScope -Entry $e
+        $internalName = Resolve-StrongboxSecretStoreName -Name $e.newName -Scope $resolved.Scope -Project $resolved.Project
+        $info = Get-SecretInfo -Vault $script:StrongboxVaultName -Name $internalName -ErrorAction SilentlyContinue
+        $value = Get-Secret -Name $internalName -Vault $script:StrongboxVaultName -AsPlainText -ErrorAction SilentlyContinue
+        if ($null -eq $value) {
+            Write-Warning "Not backed up: '$internalName' has no readable value in this vault."
+            continue
+        }
         [pscustomobject]@{
             oldName = $e.oldName
             newName = $e.newName
+            scope = $resolved.Scope
+            project = $resolved.Project
             value = $value
             usedBy = $e.usedBy
             purpose = $e.purpose
