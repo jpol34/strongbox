@@ -94,11 +94,12 @@ function Write-StrongboxHiddenNotice {
         $project = Resolve-StrongboxProjectScope
         if ($project -and (Get-StrongboxRecord -Name "${Name}::$project")) { 'hidden' }
     } catch {
-        switch -Wildcard ($_.FullyQualifiedErrorId) {
+        $problem = $_
+        switch -Wildcard ($problem.FullyQualifiedErrorId) {
             # A name too long to be stored with this project cannot be hidden by one of its secrets.
             'StrongboxNameRefused*' { }
             'StrongboxRecordDamaged*' { 'hidden' }
-            default { "'$Name' was stored as the global secret, but whether a project's secret hides it in this folder cannot be told: $($_.Exception.Message)" }
+            default { "'$Name' was stored as the global secret, but whether a project's secret hides it in this folder cannot be told: $($problem.Exception.Message)" }
         }
     }
     if ($line -eq 'hidden') {

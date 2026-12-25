@@ -193,7 +193,7 @@ $Error | Format-List * -Force | Out-String -Width 400
 
         It 'is finished, and says what it cannot tell, when the project is unknown' {
             Set-Location -LiteralPath (New-BrokenRepo)
-            "$(Set-StrongboxSecret -Name 'x' -Value 'made-up' 6>&1)" | Should -Match "'x'.*global.*cannot be told"
+            "$(Set-StrongboxSecret -Name 'x' -Value 'made-up' 6>&1)" | Should -Match "'x'.*global.*cannot be told: The project of the current folder is unknown"
             Get-StoredValue 'x' | Should -BeExactly 'made-up'
         }
     }
