@@ -11,6 +11,8 @@ BeforeAll {
         $env:STRONGBOX_HOME = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
         $script:store = Join-Path $env:STRONGBOX_HOME 'store'
     }
+    function Initialize-Store { $p = $args[0] ?? @{}; InModuleScope Strongbox -Parameters @{ P = $p } { Initialize-StrongboxStore @P } }
+    function Use-NewStore { Use-NewHome; Initialize-Store }
     function Save { $p = $args[0]; InModuleScope Strongbox -Parameters @{ P = $p } { Save-StrongboxRecord @P } }
     function Read-Record { $p = $args[0] ?? @{}; InModuleScope Strongbox -Parameters @{ P = $p } { Get-StrongboxRecord @P } }
     function Remove { $n = $args[0]; InModuleScope Strongbox -Parameters @{ N = $n } { Remove-StrongboxRecord -Name $N } }
@@ -58,8 +60,40 @@ Describe 'The home folder' {
     }
 }
 
-Describe 'Saving and reading a record' {
+Describe 'Creating the store folder' {
     BeforeEach { Use-NewHome }
+
+    It 'makes an empty store that can be used' {
+        Initialize-Store | Should -BeNullOrEmpty
+        Read-Record @{ Name = 'x' } | Should -BeNullOrEmpty
+        @(Read-Record) | Should -HaveCount 0
+        Save @{ Name = 'x'; Value = 'made-up' }
+        Open-Value (Read-Record @{ Name = 'x' }) | Should -BeExactly 'made-up'
+    }
+
+    It 'leaves a store that is there as it is' {
+        Initialize-Store
+        Save @{ Name = 'x'; Value = 'made-up' }
+        Initialize-Store
+        Open-Value (Read-Record @{ Name = 'x' }) | Should -BeExactly 'made-up'
+    }
+
+    It 'makes the store of the home it is given' {
+        $target = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        Initialize-Store @{ StoreHome = $target }
+        Test-Path -LiteralPath (Join-Path $target 'store') -PathType Container | Should -BeTrue
+        Test-Path -LiteralPath $env:STRONGBOX_HOME | Should -BeFalse
+    }
+
+    It 'reports a folder that cannot be made as unusable' {
+        $null = New-Item -ItemType Directory -Path $env:STRONGBOX_HOME
+        [IO.File]::WriteAllText($script:store, '')
+        Assert-Unusable (Get-ThrownError { Initialize-Store }) 'StrongboxStoreUnavailable'
+    }
+}
+
+Describe 'Saving and reading a record' {
+    BeforeEach { Use-NewStore }
 
     It 'stores the documented fields and returns them' {
         Save @{ Name = 'tools.Example'; Value = 'made-up-1'; Purpose = 'Testing'; Owner = 'tools' }
@@ -75,6 +109,7 @@ Describe 'Saving and reading a record' {
         $record.Purpose | Should -Be 'Testing'
         $record.Owner | Should -Be 'tools'
         $record.Damaged | Should -BeFalse
+        $record.Blocked | Should -BeExactly $false
         $record.Created | Should -Be $record.Changed
         $record.Created.Kind | Should -Be 'Utc'
         $record.ValueId | Should -Not -BeNullOrEmpty
@@ -93,16 +128,42 @@ Describe 'Saving and reading a record' {
     }
 
     It 'throws for an absent store folder, and creates nothing' {
-        Assert-Unusable (Get-ThrownError { Read-Record @{ Name = 'x' } }) 'StrongboxStoreUnavailable'
-        Assert-Unusable (Get-ThrownError { Read-Record }) 'StrongboxStoreUnavailable'
-        Assert-Unusable (Get-ThrownError { Remove 'x' }) 'StrongboxStoreUnavailable'
-        Test-Path -LiteralPath $env:STRONGBOX_HOME | Should -BeFalse
+        Use-NewHome
+        $actions = @(
+            { Read-Record @{ Name = 'x' } }
+            { Read-Record }
+            { Remove 'x' }
+            { Save @{ Name = 'x'; Purpose = 'P' } }
+            { Save @{ Name = 'x'; Value = 'made-up' } }
+            { Save @{ Name = 'x'; Value = 'made-up'; IfAbsent = $true } }
+            { Save @{ Name = 'x'; Value = 'made-up'; Force = $true } }
+        )
+        foreach ($action in $actions) {
+            Assert-Unusable (Get-ThrownError $action) 'StrongboxStoreUnavailable'
+            Test-Path -LiteralPath $env:STRONGBOX_HOME | Should -BeFalse
+        }
     }
 
-    It 'still throws when the caller silences errors' {
-        Assert-Unusable (Get-ThrownError {
-                InModuleScope Strongbox { $ErrorActionPreference = 'SilentlyContinue'; Get-StrongboxRecord -Name 'x' }
-            }) 'StrongboxStoreUnavailable'
+    It 'never turns a lost store into an empty one' {
+        Save @{ Name = 'x'; Value = 'made-up' }
+        [IO.Directory]::Move($script:store, "$($script:store)-lost")
+        Assert-Unusable (Get-ThrownError { Save @{ Name = 'y'; Value = 'made-up' } }) 'StrongboxStoreUnavailable'
+        Assert-Unusable (Get-ThrownError { Save @{ Name = 'y'; Purpose = 'P' } }) 'StrongboxStoreUnavailable'
+        Assert-Unusable (Get-ThrownError { Read-Record @{ Name = 'x' } }) 'StrongboxStoreUnavailable'
+        Test-Path -LiteralPath $script:store | Should -BeFalse
+    }
+
+    It 'stops a caller that silences errors: <Case>' -ForEach @(
+        @{ Case = 'an absent store'; Call = "Get-StrongboxRecord -Name 'x'"; Message = '*does not exist*' }
+        @{ Case = 'a relative home'; Call = '$env:STRONGBOX_HOME = ''some\folder''; Get-StrongboxHome'; Message = '*must be a full path*' }
+    ) {
+        # A runspace of its own: a try anywhere up the stack, such as Pester's, makes every throw stop the function.
+        Use-NewHome
+        $shell = [powershell]::Create()
+        try {
+            $null = $shell.AddScript("Import-Module '$script:modulePath'; `$ErrorActionPreference = 'SilentlyContinue'; & (Get-Module Strongbox) { $Call }")
+            { $shell.Invoke() } | Should -Throw $Message
+        } finally { $shell.Dispose() }
     }
 
     It 'keeps purpose and owner when a value is set, and renews changed and valueId' {
@@ -141,6 +202,8 @@ Describe 'Saving and reading a record' {
         $created = [datetime]::new(2025, 1, 2, 3, 4, 5, [DateTimeKind]::Utc).AddTicks(1234567)
         $changed = $created.AddDays(3)
         $target = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        Use-NewHome
+        Initialize-Store @{ StoreHome = $target }
         Save @{ Name = 'x'; Value = 'made-up'; Created = $created; Changed = $changed; ValueId = 'id-1'; StoreHome = $target }
 
         $record = Read-Record @{ Name = 'x'; StoreHome = $target }
@@ -167,7 +230,7 @@ Describe 'Saving and reading a record' {
         $thrown = Get-ThrownError { Save @{ Name = 'x'; Value = "made-up$([char]0xD800)" } }
         Assert-Unusable $thrown 'StrongboxValueRefused'
         ($thrown | Format-List * -Force | Out-String) | Should -Not -Match 'made-up|D800'
-        Test-Path -LiteralPath $env:STRONGBOX_HOME | Should -BeFalse
+        Get-ChildItem -LiteralPath $script:store -Force | Should -BeNullOrEmpty
     }
 
     It 'removes a record, and reports a second removal as not found' {
@@ -188,6 +251,7 @@ Describe 'Saving and reading a record' {
         $script:store = Join-Path $env:STRONGBOX_HOME 'store'
         Push-Location (Join-Path $root 'outside')
         try {
+            Initialize-Store
             Save @{ Name = 'x'; Value = 'made-up-1'; Purpose = 'P' }
             Break-Record 's_y.json'
             Save @{ Name = 'x'; Owner = 'O' }
@@ -204,7 +268,7 @@ Describe 'Saving and reading a record' {
 }
 
 Describe 'Names' {
-    BeforeEach { Use-NewHome }
+    BeforeEach { Use-NewStore }
 
     It 'round-trips <Name>' -ForEach @(
         @{ Name = 'NAME::owner/repo'; Project = 'owner/repo' }
@@ -283,7 +347,7 @@ Describe 'Names' {
 
 Describe 'Damaged records' {
     BeforeEach {
-        Use-NewHome
+        Use-NewStore
         Save @{ Name = 'good'; Value = 'made-up-1' }
         Save @{ Name = 'Bad::owner/repo'; Value = 'made-up-2' }
         $script:badFile = 's_bad%3A%3Aowner%2Frepo.json'
@@ -309,11 +373,13 @@ Describe 'Damaged records' {
         $damaged = $all | Where-Object Damaged
         $damaged.Name | Should -Be 'bad::owner/repo'
         $damaged.Project | Should -Be 'owner/repo'
+        $damaged.Blocked | Should -BeExactly $false
         ($all | Where-Object { -not $_.Damaged }).Name | Should -Be 'good'
 
         $thrown = Get-ThrownError { Read-Record @{ Name = 'Bad::owner/repo' } }
         Assert-Unusable $thrown 'StrongboxRecordDamaged'
         $thrown.Exception.Message | Should -Match 'Bad::owner/repo'
+        $thrown.Exception.Message | Should -Match 'Restore it from a backup, or remove it and set it again\.'
     }
 
     It 'blocks a plain write, a note and -IfAbsent, and leaves the file as it is' {
@@ -366,7 +432,7 @@ Describe 'Damaged records' {
 
 Describe 'Faults while writing' {
     BeforeEach {
-        Use-NewHome
+        Use-NewStore
         Save @{ Name = 'x'; Value = 'made-up-1'; Purpose = 'P' }
         $script:file = Join-Path $script:store 's_x.json'
     }
@@ -426,15 +492,35 @@ Describe 'Faults while writing' {
         } finally { $reader.Dispose() }
     }
 
-    It 'reports a record it cannot open as unusable, and still lists the others' {
+    It 'lists a record <Case> as blocked, beside the others' -ForEach @(
+        @{ Case = 'it cannot open'; Block = {
+                $stream = [IO.File]::Open($script:file, 'Open', 'ReadWrite', 'None')
+                $stream
+            }
+        }
+        @{ Case = 'it can open but not read'; Block = {
+                $stream = [IO.File]::Open($script:file, 'Open', 'ReadWrite', 'ReadWrite')
+                $stream.Lock(0, $stream.Length)
+                $stream
+            }
+        }
+    ) {
         Save @{ Name = 'y'; Value = 'made-up-2' }
-        $blocker = [IO.File]::Open($script:file, 'Open', 'ReadWrite', 'None')
+        $blocker = & $Block
         try {
             Assert-Unusable (Get-ThrownError { Read-Record @{ Name = 'x' } }) 'StrongboxStoreUnavailable'
+            Assert-Unusable (Get-ThrownError { Save @{ Name = 'x'; Value = 'made-up-3'; Force = $true } }) 'StrongboxStoreUnavailable'
             $all = @(Read-Record)
-            ($all | Where-Object Damaged).Name | Should -Be 'x'
-            ($all | Where-Object { -not $_.Damaged }).Name | Should -Be 'y'
+            $all | Should -HaveCount 2
+            $x = $all | Where-Object Name -EQ 'x'
+            $x.Blocked | Should -BeExactly $true
+            $x.Damaged | Should -BeExactly $false
+            $x.Value | Should -BeNullOrEmpty
+            $y = $all | Where-Object Name -EQ 'y'
+            $y.Blocked | Should -BeExactly $false
+            Open-Value $y | Should -BeExactly 'made-up-2'
         } finally { $blocker.Dispose() }
+        Open-Value (Read-Record @{ Name = 'x' }) | Should -BeExactly 'made-up-1'
     }
 
     It 'gives one lock name to one home folder, whatever its spelling' {
@@ -497,6 +583,7 @@ $result = [ordered]@{ role = $Role; id = $Id; problems = @(); rounds = 0; first 
                     $all = @(Get-StrongboxRecord)
                     if (@($all | Where-Object Name -like 'seed.*').Count -ne 5) { $result.problems += 'a seed is not in the list' }
                     foreach ($record in $all) {
+                        if ($record.Blocked) { $result.problems += "blocked $($record.Name)"; continue }
                         if ($record.Damaged) { $result.problems += "damaged $($record.Name)"; continue }
                         if (-not (Open-Value $record).StartsWith("$($record.Name)#")) { $result.problems += "wrong value in $($record.Name)" }
                     }
@@ -566,7 +653,7 @@ $result = [ordered]@{ role = $Role; id = $Id; problems = @(); rounds = 0; first 
     }
 
     BeforeEach {
-        Use-NewHome
+        Use-NewStore
         foreach ($n in 1..5) { Save @{ Name = "seed.$n"; Value = "seed.$n#made-up" } }
         Save @{ Name = 'shared'; Value = 'shared#0-0'; Purpose = '0'; Owner = '0' }
     }

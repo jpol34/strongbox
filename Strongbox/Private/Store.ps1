@@ -187,12 +187,13 @@ function ConvertFrom-StrongboxRecordBytes {
         ValueId = $text.valueId
         Value   = $text.value
         Damaged = $false
+        Blocked = $false
     }
 }
 
-function New-StrongboxDamagedRecord {
-    # The file name is all that can be trusted, so the name comes back in lower case.
-    param([Parameter(Mandatory)][string] $Path)
+function New-StrongboxUnusableRecord {
+    # The file name is all there is to go by, so the name comes back in lower case.
+    param([Parameter(Mandatory)][string] $Path, [switch] $Damaged, [switch] $Blocked)
     $name = [Uri]::UnescapeDataString([IO.Path]::GetFileNameWithoutExtension($Path).Substring(2))
     [pscustomobject]@{
         Name    = $name
@@ -203,7 +204,8 @@ function New-StrongboxDamagedRecord {
         Changed = $null
         ValueId = $null
         Value   = $null
-        Damaged = $true
+        Damaged = [bool]$Damaged
+        Blocked = [bool]$Blocked
     }
 }
 
@@ -212,9 +214,21 @@ function New-StrongboxStoreAbsentError {
     New-StrongboxError -Id 'StrongboxStoreUnavailable' -Category ResourceUnavailable -Message "The Strongbox store cannot be used: the folder '$([IO.Path]::Combine($StoreHome, 'store'))' does not exist."
 }
 
+function Initialize-StrongboxStore {
+    # Only for install, import and the move tool. Anywhere else, creating the folder would turn a lost store into an empty one.
+    param([string] $StoreHome = (Get-StrongboxHome))
+    $ErrorActionPreference = 'Stop'
+    $store = [IO.Path]::Combine($StoreHome, 'store')
+    try {
+        $null = [IO.Directory]::CreateDirectory($store)
+    } catch {
+        throw (New-StrongboxError -Id 'StrongboxStoreUnavailable' -Category ResourceUnavailable -Message "The Strongbox store cannot be used: the folder '$store' cannot be created ($($_.Exception.GetBaseException().GetType().Name)).")
+    }
+}
+
 function New-StrongboxDamagedError {
     param([Parameter(Mandatory)][string] $Name)
-    New-StrongboxError -Id 'StrongboxRecordDamaged' -Category InvalidData -Name $Name -Message "The record of secret '$Name' is damaged. Restore it from a backup, set the secret again with force, or remove it."
+    New-StrongboxError -Id 'StrongboxRecordDamaged' -Category InvalidData -Name $Name -Message "The record of secret '$Name' is damaged. Restore it from a backup, or remove it and set it again."
 }
 
 function Get-StrongboxRecord {
@@ -222,8 +236,9 @@ function Get-StrongboxRecord {
     .SYNOPSIS
         Returns one record or all of them, with the value still protected.
     .DESCRIPTION
-        With -Name: the record, or null when the usable store holds none; a damaged record throws.
-        Without -Name: every record, where a damaged one has Damaged set and only its name and project.
+        With -Name: the record, or null when the usable store holds none; a damaged or blocked record throws.
+        Without -Name: every record. Damaged marks one whose bytes do not parse, Blocked one whose file cannot be read;
+        both carry only a name and project. A blocked record may be healthy, so it must not be replaced.
     #>
     param([string] $Name, [string] $StoreHome = (Get-StrongboxHome))
     $ErrorActionPreference = 'Stop'
@@ -255,11 +270,16 @@ function Get-StrongboxRecord {
             $bytes = Read-StrongboxFile -Path $path
             # Removed since the folder was listed.
             if ($null -eq $bytes) { continue }
-            $record = ConvertFrom-StrongboxRecordBytes -Bytes $bytes -Path $path
         } catch [IO.DirectoryNotFoundException] {
             throw (New-StrongboxStoreAbsentError -StoreHome $StoreHome)
         } catch {
-            $record = New-StrongboxDamagedRecord -Path $path
+            New-StrongboxUnusableRecord -Path $path -Blocked
+            continue
+        }
+        try {
+            $record = ConvertFrom-StrongboxRecordBytes -Bytes $bytes -Path $path
+        } catch {
+            $record = New-StrongboxUnusableRecord -Path $path -Damaged
         }
         $record
     }
@@ -277,6 +297,7 @@ function Save-StrongboxRecord {
     .DESCRIPTION
         A project inside -Name ('NAME::owner/repo') wins over -Project. An empty -Purpose or -Owner clears that note.
         -Created, -Changed, -ValueId and -StoreHome are for import and the move tool.
+        Throws when there is no store folder, and never creates it.
     #>
     param(
         [Parameter(Mandatory)][string] $Name,
@@ -311,7 +332,6 @@ function Save-StrongboxRecord {
 
     $lock = $null
     try {
-        $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
         $lock = Enter-StrongboxLock -StoreHome $StoreHome
 
         $damaged = $false
