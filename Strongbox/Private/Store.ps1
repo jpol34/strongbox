@@ -1,4 +1,7 @@
 $script:StrongboxUtf8 = [Text.UTF8Encoding]::new($false, $true)
+# For values. The strict encoding quotes what it cannot convert in its exception, and PowerShell keeps even a caught one in $Error.
+# This one puts in a replacement character instead, so converting there and back shows whether anything was lost.
+$script:StrongboxValueUtf8 = [Text.UTF8Encoding]::new($false, $false)
 
 function New-StrongboxError {
     # Callers match on the id and the wording: only GetSecretNotFound may say "not found", "missing" or "unreadable".
@@ -322,9 +325,9 @@ function Save-StrongboxRecord {
         if ($Value -eq '') {
             throw (New-StrongboxError -Id 'StrongboxValueRefused' -Category InvalidArgument -Name $Name -Message "The value for secret '$Name' is refused: it is empty.")
         }
-        # The encoder's own error shows a character of the value, so it is not passed on.
-        $bytes = try { $script:StrongboxUtf8.GetBytes($Value) } catch { $null }
-        if ($null -eq $bytes) {
+        $bytes = $script:StrongboxValueUtf8.GetBytes($Value)
+        # Ordinal, because -ceq ignores some characters.
+        if (-not [string]::Equals($script:StrongboxValueUtf8.GetString($bytes), $Value, [StringComparison]::Ordinal)) {
             throw (New-StrongboxError -Id 'StrongboxValueRefused' -Category InvalidArgument -Name $Name -Message "The value for secret '$Name' is refused: it is not valid Unicode text.")
         }
         $protected = [Convert]::ToBase64String((Protect-StrongboxBytes -Bytes $bytes))

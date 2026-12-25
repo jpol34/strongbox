@@ -24,6 +24,20 @@ BeforeAll {
         try { & $Action | Out-Null } catch { return $_ }
         throw 'Expected an error, and none was thrown.'
     }
+    function Get-ErrorText {
+        # Everything $Error holds, inner exceptions included. Bytes and characters come out in hexadecimal, each in brackets.
+        foreach ($entry in $global:Error) {
+            $entry | Format-List * -Force | Out-String -Width 4000
+            if ($entry -is [Management.Automation.ErrorRecord]) { "$($entry.TargetObject) $($entry.InvocationInfo.BoundParameters.Values)" }
+            for ($fault = $entry.Exception ?? $entry; $fault -is [Exception]; $fault = $fault.InnerException) {
+                $fault.ToString()
+                foreach ($property in $fault.PSObject.Properties) {
+                    if ($property.Value -is [byte[]]) { -join ($property.Value | ForEach-Object { '[{0:X2}]' -f $_ }) }
+                    elseif ($property.Value -is [char]) { '[{0:X4}]' -f [int]$property.Value }
+                }
+            }
+        }
+    }
     function Assert-Unusable($ErrorRecord, [string] $Id) {
         $ErrorRecord.FullyQualifiedErrorId | Should -Match "^$Id(,|$)"
         $ErrorRecord.Exception.Message | Should -Not -Match 'not found|missing|unreadable'
@@ -231,6 +245,20 @@ Describe 'Saving and reading a record' {
         Assert-Unusable $thrown 'StrongboxValueRefused'
         ($thrown | Format-List * -Force | Out-String) | Should -Not -Match 'made-up|D800'
         Get-ChildItem -LiteralPath $script:store -Force | Should -BeNullOrEmpty
+    }
+
+    It 'leaves no part of a refused value in $Error' {
+        foreach ($broken in [char]0xD83D, [char]0xDD11) {
+            foreach ($value in "made-up$broken", "${broken}made-up") {
+                $global:Error.Clear()
+                $thrown = Get-ThrownError { Save @{ Name = 'x'; Value = $value } }
+                $text = Get-ErrorText | Out-String
+                Assert-Unusable $thrown 'StrongboxValueRefused'
+                $text | Should -Match 'StrongboxValueRefused'
+                # 6D 61 64 65 is 'made'.
+                $text | Should -Not -Match 'made-up|(\\u|\[)(D83D|DD11)|6D\W*61\W*64\W*65'
+            }
+        }
     }
 
     It 'removes a record, and reports a second removal as not found' {
