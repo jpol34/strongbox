@@ -458,6 +458,7 @@ Describe 'Export-StrongboxBackup / Import-StrongboxBackup' {
         $freshManifestPath = Join-Path $TestDrive 'fresh-manifest.json'
         '[]' | Set-Content -LiteralPath $freshManifestPath
         Mock -ModuleName Strongbox Get-StrongboxManifestPath { $freshManifestPath }
+        Mock -ModuleName Strongbox Get-SecretInfo { }
         Mock -ModuleName Strongbox Set-Secret { }
         Mock -ModuleName Strongbox Set-SecretInfo { }
 
@@ -468,6 +469,60 @@ Describe 'Export-StrongboxBackup / Import-StrongboxBackup' {
         }
         $restoredManifest = Get-Content -LiteralPath $freshManifestPath -Raw | ConvertFrom-Json
         $restoredManifest.newName | Should -Contain 'tools.Example'
+    }
+
+    It 'round-trips a project secret and a global one that share a name' {
+        @(
+            [pscustomobject]@{ oldName = 'A'; newName = 'tools.Example'; usedBy = @('x'); purpose = 'g'; status = 'keep' }
+            [pscustomobject]@{ oldName = 'B'; newName = 'tools.Example'; usedBy = @('x'); purpose = 'p'; status = 'keep'; scope = 'project'; project = 'owner/myapp' }
+        ) | ConvertTo-Json | Set-Content -LiteralPath $manifestPath
+        Mock -ModuleName Strongbox Get-Secret { "value of $Name" }
+        $backupPath = Join-Path $TestDrive 'backup-scoped.json'
+        $pass = ConvertTo-SecureString 'pass' -AsPlainText -Force
+        Export-StrongboxBackup -Path $backupPath -Passphrase $pass
+
+        $freshManifestPath = Join-Path $TestDrive 'fresh-scoped.json'
+        '[]' | Set-Content -LiteralPath $freshManifestPath
+        Mock -ModuleName Strongbox Get-StrongboxManifestPath { $freshManifestPath }
+        Mock -ModuleName Strongbox Get-SecretInfo { }
+        Mock -ModuleName Strongbox Set-Secret { }
+        Mock -ModuleName Strongbox Set-SecretInfo { }
+        Import-StrongboxBackup -Path $backupPath -Passphrase $pass
+
+        foreach ($expected in 'tools.Example', 'tools.Example::owner/myapp') {
+            Should -Invoke -ModuleName Strongbox Set-Secret -Times 1 -Exactly -ParameterFilter {
+                $Name -eq $expected -and $Secret -eq "value of $expected"
+            }
+        }
+        $restored = @(Get-Content -LiteralPath $freshManifestPath -Raw | ConvertFrom-Json)
+        $restored.Count | Should -Be 2
+        ($restored | Where-Object scope -eq 'project').project | Should -Be 'owner/myapp'
+    }
+
+    It 'warns about an entry whose value cannot be read' {
+        Mock -ModuleName Strongbox Get-Secret { }
+        Export-StrongboxBackup -Path (Join-Path $TestDrive 'empty.json') -Passphrase (ConvertTo-SecureString 'pass' -AsPlainText -Force) -WarningVariable warned -WarningAction SilentlyContinue
+        "$warned" | Should -BeLike "*Not backed up: 'tools.Example'*"
+    }
+
+    It 'keeps a vault secret the manifest does not track unless -Force is given' {
+        $backupPath = Join-Path $TestDrive 'backup-untracked.json'
+        $pass = ConvertTo-SecureString 'pass' -AsPlainText -Force
+        Export-StrongboxBackup -Path $backupPath -Passphrase $pass
+        '[]' | Set-Content -LiteralPath $manifestPath
+        Mock -ModuleName Strongbox Set-Secret { }
+        Mock -ModuleName Strongbox Set-SecretInfo { }
+
+        Import-StrongboxBackup -Path $backupPath -Passphrase $pass
+        Should -Invoke -ModuleName Strongbox Set-Secret -Times 0
+        Import-StrongboxBackup -Path $backupPath -Passphrase $pass -Force
+        Should -Invoke -ModuleName Strongbox Set-Secret -Times 1 -Exactly
+    }
+
+    It 'marks the file as format 2, which older importers reject' {
+        $backupPath = Join-Path $TestDrive 'backup-format.json'
+        Export-StrongboxBackup -Path $backupPath -Passphrase (ConvertTo-SecureString 'pass' -AsPlainText -Force)
+        (Get-Content -LiteralPath $backupPath -Raw | ConvertFrom-Json).strongboxBackup | Should -Be 2
     }
 
     It 'fails to decrypt with the wrong passphrase' {

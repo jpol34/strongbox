@@ -3,7 +3,7 @@ function Import-StrongboxBackup {
     .SYNOPSIS
         Restores a backup created by Export-StrongboxBackup into the current vault + manifest.
     .DESCRIPTION
-        By default, skips any secret name that already exists in the current manifest, so a
+        By default, skips any secret that already exists in the current manifest or vault, so a
         restore never silently clobbers something newer. Pass -Force to overwrite existing
         entries too.
     .PARAMETER Path
@@ -20,7 +20,7 @@ function Import-StrongboxBackup {
     )
     Assert-StrongboxVault
     $envelope = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
-    if ($envelope.strongboxBackup -ne 1) { throw "Not a recognized Strongbox backup file: $Path" }
+    if ($envelope.strongboxBackup -notin 1, 2) { throw "Not a recognized Strongbox backup file: $Path" }
 
     $salt = [Convert]::FromBase64String($envelope.salt)
     $nonce = [Convert]::FromBase64String($envelope.nonce)
@@ -55,19 +55,26 @@ function Import-StrongboxBackup {
     $restored = 0
     $skipped = 0
     foreach ($e in $payload.entries) {
-        $existing = $manifest | Where-Object { $_.newName -eq $e.newName }
-        if ($existing -and -not $Force) {
-            Write-Host "Skipping '$($e.newName)' - already in manifest (use -Force to overwrite)."
+        $resolved = Resolve-StrongboxManifestScope -Entry $e
+        $internalName = Resolve-StrongboxSecretStoreName -Name $e.newName -Scope $resolved.Scope -Project $resolved.Project
+        $existing = $manifest | Where-Object {
+            $candidate = Resolve-StrongboxManifestScope -Entry $_
+            $_.newName -eq $e.newName -and $candidate.Scope -eq $resolved.Scope -and $candidate.Project -eq $resolved.Project
+        }
+        $inVault = Get-SecretInfo -Name $internalName -Vault $script:StrongboxVaultName -ErrorAction SilentlyContinue |
+            Where-Object Name -eq $internalName
+        if (($existing -or $inVault) -and -not $Force) {
+            Write-Host "Skipping '$internalName' - already in $(if ($existing) { 'manifest' } else { 'vault' }) (use -Force to overwrite)."
             $skipped++
             continue
         }
 
-        Set-Secret -Name $e.newName -Secret $e.value -Vault $script:StrongboxVaultName
+        Set-Secret -Name $internalName -Secret $e.value -Vault $script:StrongboxVaultName
         $metadata = @{}
         if ($e.owner) { $metadata.Owner = $e.owner }
         if ($e.rotationDays) { $metadata.RotationDays = $e.rotationDays }
         if ($e.lastRotated) { $metadata.LastRotated = $e.lastRotated }
-        if ($metadata.Count -gt 0) { Set-SecretInfo -Name $e.newName -Vault $script:StrongboxVaultName -Metadata $metadata }
+        if ($metadata.Count -gt 0) { Set-SecretInfo -Name $internalName -Vault $script:StrongboxVaultName -Metadata $metadata }
 
         if (-not $existing) {
             $entry = [ordered]@{
@@ -77,6 +84,7 @@ function Import-StrongboxBackup {
                 purpose = $e.purpose
                 status = $e.status
             }
+            if ($resolved.Scope -eq 'project') { $entry.scope = 'project'; $entry.project = $resolved.Project }
             if ($e.rotationDays) { $entry.rotationDays = $e.rotationDays }
             $manifest += [pscustomobject]$entry
         }

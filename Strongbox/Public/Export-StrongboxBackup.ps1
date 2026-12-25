@@ -28,12 +28,19 @@ function Export-StrongboxBackup {
     $entries = $manifest | Where-Object { $_.status -in 'keep', 'keep-unverified' }
 
     $backupEntries = foreach ($e in $entries) {
-        $info = Get-SecretInfo -Vault $script:StrongboxVaultName -Name $e.newName -ErrorAction SilentlyContinue
-        $value = Get-Secret -Name $e.newName -Vault $script:StrongboxVaultName -AsPlainText -ErrorAction SilentlyContinue
-        if ($null -eq $value) { continue }
+        $resolved = Resolve-StrongboxManifestScope -Entry $e
+        $internalName = Resolve-StrongboxSecretStoreName -Name $e.newName -Scope $resolved.Scope -Project $resolved.Project
+        $info = Get-SecretInfo -Vault $script:StrongboxVaultName -Name $internalName -ErrorAction SilentlyContinue
+        $value = Get-Secret -Name $internalName -Vault $script:StrongboxVaultName -AsPlainText -ErrorAction SilentlyContinue
+        if ($null -eq $value) {
+            Write-Warning "Not backed up: '$internalName' has no readable value in this vault."
+            continue
+        }
         [pscustomobject]@{
             oldName = $e.oldName
             newName = $e.newName
+            scope = $resolved.Scope
+            project = $resolved.Project
             value = $value
             usedBy = $e.usedBy
             purpose = $e.purpose
@@ -76,7 +83,9 @@ function Export-StrongboxBackup {
     }
 
     $envelope = [pscustomobject]@{
-        strongboxBackup = 1
+        # Format 2 entries carry a scope. An importer that only knows format 1 would restore a
+        # project secret as the global one, so it has to reject this file.
+        strongboxBackup = 2
         salt = [Convert]::ToBase64String($salt)
         nonce = [Convert]::ToBase64String($nonce)
         tag = [Convert]::ToBase64String($tag)
