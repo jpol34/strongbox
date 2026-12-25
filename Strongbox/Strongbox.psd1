@@ -69,10 +69,7 @@ PowerShellVersion = '7.0'
 # NestedModules = @()
 
 # Functions to export from this module, for best performance, do not use wildcards and do not delete the entry, use an empty array if there are no functions to export.
-FunctionsToExport = 'Get-StrongboxSecret', 'Set-StrongboxSecret', 'Remove-StrongboxSecret',
-               'Import-StrongboxSecretEnv', 'Get-StrongboxSecretHeaders', 'Test-Strongbox',
-               'Get-StrongboxSecretList', 'Export-StrongboxBackup', 'Import-StrongboxBackup',
-               'New-StrongboxPassword'
+FunctionsToExport = '*'
 
 # Cmdlets to export from this module, for best performance, do not use wildcards and do not delete the entry, use an empty array if there are no cmdlets to export.
 CmdletsToExport = '*'
