@@ -26,6 +26,35 @@ function Invoke-StrongboxProjectGit {
     } finally { $process.Dispose() }
 }
 
+function Get-StrongboxRealFolder {
+    # Asks Windows where a folder really is, behind every junction, symbolic link and mapped or subst drive.
+    param([Parameter(Mandatory)][string] $Path)
+    if (-not $script:StrongboxWin32Path) {
+        # Emitted, because Add-Type starts a compiler and takes about a second.
+        $handle = [Microsoft.Win32.SafeHandles.SafeFileHandle]
+        $assembly = [System.Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly([System.Reflection.AssemblyName] 'StrongboxWin32Path', 'Run')
+        $type = $assembly.DefineDynamicModule('StrongboxWin32Path').DefineType('StrongboxWin32Path', 'Public, Class')
+        foreach ($call in @(
+                @{ Name = 'CreateFileW'; Returns = $handle; Takes = [string], [uint32], [uint32], [IntPtr], [uint32], [uint32], [IntPtr] }
+                @{ Name = 'GetFinalPathNameByHandleW'; Returns = [uint32]; Takes = $handle, [char[]], [uint32], [uint32] }
+            )) {
+            $method = $type.DefinePInvokeMethod($call.Name, 'kernel32.dll', 'Public, Static, PinvokeImpl', 'Standard', $call.Returns, [type[]] $call.Takes, 'Winapi', 'Unicode')
+            $method.SetImplementationFlags('PreserveSig')
+        }
+        $script:StrongboxWin32Path = $type.CreateType()
+    }
+    # No access is asked for, every sharing is allowed, and the flag for backup is what opens a folder.
+    $opened = $script:StrongboxWin32Path::CreateFileW($Path, 0, 7, [IntPtr]::Zero, 3, 0x02000000, [IntPtr]::Zero)
+    try {
+        $buffer = [char[]]::new(32768)
+        $length = $opened.IsInvalid ? 0 : $script:StrongboxWin32Path::GetFinalPathNameByHandleW($opened, $buffer, $buffer.Length, 0)
+        if ($length -eq 0 -or $length -ge $buffer.Length) {
+            throw (New-StrongboxError -Id 'StrongboxProjectUnknown' -Category ResourceUnavailable -Message "The project of the current folder is unknown: Windows cannot say where the folder is. Go to another folder, or give the secret's full name, NAME::owner/repo.")
+        }
+        [string]::new($buffer, 0, $length) -replace '^\\\\\?\\UNC\\', '\\' -replace '^\\\\\?\\', ''
+    } finally { $opened.Dispose() }
+}
+
 function Resolve-StrongboxProjectScope {
     <#
     .SYNOPSIS
@@ -47,8 +76,8 @@ function Resolve-StrongboxProjectScope {
 
     if ($PWD.Provider.Name -ne 'FileSystem') { return $null }
 
-    # Links are followed first: the parents of a junction are not those of the folder it leads to.
-    $dir = [System.IO.DirectoryInfo]::new((Resolve-StrongboxFolderPath -Path $PWD.ProviderPath))
+    # The parents of a junction or a subst drive are not those of the folder it leads to.
+    $dir = [System.IO.DirectoryInfo]::new((Get-StrongboxRealFolder -Path $PWD.ProviderPath))
     while ($dir -and -not (Test-Path -LiteralPath (Join-Path $dir.FullName '.git'))) { $dir = $dir.Parent }
     if (-not $dir) { return $null }
     $gitPath = Join-Path $dir.FullName '.git'

@@ -232,6 +232,28 @@ Describe 'Which secret a name stands for' {
         }
     }
 
+    It 'finds the repo behind a drive letter made with subst, at <Case>' -ForEach @(
+        @{ Case = 'its root, without an origin'; Origin = $null; Below = '' }
+        @{ Case = 'one of its folders'; Origin = 'https://example.invalid/owner/repo.git'; Below = 'deep' }
+    ) {
+        $repo = New-Repo $Origin
+        $folder = Join-Path $repo $Below
+        $null = New-Item -ItemType Directory -Force -Path (Join-Path $folder 'er')
+        if (-not $Origin) { Save @{ Name = "KEY::$(Split-Path -Leaf $repo)"; Value = 'made-up-project' } }
+        $used = [IO.DriveInfo]::GetDrives().Name
+        $drive = 'Z', 'Y', 'X', 'W', 'V', 'U', 'T' | Where-Object { "${_}:\" -notin $used } | Select-Object -First 1
+        subst "${drive}:" $folder
+        try {
+            foreach ($place in "${drive}:\", "${drive}:\er") {
+                Set-Location -LiteralPath $place
+                Get-StrongboxSecret -Name 'KEY' | Should -BeExactly 'made-up-project'
+            }
+        } finally {
+            Set-Location -LiteralPath $TestDrive
+            subst "${drive}:" /D
+        }
+    }
+
     It 'asks this folder''s own repo when the environment has <Case>' -ForEach @(
         @{ Case = 'GIT_DIR'; Set = { @{ GIT_DIR = "$other/.git" } } }
         @{ Case = 'GIT_COMMON_DIR'; Set = { @{ GIT_COMMON_DIR = "$other/.git" } } }
@@ -799,6 +821,19 @@ Start-Sleep -Seconds 2
             $run.Errors | Should -Match 'id=StrongboxClipboardFailed'
             $run.Errors | Should -Not -Match 'clears in|could not be cleared'
             [IO.File]::ReadAllText($script:clipboardFile) | Should -BeExactly ''
+        }
+
+        It 'gives no warning when a held clipboard refused the copy' {
+            $run = Invoke-Copy @'
+& (Get-Module Strongbox) {
+    function script:Set-StrongboxClipboard { throw (New-StrongboxClipboardError 'Nothing was copied.') }
+    function script:Get-StrongboxClipboard { throw 'held' }
+}
+try { Show-StrongboxSecret -Name x -To clipboard -Real } catch { [Console]::Error.WriteLine("id=$($_.FullyQualifiedErrorId)") }
+Start-Sleep -Seconds 12
+'@
+            $run.Errors | Should -Match 'id=StrongboxClipboardFailed'
+            $run.Errors | Should -Not -Match 'could not be cleared'
         }
 
         It 'prints no notice when the copy fails' {

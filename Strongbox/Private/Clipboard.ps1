@@ -121,15 +121,18 @@ function Get-StrongboxClipboard { ${function:Get-StrongboxClipboard} }
                 if ($left -gt 0) { Start-Sleep -Milliseconds $left }
             }
             # Set-Clipboard fails without an error while another program holds the clipboard, so each try reads it again.
+            $there = [bool]$Shared.Deadline
             for ($i = 0; $i -lt 20; $i++) {
                 try {
                     if (-not [string]::Equals((Get-StrongboxClipboard), $Shared.Value, 'Ordinal')) { return }
+                    $there = $true
                     Set-StrongboxClipboard -Value ''
                     if (-not [string]::Equals((Get-StrongboxClipboard), $Shared.Value, 'Ordinal')) { return }
                 } catch { }
                 Start-Sleep -Milliseconds 500
             }
-            [Console]::Error.WriteLine('Strongbox: the clipboard could not be cleared, so it may still hold the copied value.')
+            # A copy that failed, on a clipboard nobody could read since, most likely never arrived.
+            if ($there) { [Console]::Error.WriteLine('Strongbox: the clipboard could not be cleared, so it may still hold the copied value.') }
         } finally { $Shared.Value = $null }
     }.ToString()
     $clearing = [powershell]::Create()
