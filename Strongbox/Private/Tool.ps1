@@ -63,11 +63,14 @@ function ConvertTo-StrongboxQuotedArgument {
     '"' + ($Argument -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
 }
 
-function Invoke-StrongboxTool {
+function Resolve-StrongboxToolCall {
+    <#
+    Returns the program's path, or throws when Invoke-StrongboxTool would refuse the call. It starts nothing, so a
+    sender can check a call before it records one.
+    #>
     param(
-        [Parameter(Mandatory)][ValidateSet('ssh', 'railway', 'age', 'age-keygen')][string] $Tool,
+        [Parameter(Mandatory)][string] $Tool,
         [Parameter(Mandatory)][AllowEmptyCollection()][AllowEmptyString()][string[]] $Arguments,
-        # Untyped, because PowerShell's own conversion error would show the value.
         [AllowNull()] $InputBytes
     )
     $ErrorActionPreference = 'Stop'
@@ -76,6 +79,7 @@ function Invoke-StrongboxTool {
     }
     $path = Find-StrongboxTool $Tool
     $isCmd = $path.EndsWith('.cmd', [StringComparison]::OrdinalIgnoreCase)
+    if ($isCmd -and $path.Contains('%')) { throw "$Tool is at $path, and a .cmd cannot be started safely from a path with a percent sign." }
     $refused = Get-StrongboxInputPiece $InputBytes -LinesOnly
 
     for ($i = 0; $i -lt $Arguments.Count; $i++) {
@@ -92,6 +96,20 @@ function Invoke-StrongboxTool {
         }
     }
 
+    $path
+}
+
+function Invoke-StrongboxTool {
+    param(
+        [Parameter(Mandatory)][ValidateSet('ssh', 'railway', 'age', 'age-keygen')][string] $Tool,
+        [Parameter(Mandatory)][AllowEmptyCollection()][AllowEmptyString()][string[]] $Arguments,
+        # Untyped, because PowerShell's own conversion error would show the value.
+        [AllowNull()] $InputBytes
+    )
+    $ErrorActionPreference = 'Stop'
+    $path = Resolve-StrongboxToolCall -Tool $Tool -Arguments $Arguments -InputBytes $InputBytes
+    $isCmd = $path.EndsWith('.cmd', [StringComparison]::OrdinalIgnoreCase)
+
     # ssh keeps the first value it sees for an option, so these win over later ones.
     $all = $Tool -eq 'ssh' ? @('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15') + $Arguments : $Arguments
     $isGit = -not $isCmd -and [System.IO.File]::Exists((Join-Path (Split-Path $path) 'msys-2.0.dll'))
@@ -99,7 +117,6 @@ function Invoke-StrongboxTool {
 
     $start = [System.Diagnostics.ProcessStartInfo]::new()
     if ($isCmd) {
-        if ($path.Contains('%')) { throw "$Tool is at $path, and a .cmd cannot be started safely from a path with a percent sign." }
         $start.FileName = Join-Path ([Environment]::SystemDirectory) 'cmd.exe'
         $start.Arguments = "/d /e:on /v:off /s /c `"`"$path`" $line`""
         # Keeps cmd.exe from running a program of the same name in the current folder.
