@@ -297,6 +297,16 @@ Describe 'Which secret a name stands for' {
         Get-StrongboxSecret -Name 'KEY' | Should -BeExactly 'made-up-global'
     }
 
+    It 'reads in a folder whose path is over 260 characters, <Case>' -ForEach @(
+        @{ Case = 'in a repo'; Around = { New-Repo 'https://example.invalid/owner/repo.git' }; Expected = 'made-up-project' }
+        @{ Case = 'outside any repo'; Around = { New-Folder }; Expected = 'made-up-global' }
+    ) {
+        $folder = Join-Path (. $Around) ('a' * 100) ('b' * 100) ('c' * 100)
+        $null = [IO.Directory]::CreateDirectory($folder)
+        Set-Location -LiteralPath $folder
+        Get-StrongboxSecret -Name 'KEY' | Should -BeExactly $Expected
+    }
+
     It 'reads in a hidden folder' {
         $folder = New-Folder
         [IO.File]::SetAttributes($folder, 'Directory, Hidden')
@@ -603,7 +613,7 @@ public static class StrongboxWin32Clipboard {
     public static bool CloseClipboard() { Closed++; return true; }
     public static bool EmptyClipboard() { Emptied++; Data.Clear(); return true; }
     public static uint RegisterClipboardFormat(string n) { Formats.Add(n); return (uint)(50000 + Formats.Count); }
-    public static IntPtr GlobalAlloc(uint f, UIntPtr n) { if (Fail == "alloc") return IntPtr.Zero; var p = Marshal.AllocHGlobal((int)n); sizes[p] = (int)n; Live++; return p; }
+    public static IntPtr GlobalAlloc(uint f, UIntPtr n) { if (Fail == "alloc" || (Fail == "marks" && (int)n == 4)) return IntPtr.Zero; var p = Marshal.AllocHGlobal((int)n); sizes[p] = (int)n; Live++; return p; }
     public static IntPtr GlobalLock(IntPtr p) { return Fail == "lock" ? IntPtr.Zero : p; }
     public static bool GlobalUnlock(IntPtr p) { return true; }
     public static IntPtr GlobalFree(IntPtr p) { Live--; Marshal.FreeHGlobal(p); return IntPtr.Zero; }
@@ -665,8 +675,11 @@ try { & (Get-Module Strongbox) { Set-StrongboxClipboard -Value 'made-up' } } cat
         $result.live | Should -Be 0
     }
 
-    It 'keeps the text and says so on stderr when a mark is refused' {
-        $result = Invoke-Clipboard '[StrongboxWin32Clipboard]::Fail = "flags"'
+    It 'keeps the text and says so on stderr when <Case>' -ForEach @(
+        @{ Case = 'a mark is refused'; Fail = 'flags' }
+        @{ Case = 'there is no memory for a mark'; Fail = 'marks' }
+    ) {
+        $result = Invoke-Clipboard "[StrongboxWin32Clipboard]::Fail = '$Fail'"
         $result.id | Should -BeExactly ''
         $result.text | Should -BeExactly "made-up`0"
         $result.errors | Should -Match 'CanUploadToCloudClipboard'

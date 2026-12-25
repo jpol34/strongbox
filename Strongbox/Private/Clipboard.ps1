@@ -70,9 +70,12 @@ function Set-StrongboxClipboardWindows {
 
         foreach ($formatName in 'CanIncludeInClipboardHistory', 'CanUploadToCloudClipboard') {
             $format = [StrongboxWin32Clipboard]::RegisterClipboardFormat($formatName)
-            $block = New-StrongboxClipboardBlock -Bytes ([BitConverter]::GetBytes([int32]0))
-            $owned.Add($block)
-            if ([StrongboxWin32Clipboard]::SetClipboardData($format, $block) -eq [IntPtr]::Zero) {
+            $block = [IntPtr]::Zero
+            try {
+                $block = New-StrongboxClipboardBlock -Bytes ([BitConverter]::GetBytes([int32]0))
+                $owned.Add($block)
+            } catch { }
+            if ($block -eq [IntPtr]::Zero -or [StrongboxWin32Clipboard]::SetClipboardData($format, $block) -eq [IntPtr]::Zero) {
                 # The value is already on the clipboard, so the copy stands.
                 [Console]::Error.WriteLine("Strongbox: the clipboard mark '$formatName' could not be set, so Windows may keep the copied value in its clipboard history or sync it.")
                 continue

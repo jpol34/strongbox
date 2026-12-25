@@ -43,8 +43,14 @@ function Get-StrongboxRealFolder {
         }
         $script:StrongboxWin32Path = $type.CreateType()
     }
+    # Only this form of a path may be longer than 260 characters.
+    $long = switch -Wildcard ([System.IO.Path]::GetFullPath($Path)) {
+        '\\[?.]\*' { $_; break }
+        '\\*' { '\\?\UNC\' + $_.Substring(2); break }
+        default { '\\?\' + $_ }
+    }
     # No access is asked for, every sharing is allowed, and the flag for backup is what opens a folder.
-    $opened = $script:StrongboxWin32Path::CreateFileW($Path, 0, 7, [IntPtr]::Zero, 3, 0x02000000, [IntPtr]::Zero)
+    $opened = $script:StrongboxWin32Path::CreateFileW($long, 0, 7, [IntPtr]::Zero, 3, 0x02000000, [IntPtr]::Zero)
     try {
         $buffer = [char[]]::new(32768)
         $length = $opened.IsInvalid ? 0 : $script:StrongboxWin32Path::GetFinalPathNameByHandleW($opened, $buffer, $buffer.Length, 0)
