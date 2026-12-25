@@ -126,7 +126,11 @@ Describe 'Set-StrongboxSecret' {
         @{ Case = 'none'; Arguments = @{} }
         @{ Case = 'an empty text'; Arguments = @{ Value = '' } }
         @{ Case = 'null'; Arguments = @{ Value = $null } }
-        @{ Case = 'a secure string, which would be stored as its type name,'; Arguments = @{ Value = [Security.SecureString]::new() } }
+        @{ Case = 'a secure string'; Arguments = @{ Value = [Security.SecureString]::new() } }
+        @{ Case = 'a list of lines'; Arguments = @{ Value = @('made-up-1', 'made-up-2') } }
+        @{ Case = 'a list of one line'; Arguments = @{ Value = @('made-up-1') } }
+        @{ Case = 'a number, whose text can differ from what was typed,'; Arguments = @{ Value = 0123 } }
+        @{ Case = 'a hashtable'; Arguments = @{ Value = @{ a = 'made-up-1' } } }
     ) {
         Save @{ Name = 'x'; Value = 'made-up' }
         Assert-Error (Get-ThrownError { Set-StrongboxSecret -Name 'x' @Arguments }) 'StrongboxValueRefused'
@@ -136,7 +140,7 @@ Describe 'Set-StrongboxSecret' {
     }
 
     It 'no longer takes -RotationDays, and stores nothing then' {
-        { Set-StrongboxSecret -Name 'x' -Value 'made-up' -RotationDays 90 } | Should -Throw '*RotationDays*'
+        Assert-Error (Get-ThrownError { Set-StrongboxSecret -Name 'x' -Value 'made-up' -RotationDays 90 }) 'StrongboxArgumentRefused'
         Get-StoredName | Should -BeNullOrEmpty
     }
 
@@ -157,6 +161,41 @@ $Error | Format-List * -Force | Out-String -Width 400
         $run.Output | Should -Match 'stopped here'
         # PowerShell quotes the source line in an error, so the script above does not spell the value out.
         "$($run.Output)$($run.Errors)" | Should -Not -Match 'made-up-value'
+    }
+
+    Context 'a global write inside a repo' {
+        BeforeEach { Set-Location -LiteralPath (New-Repo) }
+
+        It 'says that <Case> hides it, and how to name that one' -ForEach @(
+            @{ Case = 'a project secret'; Prepare = { } }
+            @{ Case = 'a damaged project record'; Prepare = { Set-Damage 'x::owner/repo' } }
+        ) {
+            Save @{ Name = 'x::owner/repo'; Value = 'made-up' }
+            . $Prepare
+            $said = @(Set-StrongboxSecret -Name 'x' -Value 'made-up-2' 6>&1)
+            $said | Should -HaveCount 1
+            $said[0] | Should -BeOfType [Management.Automation.InformationRecord]
+            "$said" | Should -Match "global.*'x::owner/repo'"
+            "$said" | Should -Not -Match 'made-up'
+            Get-StoredValue 'x' | Should -BeExactly 'made-up-2'
+        }
+
+        It 'says nothing when no project secret hides it' {
+            Save @{ Name = 'x::owner/other'; Value = 'made-up' }
+            Set-StrongboxSecret -Name 'x' -Value 'made-up' 6>&1 | Should -BeNullOrEmpty
+            Set-StrongboxSecret -Name ('k' * 195) -Value 'made-up' 6>&1 | Should -BeNullOrEmpty
+        }
+
+        It 'says nothing about a write to the project''s secret' {
+            Set-StrongboxSecret -Name 'x' -Value 'made-up' -Scope Project 6>&1 | Should -BeNullOrEmpty
+            Set-StrongboxSecret -Name 'x::owner/repo' -Value 'made-up' 6>&1 | Should -BeNullOrEmpty
+        }
+
+        It 'is finished, and says what it cannot tell, when the project is unknown' {
+            Set-Location -LiteralPath (New-BrokenRepo)
+            "$(Set-StrongboxSecret -Name 'x' -Value 'made-up' 6>&1)" | Should -Match "'x'.*global.*cannot be told"
+            Get-StoredValue 'x' | Should -BeExactly 'made-up'
+        }
     }
 
     Context '-IfAbsent' {
@@ -282,6 +321,25 @@ Describe 'Set-StrongboxNote' {
         Set-StrongboxNote -Name 'x' -Purpose 'project'
         (Get-Record 'x::owner/repo').Purpose | Should -BeExactly 'project'
         (Get-Record 'x').Purpose | Should -BeExactly 'why'
+    }
+
+    It 'says which secret a short name stood for inside a repo: <Case>' -ForEach @(
+        @{ Case = 'the global one'; Stored = 'x'; Says = "'x'.*global" }
+        @{ Case = 'the project''s'; Stored = 'x::owner/repo'; Says = "'x::owner/repo'.*of project 'owner/repo'" }
+    ) {
+        Save @{ Name = $Stored; Value = 'made-up' }
+        Set-Location -LiteralPath (New-Repo)
+        $said = @(Set-StrongboxNote -Name 'X' -Purpose 'because' 6>&1)
+        $said | Should -HaveCount 1
+        $said[0] | Should -BeOfType [Management.Automation.InformationRecord]
+        "$said" | Should -MatchExactly $Says
+        (Get-Record $Stored).Purpose | Should -BeExactly 'because'
+    }
+
+    It 'says nothing when the name holds the project' {
+        Save @{ Name = 'x::owner/repo'; Value = 'made-up' }
+        Set-Location -LiteralPath (New-Repo)
+        Set-StrongboxNote -Name 'x::owner/repo' -Purpose 'because' 6>&1 | Should -BeNullOrEmpty
     }
 
     It 'refuses a call without a note' {
@@ -428,6 +486,33 @@ Describe 'Remove-StrongboxSecret' {
         Get-StoredName | Should -Be @('x', 'x::owner/other')
     }
 
+    It 'says which secret a short name stood for inside a repo, the project''s first and then the global one' {
+        Save @{ Name = 'x::owner/repo'; Value = 'made-up' }
+        Set-Location -LiteralPath (New-Repo)
+        $said = @(Remove-StrongboxSecret -Name 'X' 6>&1)
+        $said | Should -HaveCount 1
+        $said[0] | Should -BeOfType [Management.Automation.InformationRecord]
+        "$said" | Should -MatchExactly "'x::owner/repo'.*of project 'owner/repo'"
+        Get-StoredName | Should -Be @('x')
+        $said = @(Remove-StrongboxSecret -Name 'X' 6>&1)
+        $said | Should -HaveCount 1
+        "$said" | Should -MatchExactly "'x'.*global"
+        Get-StoredName | Should -BeNullOrEmpty
+    }
+
+    It 'says nothing when the name holds the project' {
+        Save @{ Name = 'x::owner/repo'; Value = 'made-up' }
+        Set-Location -LiteralPath (New-Repo)
+        Remove-StrongboxSecret -Name 'x::owner/repo' 6>&1 | Should -BeNullOrEmpty
+    }
+
+    It 'is finished when the project can no longer be told afterwards' {
+        $script:asked = 0
+        Mock -ModuleName Strongbox Resolve-StrongboxProjectScope { if ($script:asked++) { throw 'git is gone' }; 'owner/repo' }
+        "$(Remove-StrongboxSecret -Name 'x' 6>&1)" | Should -Match "'x'.*global"
+        Get-StoredName | Should -BeNullOrEmpty
+    }
+
     It 'removes the project named, and never the global one in its place' {
         Assert-Error (Get-ThrownError { Remove-StrongboxSecret -Name 'x::owner/repo' }) 'GetSecretNotFound'
         Save @{ Name = 'x::owner/repo'; Value = 'made-up' }
@@ -560,6 +645,28 @@ Describe 'The writing commands' {
         Get-StoredName | Should -BeNullOrEmpty
     }
 
+    It '<Command> refuses an argument it has no place for, and shows no part of it' -ForEach $script:commands {
+        Save @{ Name = 'x'; Value = 'old'; Purpose = 'before' }
+        $before = Get-Record 'x' | ConvertTo-Json
+        $given = ($More.GetEnumerator() | ForEach-Object { "$($_.Key) = '$($_.Value)'" }) -join '; '
+        # PowerShell quotes the source line in an error, so the script does not spell the value out.
+        $run = Invoke-Child @"
+`$secret = 'made-up' + '-value'; `$words = `$secret, `$secret; `$given = @{ $given }
+`$ErrorActionPreference = 'SilentlyContinue'
+foreach (`$call in { $Command -Name x @given `$secret }, { $Command -Name x @given @words }, { $Command -Name x @given -Vaule `$secret },
+    { $Command -Name x @given -Vaule:`$secret }, { $Command -Name x @given -Forse }, { $Command -Nmae `$secret @given }) {
+    try { & `$call *>&1 | Out-String; 'went on' } catch { "id=`$(`$_.FullyQualifiedErrorId)"; "`$_" }
+}
+Get-Error -Newest 10 | Out-String -Width 400
+`$Error | Format-List * -Force | Out-String -Width 400
+"@
+        [regex]::Matches($run.Output, '(?m)^id=StrongboxArgumentRefused') | Should -HaveCount 6
+        $run.Output | Should -Not -Match 'went on'
+        "$($run.Output)$($run.Errors)" | Should -Not -Match 'made-up-value'
+        Get-Record 'x' | ConvertTo-Json | Should -BeExactly $before
+        Get-StoredName | Should -Be @('x')
+    }
+
     It '<Command> throws without a store folder, and creates nothing' -ForEach $script:commands {
         [IO.Directory]::Delete($script:store, $true)
         Assert-Error (Get-ThrownError { & $Command -Name 'x' @More }) 'StrongboxStoreUnavailable'
@@ -568,6 +675,8 @@ Describe 'The writing commands' {
 
     It 'stop a caller that silences errors: <Call>' -ForEach @(
         @{ Call = 'Set-StrongboxSecret -Name x -Value $null'; Message = '*is refused*' }
+        @{ Call = 'Set-StrongboxSecret -Name x -Value one, two'; Message = '*is refused*' }
+        @{ Call = 'Set-StrongboxSecret x one two'; Message = '*refused*' }
         @{ Call = 'Set-StrongboxSecret -Name x -Value made-up -Scope Projekt -ErrorAction SilentlyContinue'; Message = '*is refused*' }
         @{ Call = 'Set-StrongboxSecret -Name x -Value made-up -Scope Project'; Message = '*project*' }
         @{ Call = 'Set-StrongboxNote -Name none -Purpose why'; Message = '*not found*' }

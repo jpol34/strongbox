@@ -15,9 +15,11 @@ function New-StrongboxPassword {
         [int] $Length = 24,
         [string] $Purpose,
         [string] $Owner,
-        [switch] $Force
+        [switch] $Force,
+        [Parameter(ValueFromRemainingArguments, DontShow)][object[]] $Extra
     )
     $ErrorActionPreference = 'Stop'
+    if ($PSBoundParameters.ContainsKey('Extra')) { throw (New-StrongboxArgumentError) }
 
     $null = Get-StrongboxRecordPath -Name $Name -StoreHome (Get-StrongboxHome)
     if ($null -ne (Split-StrongboxStoredName -Name $Name).Project) {
