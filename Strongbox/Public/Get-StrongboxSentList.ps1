@@ -12,6 +12,9 @@ function Get-StrongboxSentList {
           unknown      the secret's record, the store, or the target's own file cannot be read
         A target whose own file cannot be read has one row without a Name, and may hold any secret. Damaged says that
         the file does not parse, Blocked that it cannot be opened.
+        A target whose damaged file was replaced from a backup has such a row too, after its other rows, and neither
+        mark. It may hold any secret sent to it after Time, at any place but those in Settled, where a send has replaced
+        everything since. Settled is null in every other row.
     #>
     [CmdletBinding()]
     param()
@@ -32,7 +35,7 @@ function Get-StrongboxSentList {
     foreach ($file in $sent) {
         $row = [ordered]@{
             Project = $file.Project; Target = $file.Target; Place = $null; Name = $null; State = 'unknown'; Time = $null
-            Damaged = $file.Damaged; Blocked = $file.Blocked
+            Damaged = $file.Damaged; Blocked = $file.Blocked; Settled = $null
         }
         if ($file.Damaged -or $file.Blocked) { [pscustomobject]$row; continue }
         foreach ($entry in $file.Entries) {
@@ -46,6 +49,13 @@ function Get-StrongboxSentList {
             elseif ($secret.ValueId -cne $entry.ValueId) { 'out of date' }
             elseif ($entry.State -eq 'may-hold') { 'may hold' }
             else { 'current' }
+            [pscustomobject]$row
+        }
+        if ($file.Unknown) {
+            $row.Place = $row.Name = $null
+            $row.State = 'unknown'
+            $row.Time = $file.Unknown.Since
+            $row.Settled = @($file.Unknown.Settled | ForEach-Object Place)
             [pscustomobject]$row
         }
     }

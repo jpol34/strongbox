@@ -83,13 +83,27 @@ function ConvertFrom-StrongboxSentBytes {
         if ($root.GetProperty('format').GetInt32() -ne 1) { throw 'format' }
         $project = $root.GetProperty('project').GetString()
         $target = $root.GetProperty('target').GetString()
+        $parse = { param($Text) [datetime]::ParseExact($Text, 'o', [cultureinfo]::InvariantCulture, 'RoundtripKind').ToUniversalTime() }
+        $unknown = $null
+        $element = [Text.Json.JsonElement]::new()
+        if ($root.TryGetProperty('unknown', [ref] $element)) {
+            $unknown = [pscustomobject]@{
+                Since   = & $parse $element.GetProperty('since').GetString()
+                Until   = & $parse $element.GetProperty('until').GetString()
+                Settled = @(foreach ($item in $element.GetProperty('settled').EnumerateArray()) {
+                        $settled = [pscustomobject]@{ Place = $item.GetProperty('place').GetString(); Time = & $parse $item.GetProperty('time').GetString() }
+                        if ($null -eq $settled.Place) { throw 'settled' }
+                        $settled
+                    })
+            }
+        }
         $entries = @(foreach ($item in $root.GetProperty('secrets').EnumerateArray()) {
                 $entry = [pscustomobject]@{
                     Name    = $item.GetProperty('name').GetString()
                     Place   = $item.GetProperty('place').GetString()
                     ValueId = $item.GetProperty('valueId').GetString()
                     State   = $item.GetProperty('state').GetString()
-                    Time    = [datetime]::ParseExact($item.GetProperty('time').GetString(), 'o', [cultureinfo]::InvariantCulture, 'RoundtripKind').ToUniversalTime()
+                    Time    = & $parse $item.GetProperty('time').GetString()
                 }
                 if (-not $entry.Name -or $null -eq $entry.Place -or -not $entry.ValueId -or $entry.State -cnotin 'may-hold', 'sent') { throw 'entry' }
                 $entry
@@ -97,22 +111,24 @@ function ConvertFrom-StrongboxSentBytes {
     } finally { $document.Dispose() }
     $storeHome = [IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName($Path))
     if ((Get-StrongboxSentPath -Project $project -Target $target -StoreHome $storeHome) -ne $Path) { throw 'target' }
-    [pscustomobject]@{ Project = $project; Target = $target; Entries = $entries; Damaged = $false; Blocked = $false }
+    [pscustomobject]@{ Project = $project; Target = $target; Entries = $entries; Unknown = $unknown; Damaged = $false; Blocked = $false }
 }
 
 function New-StrongboxUnusableSent {
     # The file name is all there is to go by, so both names come back in lower case.
     param([Parameter(Mandatory)][string] $Path, [switch] $Damaged, [switch] $Blocked)
     $project, $target = [IO.Path]::GetFileNameWithoutExtension($Path).Substring(2).Split('=', 2) | ForEach-Object { [Uri]::UnescapeDataString($_) }
-    [pscustomobject]@{ Project = $project; Target = $target; Entries = @(); Damaged = [bool]$Damaged; Blocked = [bool]$Blocked }
+    [pscustomobject]@{ Project = $project; Target = $target; Entries = @(); Unknown = $null; Damaged = [bool]$Damaged; Blocked = [bool]$Blocked }
 }
 
 function Get-StrongboxSentRecord {
     <#
     .SYNOPSIS
-        Returns every sent record as stored: Project, Target, Entries (Name, Place, ValueId, State, Time), Damaged and Blocked.
+        Returns every sent record as stored: Project, Target, Entries (Name, Place, ValueId, State, Time), Unknown, Damaged and Blocked.
     .DESCRIPTION
         Damaged marks a file that does not parse, Blocked one that cannot be opened. Both have no entries.
+        Unknown is null, or stands for sends that a damaged file took with it: any secret sent between Since and Until, to
+        any place but the ones in Settled (Place, Time), which a finished send replaced whole at that time.
     #>
     param([string] $StoreHome = (Get-StrongboxHome))
     $ErrorActionPreference = 'Stop'
@@ -144,6 +160,152 @@ function Get-StrongboxSentRecord {
     }
 }
 
+function ConvertTo-StrongboxSentItem {
+    # The shape of a sent record in its file and in a backup.
+    param(
+        [Parameter(Mandatory)][string] $Project,
+        [Parameter(Mandatory)][string] $Target,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]] $Entries,
+        [Parameter(Mandatory)][AllowNull()][object] $Unknown
+    )
+    $time = { param($Value) $Value.ToString('o', [cultureinfo]::InvariantCulture) }
+    $item = [ordered]@{
+        format  = 1
+        project = $Project
+        target  = $Target
+        secrets = @(foreach ($entry in $Entries | Sort-Object Name, Place, Time) {
+                [ordered]@{
+                    name    = $entry.Name
+                    place   = $entry.Place
+                    valueId = $entry.ValueId
+                    state   = $entry.State
+                    time    = & $time $entry.Time
+                }
+            })
+    }
+    if ($Unknown) {
+        $item.unknown = [ordered]@{
+            since   = & $time $Unknown.Since
+            until   = & $time $Unknown.Until
+            settled = @(foreach ($settled in $Unknown.Settled | Sort-Object Place) { [ordered]@{ place = $settled.Place; time = & $time $settled.Time } })
+        }
+    }
+    $item
+}
+
+function Write-StrongboxSentFile {
+    param(
+        [Parameter(Mandatory)][string] $Path,
+        [Parameter(Mandatory)][string] $Project,
+        [Parameter(Mandatory)][string] $Target,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]] $Entries,
+        [Parameter(Mandatory)][AllowNull()][object] $Unknown
+    )
+    $json = ConvertTo-StrongboxSentItem -Project $Project -Target $Target -Entries $Entries -Unknown $Unknown | ConvertTo-Json -Depth 6
+    Write-StrongboxFile -Path $Path -Bytes $script:StrongboxUtf8.GetBytes($json)
+}
+
+function Merge-StrongboxSentEntry {
+    <#
+    .SYNOPSIS
+        Returns this home's entries, and as may-hold those that only the backup has.
+    .DESCRIPTION
+        An entry of the backup is left out only when this home says that the same secret was sent to the same place later.
+        One that both have takes the later time, because that comparison relies on it. When the backup's is the later
+        and says may-hold, so does the result.
+    #>
+    param([Parameter(Mandatory)][AllowEmptyCollection()][object[]] $Mine, [Parameter(Mandatory)][AllowEmptyCollection()][object[]] $Theirs)
+    $entries = [Collections.Generic.List[object]]::new()
+    $byKey = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    $sentAt = [Collections.Generic.Dictionary[string, datetime]]::new([StringComparer]::Ordinal)
+    foreach ($entry in $Mine) {
+        $entry = $entry.PSObject.Copy()
+        $entries.Add($entry)
+        $spot = "$($entry.Name.ToLowerInvariant())`n$($entry.Place)"
+        $byKey["$spot`n$($entry.ValueId)"] = $entry
+        if ($entry.State -eq 'sent' -and (-not $sentAt.ContainsKey($spot) -or $entry.Time -gt $sentAt[$spot])) { $sentAt[$spot] = $entry.Time }
+    }
+    foreach ($entry in $Theirs) {
+        $spot = "$($entry.Name.ToLowerInvariant())`n$($entry.Place)"
+        $same = $byKey["$spot`n$($entry.ValueId)"]
+        if ($same) {
+            if ($entry.Time -gt $same.Time) {
+                $same.Time = $entry.Time
+                if ($entry.State -eq 'may-hold') { $same.State = 'may-hold' }
+            }
+            continue
+        }
+        if ($sentAt.ContainsKey($spot) -and $sentAt[$spot] -gt $entry.Time) { continue }
+        $entry = $entry.PSObject.Copy()
+        $entry.State = 'may-hold'
+        $entries.Add($entry)
+    }
+    $entries
+}
+
+function Merge-StrongboxSentUnknown {
+    # A place stays settled only when none of the unknown sends of either side can still be there.
+    param([Parameter(Mandatory)][AllowNull()][object] $Mine, [Parameter(Mandatory)][AllowNull()][object] $Theirs)
+    if (-not $Mine -or -not $Theirs) { return $Mine ?? $Theirs }
+    $times = foreach ($side in $Mine, $Theirs) {
+        $places = [Collections.Generic.Dictionary[string, datetime]]::new([StringComparer]::Ordinal)
+        foreach ($settled in $side.Settled) { $places[$settled.Place] = $settled.Time }
+        $places
+    }
+    $sides = @(@{ Own = $times[0]; Other = $times[1]; Until = $Mine.Until }, @{ Own = $times[1]; Other = $times[0]; Until = $Theirs.Until })
+    $all = [Collections.Generic.HashSet[string]]::new([string[]](@($times[0].Keys) + @($times[1].Keys)), [StringComparer]::Ordinal)
+    [pscustomobject]@{
+        Since   = $Mine.Since -lt $Theirs.Since ? $Mine.Since : $Theirs.Since
+        Until   = $Mine.Until -gt $Theirs.Until ? $Mine.Until : $Theirs.Until
+        Settled = @(foreach ($place in $all) {
+                $open = $sides | Where-Object { -not $_.Own.ContainsKey($place) -and $_.Other[$place] -le $_.Until }
+                if (-not $open) {
+                    $known = foreach ($side in $times) { if ($side.ContainsKey($place)) { $side[$place] } }
+                    [pscustomobject]@{ Place = $place; Time = @($known | Sort-Object)[-1] }
+                }
+            })
+    }
+}
+
+function Restore-StrongboxSent {
+    <#
+    .SYNOPSIS
+        Brings one sent record of a backup into a home. Only for import, which holds the store's lock.
+    .DESCRIPTION
+        -Current is what Get-StrongboxSentRecord returned for the target under that lock, or null. Without one, the
+        backup's record is written as it is. A healthy one is merged with it, and written only when that changes it.
+        A damaged one is set aside as .damaged. It may have known of sends that the backup, made at -Made, does not, so
+        the backup's entries then say may-hold, and the record says that later sends are unknown.
+    #>
+    param(
+        [Parameter(Mandatory)][object] $Sent,
+        [Parameter(Mandatory)][AllowNull()][object] $Current,
+        [Parameter(Mandatory)][datetime] $Made,
+        [Parameter(Mandatory)][string] $StoreHome
+    )
+    $ErrorActionPreference = 'Stop'
+    $path = Get-StrongboxSentPath -Project $Sent.Project -Target $Sent.Target -StoreHome $StoreHome
+    $new = @{ Project = $Sent.Project; Target = $Sent.Target; Entries = $Sent.Entries; Unknown = $Sent.Unknown }
+    if ($Current.Damaged) {
+        Write-StrongboxFile -Path "$path.damaged" -Bytes (Read-StrongboxFile -Path $path)
+        foreach ($entry in $new.Entries) { $entry.State = 'may-hold' }
+        $since = $Sent.Unknown -and $Sent.Unknown.Since -lt $Made ? $Sent.Unknown.Since : $Made
+        $new.Unknown = [pscustomobject]@{ Since = $since; Until = [datetime]::UtcNow; Settled = @() }
+    } elseif ($Current) {
+        $old = @{ Project = $Current.Project; Target = $Current.Target; Entries = $Current.Entries; Unknown = $Current.Unknown }
+        $new = @{
+            Project = $Current.Project
+            Target  = $Current.Target
+            Entries = @(Merge-StrongboxSentEntry -Mine $Current.Entries -Theirs $Sent.Entries)
+            Unknown = Merge-StrongboxSentUnknown -Mine $Current.Unknown -Theirs $Sent.Unknown
+        }
+        $before, $after = foreach ($item in $old, $new) { ConvertTo-StrongboxSentItem @item | ConvertTo-Json -Depth 6 }
+        if ([string]::Equals($before, $after, [StringComparison]::Ordinal)) { return }
+    }
+    $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
+    Write-StrongboxSentFile -Path $path @new
+}
+
 function Save-StrongboxSent {
     <#
     .SYNOPSIS
@@ -155,6 +317,7 @@ function Save-StrongboxSent {
         An entry is one secret, one place and one valueId. may-hold adds or renews its entry and leaves the others.
         sent settles its entry and drops the secret's other values at that place. With -Replace, for a target replaced
         whole, it drops every other entry at that place too, and may-hold turns those entries to may-hold until then.
+        Sends that the record calls unknown stay unknown, except at a place where a -Replace send has ended.
         The sender must hold the lock from Enter-StrongboxSendLock from before its first call until after its last.
         This function does not take it: without it, sent can drop what another sender delivers.
         Throws when the earlier entries cannot be read, so a sender must stop when the first call fails.
@@ -194,12 +357,14 @@ function Save-StrongboxSent {
         $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
         $bytes = Read-StrongboxFile -Path $path
         $old = @()
+        $unknown = $null
         if ($null -ne $bytes) {
             $file = try { ConvertFrom-StrongboxSentBytes -Bytes $bytes -Path $path } catch { $null }
             if (-not $file) {
                 throw (New-StrongboxError -Id 'StrongboxRecordDamaged' -Category InvalidData -Name $Target -Message "The record of what target '$Target' of '$Project' holds is damaged, so nothing was added to it. Restore '$path' from a backup, or delete it once you know which secrets the target holds.")
             }
             $old = $file.Entries
+            $unknown = $file.Unknown
         }
 
         $kept = foreach ($entry in $old) {
@@ -217,22 +382,11 @@ function Save-StrongboxSent {
         $added = foreach ($record in $given.Values) {
             [pscustomobject]@{ Name = $record.Name; Place = $Place; ValueId = $record.ValueId; State = $State; Time = $now }
         }
+        if ($unknown -and $Replace -and $State -eq 'sent') {
+            $unknown.Settled = @($unknown.Settled | Where-Object { -not $_.Place.Equals($Place) }) + [pscustomobject]@{ Place = $Place; Time = $now }
+        }
 
-        $json = [ordered]@{
-            format  = 1
-            project = $Project
-            target  = $Target
-            secrets = @(foreach ($entry in @($kept) + @($added) | Sort-Object Name, Place, Time) {
-                    [ordered]@{
-                        name    = $entry.Name
-                        place   = $entry.Place
-                        valueId = $entry.ValueId
-                        state   = $entry.State
-                        time    = $entry.Time.ToString('o', [cultureinfo]::InvariantCulture)
-                    }
-                })
-        } | ConvertTo-Json -Depth 4
-        Write-StrongboxFile -Path $path -Bytes $script:StrongboxUtf8.GetBytes($json)
+        Write-StrongboxSentFile -Path $path -Project $Project -Target $Target -Entries (@($kept) + @($added)) -Unknown $unknown
     } catch {
         $fault = $_.Exception.GetBaseException()
         if ($fault -isnot [IO.IOException] -and $fault -isnot [UnauthorizedAccessException]) { throw }
