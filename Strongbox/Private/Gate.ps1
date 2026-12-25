@@ -74,10 +74,10 @@ function Read-StrongboxValue {
         if ($Record.Damaged -or -not $Record.Value) { throw (New-StrongboxDamagedError -Name $name) }
 
         if ($Use -in 'print', 'clipboard' -and -not $Real -and $name -ne 'tools.StrongboxSelfTest' -and -not (Test-StrongboxInteractive)) {
-            throw (New-StrongboxError -Id 'StrongboxShowRefused' -Category PermissionDenied -Name $name -Message "Showing secret '$name' is refused, because nobody is at a terminal. Use 'strongbox run <command>' instead: it gives the command the secrets its project declares and masks them in the output.")
+            throw (New-StrongboxError -Id 'StrongboxShowRefused' -Category PermissionDenied -Name $name -Message "Showing secret '$name' is refused, because nobody is at a terminal. Use 'strongbox run <command>' instead: it gives the command the secrets its project declares and masks them in the output. Git Bash's own window does not count as a terminal: there, use PowerShell or Windows Terminal.")
         }
 
-        # The errors caught here can quote bytes of the value, so none is passed on.
+        # A caught error stays in $Error, so nothing here may throw one that quotes the value. These two quote nothing.
         $protected = $null
         try { $protected = [Convert]::FromBase64String($Record.Value) } catch { }
         if ($null -eq $protected) { throw (New-StrongboxDamagedError -Name $name) }
@@ -86,9 +86,8 @@ function Read-StrongboxValue {
         if ($null -eq $bytes) {
             throw (New-StrongboxError -Id 'StrongboxValueLocked' -Category SecurityError -Name $name -Message "Windows cannot open the value of secret '$name': it was protected under another account, or this account's profile was reset. Restore it from a backup.")
         }
-        $value = $null
-        try { $value = $script:StrongboxUtf8.GetString($bytes) } catch { }
-        if ($null -eq $value) { throw (New-StrongboxDamagedError -Name $name) }
+        $value = $script:StrongboxValueUtf8.GetString($bytes)
+        if (-not [Linq.Enumerable]::SequenceEqual([byte[]]$script:StrongboxValueUtf8.GetBytes($value), [byte[]]$bytes)) { throw (New-StrongboxDamagedError -Name $name) }
 
         # Logged before the value is handed over: the masking hook hides only the reads it finds in the log.
         if (-not $logged) {

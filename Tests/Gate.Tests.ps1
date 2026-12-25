@@ -42,6 +42,20 @@ BeforeAll {
         try { & $Action | Out-Null } catch { return $_ }
         throw 'Expected an error, and none was thrown.'
     }
+    function Get-ErrorText {
+        # Everything $Error holds, inner exceptions included. Bytes and characters come out in hexadecimal, each in brackets.
+        foreach ($entry in $global:Error) {
+            $entry | Format-List * -Force | Out-String -Width 4000
+            if ($entry -is [Management.Automation.ErrorRecord]) { "$($entry.TargetObject) $($entry.InvocationInfo.BoundParameters.Values)" }
+            for ($fault = $entry.Exception ?? $entry; $fault -is [Exception]; $fault = $fault.InnerException) {
+                $fault.ToString()
+                foreach ($property in $fault.PSObject.Properties) {
+                    if ($property.Value -is [byte[]]) { -join ($property.Value | ForEach-Object { '[{0:X2}]' -f $_ }) }
+                    elseif ($property.Value -is [char]) { '[{0:X4}]' -f [int]$property.Value }
+                }
+            }
+        }
+    }
     function Assert-Unusable($ErrorRecord, [string] $Id) {
         $ErrorRecord.FullyQualifiedErrorId | Should -Match "^$Id(,|$)"
         $ErrorRecord.Exception.Message | Should -Not -Match 'not found|missing|unreadable'
@@ -152,6 +166,8 @@ Describe 'Showing a value' {
         $thrown = Get-ThrownError { Read-Value @{ Record = (Read-Record @{ Name = 'tools.Example' }); Use = $Use } }
         Assert-Unusable $thrown 'StrongboxShowRefused'
         $thrown.Exception.Message | Should -Match 'strongbox run'
+        $thrown.Exception.Message | Should -Match 'Git Bash.*PowerShell or Windows Terminal'
+        $thrown.Exception.Message | Should -Not -Match '-Real'
         $thrown.Exception.Message | Should -Match 'tools\.Example'
         Test-Path -LiteralPath $script:log | Should -BeFalse
     }
@@ -256,6 +272,29 @@ Describe 'Values that cannot be given out' {
         Assert-Unusable $thrown 'StrongboxRecordDamaged'
         $thrown.Exception.ToString() | Should -Not -Match '\[FF\]'
         Test-Path -LiteralPath $script:log | Should -BeFalse
+    }
+
+    It 'leaves no part of the value in $Error when it is <Case>' -ForEach @(
+        @{ Case = 'not base64'; Id = 'StrongboxRecordDamaged'; Make = { 'made-up!' } }
+        @{ Case = 'sealed by another account'; Id = 'StrongboxValueLocked'; Make = { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('made-up')) } }
+        @{ Case = 'cut off inside a character'; Id = 'StrongboxRecordDamaged'; Make = { New-SealedValue ([Text.Encoding]::UTF8.GetBytes('made-up') + [byte[]](0xF0, 0x9F, 0x94)) } }
+        @{ Case = 'half a surrogate pair'; Id = 'StrongboxRecordDamaged'; Make = { New-SealedValue ([Text.Encoding]::UTF8.GetBytes('made-up') + [byte[]](0xED, 0xA0, 0x80)) } }
+    ) {
+        $record = [pscustomobject]@{ Name = 'x'; Value = (& $Make); Damaged = $false; Blocked = $false }
+        $global:Error.Clear()
+        $thrown = Get-ThrownError { Read-Value @{ Record = $record; Use = 'code' } }
+        $text = Get-ErrorText | Out-String
+        Assert-Unusable $thrown $Id
+        $text | Should -Match $Id
+        # 6D 61 64 65 is 'made', and bWFkZS is the start of 'made-up' in base64.
+        $text | Should -Not -Match 'made-up|bWFkZS|\[(F0|9F|94|ED|A0|80)\]|6D\W*61\W*64\W*65'
+    }
+
+    It 'gives out valid text that holds a replacement character, a byte order mark and a zero-width joiner' {
+        $value = -join [char[]](0xFEFF, 0x61, 0xFFFD, 0x200D, 0x62)
+        Save @{ Name = 'x'; Value = $value }
+        $read = Read-Value @{ Record = (Read-Record @{ Name = 'x' }); Use = 'code' }
+        [string]::Equals($read, $value, 'Ordinal') | Should -BeTrue
     }
 
     It 'refuses <Case> without asking for anything' -ForEach @(
