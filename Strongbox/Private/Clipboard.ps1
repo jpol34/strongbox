@@ -152,10 +152,10 @@ function Copy-StrongboxValue {
         $shared.Value = $Value
         Set-StrongboxClipboard -Value $Value
         $shared.Deadline = [datetime]::UtcNow.AddSeconds($seconds)
-    } catch {
-        $shared.Value = $null
-        throw
-    } finally { $shared.Copied.Set() }
+    } finally {
+        # Without a deadline, the clearing clears at once whatever of the value a failed copy left.
+        $shared.Copied.Set()
+    }
 
     # The clearing of an earlier copy would cut this one's time short when both hold the same value.
     if ($script:StrongboxClipboardClearing) { $script:StrongboxClipboardClearing.Dispose() }

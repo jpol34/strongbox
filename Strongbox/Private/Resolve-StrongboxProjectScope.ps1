@@ -47,8 +47,8 @@ function Resolve-StrongboxProjectScope {
 
     if ($PWD.Provider.Name -ne 'FileSystem') { return $null }
 
-    # -Force, because Get-Item does not see a hidden folder without it.
-    $dir = Get-Item -LiteralPath $PWD -Force
+    # Links are followed first: the parents of a junction are not those of the folder it leads to.
+    $dir = [System.IO.DirectoryInfo]::new((Resolve-StrongboxFolderPath -Path $PWD.ProviderPath))
     while ($dir -and -not (Test-Path -LiteralPath (Join-Path $dir.FullName '.git'))) { $dir = $dir.Parent }
     if (-not $dir) { return $null }
     $gitPath = Join-Path $dir.FullName '.git'
@@ -66,9 +66,9 @@ function Resolve-StrongboxProjectScope {
         $answer = Invoke-StrongboxProjectGit -GitPath $gitPath -Arguments 'rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir'
         if ($answer.ExitCode -eq 0 -and $answer.Lines.Count -eq 2) {
             $own, $common = $answer.Lines | ForEach-Object { [System.IO.DirectoryInfo]::new($_) }
-            if ($common.Name -eq '.git') { return $common.Parent.Name }
-            # A main checkout whose git data is kept elsewhere, such as a submodule.
+            # A main checkout, whose git data may be kept elsewhere, as a submodule's is.
             if ($own.FullName -eq $common.FullName) { return $dir.Name }
+            if ($common.Name -eq '.git') { return $common.Parent.Name }
             $what = 'the repo has no origin, and this worktree does not lead to a main checkout'
         }
     }

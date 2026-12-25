@@ -205,6 +205,33 @@ Describe 'Which secret a name stands for' {
         Get-StrongboxSecret -Name 'KEY' | Should -BeExactly 'made-up-local'
     }
 
+    It 'takes the folder name when the git data kept elsewhere is in a folder called .git' {
+        $repo = Join-Path (New-Folder) 'apart'
+        git init --quiet --separate-git-dir (Join-Path (New-Folder) '.git') $repo
+        Save @{ Name = 'KEY::apart'; Value = 'made-up-local' }
+        Set-Location -LiteralPath $repo
+        Get-StrongboxSecret -Name 'KEY' | Should -BeExactly 'made-up-local'
+    }
+
+    It 'finds the repo that a junction leads into, from <Case>' -ForEach @(
+        @{ Case = 'outside any repo'; Around = { New-Folder } }
+        @{ Case = 'inside another repo'; Around = { New-Repo 'https://example.invalid/owner/other.git' } }
+    ) {
+        $deep = (New-Item -ItemType Directory -Path (Join-Path (New-Repo 'https://example.invalid/owner/repo.git') 'deep' 'er')).FullName
+        $link = Join-Path (. $Around) 'link'
+        $null = New-Item -ItemType Junction -Path $link -Target (Split-Path $deep)
+        try {
+            foreach ($folder in $link, (Join-Path $link 'er')) {
+                Set-Location -LiteralPath $folder
+                Get-StrongboxSecret -Name 'KEY' | Should -BeExactly 'made-up-project'
+            }
+        } finally {
+            Set-Location -LiteralPath $TestDrive
+            # Removes the junction alone, never what it leads to.
+            [IO.Directory]::Delete($link)
+        }
+    }
+
     It 'asks this folder''s own repo when the environment has <Case>' -ForEach @(
         @{ Case = 'GIT_DIR'; Set = { @{ GIT_DIR = "$other/.git" } } }
         @{ Case = 'GIT_COMMON_DIR'; Set = { @{ GIT_COMMON_DIR = "$other/.git" } } }
@@ -761,6 +788,17 @@ try { Show-StrongboxSecret -Name x -To clipboard -Real } catch { [Console]::Erro
             $run.Errors | Should -Match 'id=StrongboxClipboardFailed'
             $run.Errors | Should -Not -Match 'clears in'
             [IO.File]::ReadAllText($script:clipboardFile) | Should -BeExactly 'before'
+        }
+
+        It 'is cleared at once when the copy fails after the value is there' {
+            $run = Invoke-Copy @'
+& (Get-Module Strongbox) { function script:Set-StrongboxClipboard { param([string] $Value) [IO.File]::WriteAllText($env:FAKE_CLIPBOARD, $Value); if ($Value) { throw (New-StrongboxClipboardError 'No room.') } } }
+try { Show-StrongboxSecret -Name x -To clipboard -Real } catch { [Console]::Error.WriteLine("id=$($_.FullyQualifiedErrorId)") }
+Start-Sleep -Seconds 2
+'@
+            $run.Errors | Should -Match 'id=StrongboxClipboardFailed'
+            $run.Errors | Should -Not -Match 'clears in|could not be cleared'
+            [IO.File]::ReadAllText($script:clipboardFile) | Should -BeExactly ''
         }
 
         It 'prints no notice when the copy fails' {

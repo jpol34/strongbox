@@ -57,16 +57,23 @@ function Get-StrongboxRecordPath {
     [IO.Path]::Combine($StoreHome, 'store', "s_$encoded.json")
 }
 
-function Get-StrongboxLockName {
-    # Links are followed so that every spelling of one folder leads to one mutex.
-    param([Parameter(Mandatory)][string] $StoreHome)
-    $full = [IO.Path]::GetFullPath($StoreHome)
+function Resolve-StrongboxFolderPath {
+    # The folder a path leads to, with every junction and symbolic link on the way replaced by its target.
+    param([Parameter(Mandatory)][string] $Path)
+    $full = [IO.Path]::GetFullPath($Path)
     $path = [IO.Path]::GetPathRoot($full)
     foreach ($part in $full.Substring($path.Length).Split('\', [StringSplitOptions]::RemoveEmptyEntries)) {
         $path = [IO.Path]::Combine($path, $part)
         $target = [IO.Directory]::Exists($path) ? [IO.Directory]::ResolveLinkTarget($path, $true) : $null
         if ($target) { $path = [IO.Path]::GetFullPath($target.FullName) }
     }
+    $path
+}
+
+function Get-StrongboxLockName {
+    # Links are followed so that every spelling of one folder leads to one mutex.
+    param([Parameter(Mandatory)][string] $StoreHome)
+    $path = Resolve-StrongboxFolderPath -Path $StoreHome
     $hash = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($path.TrimEnd('\').ToUpperInvariant()))
     "Global\Strongbox-$([Convert]::ToHexString($hash))"
 }
