@@ -117,7 +117,7 @@ strongbox set <name> [<value>|-|--from-clipboard] [--rotation-days N] [--owner X
                                             --scope project writes a project-scoped secret that
                                             shadows a global one of the same name inside that
                                             project; --project defaults to the current repo
-strongbox generate <name> [--length N] [--rotation-days N] [--owner X] [--force]
+strongbox generate <name> [--length N] [--rotation-days N] [--owner X] [--scope project [--project X]] [--force]
                                             Store a new random password without printing it;
                                             won't replace an existing secret unless --force
 strongbox remove <name> [--force]          Prompts for confirmation unless --force

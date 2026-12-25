@@ -65,6 +65,46 @@ Describe 'New-StrongboxPassword' {
         Mock -ModuleName Strongbox Set-Secret { }
         Mock -ModuleName Strongbox Set-SecretInfo { }
         Mock -ModuleName Strongbox Get-SecretInfo { }
+        Mock -ModuleName Strongbox Resolve-StrongboxProjectScope { $null }
+        $manifestPath = Join-Path $TestDrive 'generate-manifest.json'
+        '[]' | Set-Content -LiteralPath $manifestPath
+        Mock -ModuleName Strongbox Get-StrongboxManifestPath { $manifestPath }
+    }
+
+    It 'adds a new name to the manifest once, with its rotation policy' {
+        New-StrongboxPassword -Name 'tools.Example' -RotationDays 90
+        New-StrongboxPassword -Name 'tools.Example' -RotationDays 30
+        $entries = @(Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json)
+        $entries.Count | Should -Be 1
+        $entries[0].newName | Should -Be 'tools.Example'
+        $entries[0].rotationDays | Should -Be 30
+    }
+
+    It 'writes and tracks a project-scoped password under its own name' {
+        New-StrongboxPassword -Name 'tools.Example' -Scope Project -Project 'owner/myapp'
+        Should -Invoke -ModuleName Strongbox Set-Secret -Times 1 -Exactly -ParameterFilter { $Name -eq 'tools.Example::owner/myapp' }
+        (Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json).project | Should -Be 'owner/myapp'
+    }
+
+    It 'refuses a global password that a project entry would hide' {
+        Mock -ModuleName Strongbox Resolve-StrongboxProjectScope { 'owner/myapp' }
+        Mock -ModuleName Strongbox Get-SecretInfo { [pscustomobject]@{ Name = 'tools.Example::owner/myapp' } }
+        { New-StrongboxPassword -Name 'tools.Example' } | Should -Throw '*would hide*'
+        Should -Invoke -ModuleName Strongbox Set-Secret -Times 0
+    }
+
+    It 'keeps the stored owner and rotation policy when replacing' {
+        Mock -ModuleName Strongbox Get-SecretInfo { [pscustomobject]@{ Name = 'tools.Example'; Metadata = @{ Owner = 'me'; RotationDays = 90 } } }
+        New-StrongboxPassword -Name 'tools.Example' -Force
+        Should -Invoke -ModuleName Strongbox Set-SecretInfo -Times 1 -Exactly -ParameterFilter {
+            $Metadata.Owner -eq 'me' -and $Metadata.RotationDays -eq 90
+        }
+    }
+
+    It 'makes vault write errors terminating and tracks nothing when the write fails' {
+        Mock -ModuleName Strongbox Set-Secret { throw 'store rejected the write' } -ParameterFilter { $PesterBoundParameters.ErrorAction -eq 'Stop' }
+        { New-StrongboxPassword -Name 'tools.Example' } | Should -Throw '*store rejected*'
+        @(Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json).Count | Should -Be 0
     }
 
     It 'stores a password of the requested length and returns nothing' {
@@ -619,6 +659,28 @@ Describe 'Push-StrongboxSecret / Pull-StrongboxSecret / Get-StrongboxSyncStatus'
         $status.RemoteVersion | Should -Be 3
         $status.Drift | Should -Be 'out-of-sync'
         (Get-Content -LiteralPath $manifestPath -Raw) | Should -Be $before
+    }
+
+    It 'Pull-StrongboxSecret pulls the global secret when the project entry was never synced' {
+        @(
+            [pscustomobject]@{ oldName = 'A'; newName = 'tools.Both'; status = 'keep'; synced = $true; syncVersion = 0 }
+            [pscustomobject]@{ oldName = 'B'; newName = 'tools.Both'; status = 'keep'; scope = 'project'; project = 'owner/myapp' }
+        ) | ConvertTo-Json | Set-Content -LiteralPath $manifestPath
+        Mock -ModuleName Strongbox Resolve-StrongboxProjectScope { 'owner/myapp' }
+        $envelope = InModuleScope Strongbox { Protect-StrongboxSyncValue -Value 'global-value' -Passphrase (ConvertTo-SecureString 'sync-pw' -AsPlainText -Force) }
+        Mock -ModuleName Strongbox Invoke-RestMethod {
+            [pscustomobject]@{
+                name = 'tools.Both'; version = 1; salt = $envelope.salt; nonce = $envelope.nonce
+                tag = $envelope.tag; ciphertext = $envelope.ciphertext
+            }
+        }
+        Mock -ModuleName Strongbox Set-Secret { }
+        Mock -ModuleName Strongbox Set-SecretInfo { }
+
+        Pull-StrongboxSecret -Name 'tools.Both'
+
+        Should -Invoke -ModuleName Strongbox Invoke-RestMethod -Times 1 -ParameterFilter { $Uri -like '*scope=global*' }
+        Should -Invoke -ModuleName Strongbox Set-Secret -Times 1 -ParameterFilter { $Name -eq 'tools.Both' }
     }
 
     It 'Pull-StrongboxSecret queries and writes under the project-scoped name for a synced project entry' {
