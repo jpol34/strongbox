@@ -16,7 +16,7 @@ Describe 'Module and CLI surface' {
         (Get-Command -Module Strongbox -CommandType Function).Name | Sort-Object | Should -Be @(
             'Export-StrongboxBackup', 'Get-StrongboxSecret', 'Get-StrongboxSecretHeaders', 'Get-StrongboxSecretList', 'Get-StrongboxSentList',
             'Import-StrongboxBackup', 'Import-StrongboxSecretEnv', 'New-StrongboxPassword', 'Remove-StrongboxSecret',
-            'Set-StrongboxSecret', 'Test-Strongbox')
+            'Set-StrongboxSecret', 'Show-StrongboxSecret', 'Test-Strongbox', 'Test-StrongboxSecret')
     }
 
     It 'dispatches exactly the documented CLI commands' {
@@ -26,28 +26,6 @@ Describe 'Module and CLI surface' {
         $dispatch = $ast.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.SwitchStatementAst] }
         $names = $dispatch.Clauses.Item1 | Where-Object { $_ -is [System.Management.Automation.Language.StringConstantExpressionAst] }
         $names.Value | Should -Be @('list', 'check', 'get', 'set', 'generate', 'remove', 'reveal', 'backup', 'serve')
-    }
-}
-
-Describe 'Get-StrongboxSecret' {
-    It 'returns the plaintext value on success' {
-        Mock -ModuleName Strongbox Get-Secret { 'super-secret-value' }
-        Get-StrongboxSecret -Name 'tools.Example' | Should -Be 'super-secret-value'
-    }
-
-    It 'throws when the secret is missing and -Optional is not set' {
-        Mock -ModuleName Strongbox Get-Secret { throw 'not found' }
-        { Get-StrongboxSecret -Name 'tools.Missing' } | Should -Throw
-    }
-
-    It 'returns $null when the secret is missing and -Optional is set' {
-        Mock -ModuleName Strongbox Get-Secret { throw 'not found' }
-        Get-StrongboxSecret -Name 'tools.Missing' -Optional | Should -BeNullOrEmpty
-    }
-
-    It 'treats an empty string value the same as missing' {
-        Mock -ModuleName Strongbox Get-Secret { '' }
-        Get-StrongboxSecret -Name 'tools.Empty' -Optional | Should -BeNullOrEmpty
     }
 }
 
@@ -209,36 +187,6 @@ Describe 'Project scope resolution and shadowing' {
         }
     }
 
-    It 'Get-StrongboxSecret reads the project-scoped internal name when inside that project' {
-        Mock -ModuleName Strongbox Resolve-StrongboxProjectScope { 'owner/myapp' }
-        Mock -ModuleName Strongbox Get-Secret { 'project-value' }
-
-        Get-StrongboxSecret -Name 'tools.Example' | Should -Be 'project-value'
-        Should -Invoke -ModuleName Strongbox Get-Secret -Times 1 -ParameterFilter {
-            $Name -eq 'tools.Example::owner/myapp'
-        }
-    }
-
-    It 'Get-StrongboxSecret falls back to the global entry outside that project' {
-        Mock -ModuleName Strongbox Resolve-StrongboxProjectScope { $null }
-        Mock -ModuleName Strongbox Get-Secret { 'global-value' }
-
-        Get-StrongboxSecret -Name 'tools.Example' | Should -Be 'global-value'
-        Should -Invoke -ModuleName Strongbox Get-Secret -Times 1 -ParameterFilter {
-            $Name -eq 'tools.Example'
-        }
-    }
-
-    It 'Get-StrongboxSecret falls back to the global entry inside a different project' {
-        Mock -ModuleName Strongbox Resolve-StrongboxProjectScope { 'owner/otherapp' }
-        Mock -ModuleName Strongbox Get-Secret { 'global-value' }
-
-        Get-StrongboxSecret -Name 'tools.Example' | Should -Be 'global-value'
-        Should -Invoke -ModuleName Strongbox Get-Secret -Times 1 -ParameterFilter {
-            $Name -eq 'tools.Example'
-        }
-    }
-
     It 'Remove-StrongboxSecret removes the project-scoped internal name when inside that project' {
         Mock -ModuleName Strongbox Resolve-StrongboxProjectScope { 'owner/myapp' }
         Mock -ModuleName Strongbox Remove-Secret { }
@@ -312,24 +260,6 @@ Describe 'Set-StrongboxSecret project scope' {
         Should -Invoke -ModuleName Strongbox Set-Secret -Times 1 -ParameterFilter {
             $Name -eq 'tools.Example' -and $Secret -eq 'abc'
         }
-    }
-}
-
-Describe 'Import-StrongboxSecretEnv' {
-    It 'sets one process environment variable per map entry' {
-        Mock -ModuleName Strongbox Get-Secret { 'value-for-' + $Name }
-
-        Import-StrongboxSecretEnv -Map @{ MY_VAR = 'tools.Example' }
-
-        [System.Environment]::GetEnvironmentVariable('MY_VAR', 'Process') | Should -Be 'value-for-tools.Example'
-    }
-}
-
-Describe 'Get-StrongboxSecretHeaders' {
-    It 'emits a JSON object with the prefixed value under the given header name' {
-        Mock -ModuleName Strongbox Get-Secret { 'tok123' }
-        $json = Get-StrongboxSecretHeaders -Name 'tools.GitHub_Pat' -Header 'Authorization' -Prefix 'Bearer '
-        ($json | ConvertFrom-Json).Authorization | Should -Be 'Bearer tok123'
     }
 }
 

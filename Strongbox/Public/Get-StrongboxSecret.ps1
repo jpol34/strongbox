@@ -1,23 +1,25 @@
 function Get-StrongboxSecret {
     <#
     .SYNOPSIS
-        Read a plaintext secret from the Strongbox vault.
+        Returns a secret's value to a program.
+    .DESCRIPTION
+        A missing or empty secret is an error whose id starts with GetSecretNotFound. Every other failure has another id.
+    .PARAMETER Name
+        A name, or NAME::owner/repo for another project's secret.
     .PARAMETER Optional
-        Return $null instead of throwing when the secret is missing.
+        Return null for a missing secret. Every other failure is still an error.
     #>
+    # No parameter is mandatory: PowerShell would prompt for it, or fail with the word "missing", which callers take for a missing secret.
+    [CmdletBinding()]
     param(
-        [Parameter(Mandatory)][string] $Name,
+        [Parameter(Position = 0)][string] $Name,
         [switch] $Optional
     )
-    Assert-StrongboxVault
-    $target = Resolve-StrongboxSecretTarget -Name $Name
-    try {
-        $value = Get-Secret -Name $target.InternalName -Vault $script:StrongboxVaultName -AsPlainText -ErrorAction Stop
-        if ([string]::IsNullOrEmpty($value)) { throw "empty" }
-        return [string]$value
-    } catch {
-        if ($Optional) { return $null }
-        [Console]::Error.WriteLine("Strongbox: missing or unreadable secret '$Name' in vault '$script:StrongboxVaultName'.")
-        throw
-    }
+    $ErrorActionPreference = 'Stop'
+    $value = ''
+    $record = Resolve-StrongboxTarget -Name $Name
+    if ($record) { $value = Read-StrongboxValue -Record $record -Use code }
+    if ($value.Length -gt 0) { return $value }
+    if ($Optional) { return $null }
+    throw (New-StrongboxError -Id 'GetSecretNotFound' -Category ObjectNotFound -Name $Name -Message "Secret '$Name' was not found.")
 }
