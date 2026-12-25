@@ -31,5 +31,5 @@ function Set-StrongboxSecret {
     $metadata = @{ LastRotated = (Get-Date).ToUniversalTime().ToString('o') }
     if ($Owner) { $metadata.Owner = $Owner }
     if ($RotationDays) { $metadata.RotationDays = $RotationDays }
-    Set-SecretInfo -Name $internalName -Vault $script:StrongboxVaultName -Metadata $metadata -ErrorAction Stop
+    Set-SecretInfo -Name $internalName -Vault $script:StrongboxVaultName -Metadata $metadata
 }

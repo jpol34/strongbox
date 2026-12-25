@@ -80,6 +80,19 @@ Describe 'New-StrongboxPassword' {
         $entries[0].rotationDays | Should -Be 30
     }
 
+    It 'refuses a global password that a synced project entry would hide after a pull' {
+        '[{"newName":"tools.Example","status":"keep","scope":"project","project":"owner/myapp","synced":true}]' | Set-Content -LiteralPath $manifestPath
+        Mock -ModuleName Strongbox Resolve-StrongboxProjectScope { 'owner/myapp' }
+        { New-StrongboxPassword -Name 'tools.Example' } | Should -Throw '*would hide*'
+        Should -Invoke -ModuleName Strongbox Set-Secret -Times 0
+    }
+
+    It 'warns to push after replacing a synced password' {
+        '[{"newName":"tools.Example","status":"keep","synced":true,"syncVersion":3}]' | Set-Content -LiteralPath $manifestPath
+        New-StrongboxPassword -Name 'tools.Example' -Force -WarningVariable warned -WarningAction SilentlyContinue
+        "$warned" | Should -BeLike '*sync push*'
+    }
+
     It 'refuses a name that is synced but absent from this vault' {
         '[{"newName":"tools.Example","status":"keep","synced":true,"syncVersion":3}]' | Set-Content -LiteralPath $manifestPath
         { New-StrongboxPassword -Name 'tools.Example' } | Should -Throw '*sync server*'

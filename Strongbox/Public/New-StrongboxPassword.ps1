@@ -30,7 +30,10 @@ function New-StrongboxPassword {
     $currentProject = Resolve-StrongboxProjectScope
     if ($currentProject) {
         $shadow = Resolve-StrongboxSecretStoreName -Name $Name -Scope 'project' -Project $currentProject
-        if ($vaultEntries.Name -contains $shadow) {
+        $syncedShadow = $manifest | Where-Object {
+            $_.newName -eq $Name -and $_.scope -eq 'project' -and $_.project -eq $currentProject -and $_.synced
+        }
+        if ($vaultEntries.Name -contains $shadow -or $syncedShadow) {
             throw "New-StrongboxPassword: '$Name' has an entry for project '$currentProject' that would hide a global one here. Run this outside that project."
         }
     }
@@ -62,4 +65,7 @@ function New-StrongboxPassword {
     if ($Owner) { $params.Owner = $Owner }
     if ($days) { $params.RotationDays = $days }
     Set-StrongboxSecret @params
+    if ($entry.synced) {
+        Write-Warning "'$Name' is synced, and the new password is only on this device. Run 'strongbox sync push $Name' before any pull, or the pull will overwrite it."
+    }
 }
