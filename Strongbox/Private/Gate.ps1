@@ -1,0 +1,109 @@
+$script:StrongboxUses = 'code', 'child', 'clipboard', 'print', 'page', 'target', 'backup', 'check', 'mask'
+
+function Test-StrongboxInteractive {
+    # True when a person is at a terminal. Captured or piped output counts as nobody there.
+    if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) { return $false }
+    # PowerShell accepts any shortening of -NonInteractive down to -noni.
+    -not ([Environment]::GetCommandLineArgs() -match '^(--?|/)noni(n(t(e(r(a(c(t(i(v(e)?)?)?)?)?)?)?)?)?)?$')
+}
+
+function Open-StrongboxReadLog {
+    # Without the right to WriteData, Windows puts each write at the end of the file in one step, so processes need no lock.
+    # Not sharing Delete keeps the log in place until the line is in it. A buffer of 1 means none.
+    param([Parameter(Mandatory)][string] $Path)
+    $rights = [Security.AccessControl.FileSystemRights]'AppendData, ReadData, ReadAttributes, Synchronize'
+    [IO.FileSystemAclExtensions]::Create([IO.FileInfo]::new($Path), 'OpenOrCreate', $rights, 'ReadWrite', 1, 'None', $null)
+}
+
+function Add-StrongboxRead {
+    # Appends one line to reads.log, or throws. A null name stands for a whole run.
+    param([Parameter(Mandatory)][AllowNull()] $Name, [Parameter(Mandatory)][string] $Use)
+    $path = [IO.Path]::Combine((Get-StrongboxHome), 'reads.log')
+    $stream = Invoke-StrongboxFileAction { Open-StrongboxReadLog -Path $path }
+    try {
+        $end = $stream.Length
+        $lead = ''
+        if ($end -gt 0) {
+            # A line cut short by a crash must not swallow this one.
+            $stream.Position = $end - 1
+            if ($stream.ReadByte() -ne 10) { $lead = "`n" }
+        }
+        $line = [ordered]@{
+            time    = [datetime]::UtcNow.ToString('o', [cultureinfo]::InvariantCulture)
+            name    = $Name
+            use     = $Use
+            process = "$([Diagnostics.Process]::GetCurrentProcess().ProcessName) ($PID)"
+            folder  = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
+        } | ConvertTo-Json -Compress
+        $bytes = $script:StrongboxUtf8.GetBytes("$lead$line`n")
+        $stream.Write($bytes, 0, $bytes.Length)
+    } finally { $stream.Dispose() }
+}
+
+function Read-StrongboxValue {
+    <#
+    .SYNOPSIS
+        The gate: the only way a stored value leaves the store.
+    .DESCRIPTION
+        Returns the value of a record from Get-StrongboxRecord, and logs the read in reads.log first.
+        Pipe records in to read several. For uses 'backup' and 'check' one pipeline is one run, and logs one line without a name.
+        Never prompts: a parameter left out is an error, which is why none is marked mandatory.
+    #>
+    param(
+        [Parameter(ValueFromPipeline)][object] $Record,
+        [string] $Use,
+        [switch] $Real
+    )
+    begin {
+        $ErrorActionPreference = 'Stop'
+        $Use = $Use.ToLowerInvariant()
+        if ($Use -notin $script:StrongboxUses) {
+            throw (New-StrongboxError -Id 'StrongboxUseRefused' -Category InvalidArgument -Message "No value was read: there is no such use. The uses are $($script:StrongboxUses -join ', ').")
+        }
+        $wholeRun = $Use -in 'backup', 'check'
+        $logged = $Use -eq 'mask'
+    }
+    process {
+        $name = $Record.Name
+        if ($name -isnot [string] -or -not $name) {
+            throw (New-StrongboxError -Id 'StrongboxRecordRefused' -Category InvalidArgument -Message 'No value was read: the gate was given no record.')
+        }
+        if ($Record.Blocked) {
+            throw (New-StrongboxError -Id 'StrongboxRecordBlocked' -Category ResourceBusy -Name $name -Message "The record of secret '$name' cannot be opened, perhaps because another program is using it. Try again once that program has closed it.")
+        }
+        if ($Record.Damaged -or -not $Record.Value) { throw (New-StrongboxDamagedError -Name $name) }
+
+        if ($Use -in 'print', 'clipboard' -and -not $Real -and $name -ne 'tools.StrongboxSelfTest' -and -not (Test-StrongboxInteractive)) {
+            throw (New-StrongboxError -Id 'StrongboxShowRefused' -Category PermissionDenied -Name $name -Message "Showing secret '$name' is refused, because nobody is at a terminal. Use 'strongbox run <command>' instead: it gives the command the secrets its project declares and masks them in the output.")
+        }
+
+        # The errors caught here can quote bytes of the value, so none is passed on.
+        $protected = $null
+        try { $protected = [Convert]::FromBase64String($Record.Value) } catch { }
+        if ($null -eq $protected) { throw (New-StrongboxDamagedError -Name $name) }
+        $bytes = $null
+        try { $bytes = [Security.Cryptography.ProtectedData]::Unprotect($protected, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser) } catch { }
+        if ($null -eq $bytes) {
+            throw (New-StrongboxError -Id 'StrongboxValueLocked' -Category SecurityError -Name $name -Message "Windows cannot open the value of secret '$name': it was protected under another account, or this account's profile was reset. Restore it from a backup.")
+        }
+        $value = $null
+        try { $value = $script:StrongboxUtf8.GetString($bytes) } catch { }
+        if ($null -eq $value) { throw (New-StrongboxDamagedError -Name $name) }
+
+        # Logged before the value is handed over: the masking hook hides only the reads it finds in the log.
+        if (-not $logged) {
+            try {
+                Add-StrongboxRead -Name ($wholeRun ? $null : $name) -Use $Use
+            } catch {
+                $fault = $_.Exception.GetBaseException().GetType().Name
+                if ($env:CLAUDECODE -eq '1' -or $Use -eq 'page') {
+                    throw (New-StrongboxError -Id 'StrongboxReadNotLogged' -Category WriteError -Name $name -Message "The value of secret '$name' was not given out: the read could not be recorded in reads.log ($fault). Try again once no other program holds that file.")
+                }
+                $what = $wholeRun ? "this $Use run" : "the read of secret '$name'"
+                [Console]::Error.WriteLine("Strongbox: $what could not be recorded in reads.log ($fault).")
+            }
+            $logged = $wholeRun
+        }
+        $value
+    }
+}
