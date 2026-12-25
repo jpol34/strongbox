@@ -1,37 +1,31 @@
 function Get-StrongboxSecretList {
     <#
     .SYNOPSIS
-        Lists every tracked secret's name, owner, purpose and rotation policy, never values. The
-        CLI equivalent of what the web UI's table shows.
+        Lists every secret in the store with its notes and the targets that hold a copy. Returns no values.
     .DESCRIPTION
-        Joins manifest.json (name/owner/purpose/rotationDays) against the vault's metadata
-        (LastRotated) with a single bulk Get-SecretInfo call rather than one call per secret
-        name: each -Name-filtered call scans the whole vault instead of doing an indexed lookup,
-        so a per-name loop scales linearly with vault size for no benefit.
+        Targets has one row for each copy: Project, Target, Place, State, Time, Damaged and Blocked, as Get-StrongboxSentList
+        gives them. A target for which it is unknown what it holds may hold any secret, so it stands beside every one.
+        A secret whose record does not parse has Damaged set, and one whose file cannot be opened has Blocked set. Both
+        have a name and a project only.
     #>
-    Assert-StrongboxVault
-    $manifest = Get-Content (Get-StrongboxManifestPath) -Raw | ConvertFrom-Json
-    $entries = $manifest | Where-Object { $_.status -in 'keep', 'keep-unverified' }
+    [CmdletBinding()]
+    param()
+    $ErrorActionPreference = 'Stop'
 
-    $infoByName = @{}
-    foreach ($i in (Get-SecretInfo -Vault $script:StrongboxVaultName)) { $infoByName[$i.Name] = $i }
-
-    foreach ($e in $entries) {
-        $resolved = Resolve-StrongboxManifestScope -Entry $e
-        $scope = $resolved.Scope
-        $project = $resolved.Project
-        $internalName = Resolve-StrongboxSecretStoreName -Name $e.newName -Scope $scope -Project $project
-        $info = $infoByName[$internalName]
-        $lastRotated = $info.Metadata.LastRotated
+    $records = @(Get-StrongboxRecord)
+    $copies = @(Get-StrongboxSentList)
+    foreach ($record in $records) {
+        $held = $copies | Where-Object { -not $_.Name -or [string]::Equals($_.Name, $record.Name, 'OrdinalIgnoreCase') }
         [pscustomobject]@{
-            Name = $e.newName
-            Owner = $e.newName.Split('.')[0]
-            Purpose = $e.purpose
-            UsedBy = $e.usedBy
-            RotationDays = $e.rotationDays
-            LastRotated = $lastRotated
-            Scope = $scope
-            Project = $project
+            Name    = $record.Name
+            Project = $record.Project
+            Purpose = $record.Purpose
+            Owner   = $record.Owner
+            Created = $record.Created
+            Changed = $record.Changed
+            Targets = @($held | Select-Object -Property * -ExcludeProperty Name)
+            Damaged = $record.Damaged
+            Blocked = $record.Blocked
         }
     }
 }
