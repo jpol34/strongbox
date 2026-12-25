@@ -7,9 +7,8 @@ function New-StrongboxPassword {
         cover names in the manifest and this vault may hold the only copy of the value.
 
         Refuses to replace an existing secret unless -Force is given: the old value may be the only
-        copy of a password some site still expects. A synced manifest entry counts as existing even
-        when this device's vault does not hold its value. Replacing keeps the stored owner and
-        rotation policy unless new ones are given.
+        copy of a password some site still expects. Replacing keeps the stored owner and rotation
+        policy unless new ones are given.
     #>
     param(
         [Parameter(Mandatory)][string] $Name,
@@ -30,10 +29,7 @@ function New-StrongboxPassword {
     $currentProject = Resolve-StrongboxProjectScope
     if ($currentProject) {
         $shadow = Resolve-StrongboxSecretStoreName -Name $Name -Scope 'project' -Project $currentProject
-        $syncedShadow = $manifest | Where-Object {
-            $_.newName -eq $Name -and $_.scope -eq 'project' -and $_.project -eq $currentProject -and $_.synced
-        }
-        if ($vaultEntries.Name -contains $shadow -or $syncedShadow) {
+        if ($vaultEntries.Name -contains $shadow) {
             throw "New-StrongboxPassword: '$Name' has an entry for project '$currentProject' that would hide a global one here. Run this outside that project."
         }
     }
@@ -42,10 +38,7 @@ function New-StrongboxPassword {
     $entry = $manifest | Where-Object {
         $_.newName -eq $Name -and (Resolve-StrongboxManifestScope -Entry $_).Scope -eq 'global'
     } | Select-Object -First 1
-    if (-not $Force) {
-        if ($existing) { throw "New-StrongboxPassword: '$Name' already exists. Pass -Force to replace it." }
-        if ($entry.synced) { throw "New-StrongboxPassword: '$Name' already exists on the sync server. Pull it, or pass -Force to replace it." }
-    }
+    if ($existing -and -not $Force) { throw "New-StrongboxPassword: '$Name' already exists. Pass -Force to replace it." }
 
     $metadata = if ($existing.Metadata) { $existing.Metadata } else { @{} }
     if (-not $Owner -and $metadata.ContainsKey('Owner')) { $Owner = $metadata['Owner'] }
@@ -65,7 +58,4 @@ function New-StrongboxPassword {
     if ($Owner) { $params.Owner = $Owner }
     if ($days) { $params.RotationDays = $days }
     Set-StrongboxSecret @params
-    if ($entry.synced) {
-        Write-Warning "'$Name' is synced, and the new password is only on this device. Run 'strongbox sync push $Name' before any pull, or the pull will overwrite it."
-    }
 }

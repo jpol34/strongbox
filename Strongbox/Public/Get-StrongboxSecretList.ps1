@@ -1,8 +1,8 @@
 function Get-StrongboxSecretList {
     <#
     .SYNOPSIS
-        Lists every tracked secret's name, owner, purpose, rotation policy, and staleness -
-        never values. The CLI equivalent of what the web UI's table shows.
+        Lists every tracked secret's name, owner, purpose and rotation policy, never values. The
+        CLI equivalent of what the web UI's table shows.
     .DESCRIPTION
         Joins manifest.json (name/owner/purpose/rotationDays) against the vault's metadata
         (LastRotated) with a single bulk Get-SecretInfo call rather than one call per secret
@@ -23,24 +23,15 @@ function Get-StrongboxSecretList {
         $internalName = Resolve-StrongboxSecretStoreName -Name $e.newName -Scope $scope -Project $project
         $info = $infoByName[$internalName]
         $lastRotated = $info.Metadata.LastRotated
-        $rotationDays = $e.rotationDays
-        $stale = $false
-        if ($lastRotated -and $rotationDays) {
-            $stale = ((Get-Date) - [datetime]$lastRotated).TotalDays -gt $rotationDays
-        }
         [pscustomobject]@{
             Name = $e.newName
             Owner = $e.newName.Split('.')[0]
             Purpose = $e.purpose
             UsedBy = $e.usedBy
-            RotationDays = $rotationDays
+            RotationDays = $e.rotationDays
             LastRotated = $lastRotated
-            Stale = $stale
             Scope = $scope
             Project = $project
-            Synced = if ($null -ne $e.synced) { [bool]$e.synced } else { $false }
-            SyncVersion = if ($null -ne $e.syncVersion) { [int]$e.syncVersion } else { 0 }
-            SyncedAt = if ($e.syncedAt) { $e.syncedAt } else { $null }
         }
     }
 }

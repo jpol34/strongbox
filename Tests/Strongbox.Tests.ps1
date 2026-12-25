@@ -11,6 +11,24 @@ BeforeAll {
     Mock -ModuleName Strongbox Get-SecretInfo { }
 }
 
+Describe 'Module and CLI surface' {
+    It 'exports exactly the documented functions' {
+        (Get-Command -Module Strongbox -CommandType Function).Name | Sort-Object | Should -Be @(
+            'Export-StrongboxBackup', 'Get-StrongboxSecret', 'Get-StrongboxSecretHeaders', 'Get-StrongboxSecretList',
+            'Import-StrongboxBackup', 'Import-StrongboxSecretEnv', 'New-StrongboxPassword', 'Remove-StrongboxSecret',
+            'Set-StrongboxSecret', 'Test-Strongbox')
+    }
+
+    It 'dispatches exactly the documented CLI commands' {
+        # Read from the syntax tree, because running a CLI command would reach the real vault.
+        $cliPath = (Resolve-Path (Join-Path $PSScriptRoot '..' 'bin' 'strongbox.ps1')).Path
+        $ast = [System.Management.Automation.Language.Parser]::ParseFile($cliPath, [ref]$null, [ref]$null)
+        $dispatch = $ast.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.SwitchStatementAst] }
+        $names = $dispatch.Clauses.Item1 | Where-Object { $_ -is [System.Management.Automation.Language.StringConstantExpressionAst] }
+        $names.Value | Should -Be @('list', 'check', 'get', 'set', 'generate', 'remove', 'reveal', 'backup', 'serve')
+    }
+}
+
 Describe 'Get-StrongboxSecret' {
     It 'returns the plaintext value on success' {
         Mock -ModuleName Strongbox Get-Secret { 'super-secret-value' }
@@ -80,23 +98,18 @@ Describe 'New-StrongboxPassword' {
         $entries[0].rotationDays | Should -Be 30
     }
 
-    It 'refuses a global password that a synced project entry would hide after a pull' {
+    It 'stores a password for a project entry that has no value in the vault' {
         '[{"newName":"tools.Example","status":"keep","scope":"project","project":"owner/myapp","synced":true}]' | Set-Content -LiteralPath $manifestPath
         Mock -ModuleName Strongbox Resolve-StrongboxProjectScope { 'owner/myapp' }
-        { New-StrongboxPassword -Name 'tools.Example' } | Should -Throw '*would hide*'
-        Should -Invoke -ModuleName Strongbox Set-Secret -Times 0
+        New-StrongboxPassword -Name 'tools.Example'
+        Should -Invoke -ModuleName Strongbox Set-Secret -Times 1 -Exactly -ParameterFilter { $Name -eq 'tools.Example' }
     }
 
-    It 'warns to push after replacing a synced password' {
+    It 'stores a password, without a warning, for a global entry that has no value in the vault' {
         '[{"newName":"tools.Example","status":"keep","synced":true,"syncVersion":3}]' | Set-Content -LiteralPath $manifestPath
-        New-StrongboxPassword -Name 'tools.Example' -Force -WarningVariable warned -WarningAction SilentlyContinue
-        "$warned" | Should -BeLike '*sync push*'
-    }
-
-    It 'refuses a name that is synced but absent from this vault' {
-        '[{"newName":"tools.Example","status":"keep","synced":true,"syncVersion":3}]' | Set-Content -LiteralPath $manifestPath
-        { New-StrongboxPassword -Name 'tools.Example' } | Should -Throw '*sync server*'
-        Should -Invoke -ModuleName Strongbox Set-Secret -Times 0
+        New-StrongboxPassword -Name 'tools.Example' -WarningVariable warned -WarningAction SilentlyContinue
+        $warned | Should -BeNullOrEmpty
+        Should -Invoke -ModuleName Strongbox Set-Secret -Times 1 -Exactly
     }
 
     It 'prefers the manifest rotation policy to vault metadata, and revives a retired entry' {
@@ -320,12 +333,12 @@ Describe 'Get-StrongboxSecretHeaders' {
     }
 }
 
-Describe 'Get-StrongboxSecretList / Get-StrongboxStaleSecrets' {
+Describe 'Get-StrongboxSecretList' {
     BeforeEach {
         $manifestPath = Join-Path $TestDrive 'manifest.json'
         @(
             [pscustomobject]@{ oldName = 'A'; newName = 'tools.Fresh'; usedBy = @('x'); purpose = 'p1'; rotationDays = 90; status = 'keep' }
-            [pscustomobject]@{ oldName = 'B'; newName = 'tools.Stale'; usedBy = @('y'); purpose = 'p2'; rotationDays = 30; status = 'keep' }
+            [pscustomobject]@{ oldName = 'B'; newName = 'tools.Old'; usedBy = @('y'); purpose = 'p2'; rotationDays = 30; status = 'keep' }
             [pscustomobject]@{ oldName = 'C'; newName = 'tools.Removed'; purpose = 'gone'; status = 'remove' }
         ) | ConvertTo-Json | Set-Content -LiteralPath $manifestPath
 
@@ -333,7 +346,7 @@ Describe 'Get-StrongboxSecretList / Get-StrongboxStaleSecrets' {
         Mock -ModuleName Strongbox Get-SecretInfo {
             @(
                 [pscustomobject]@{ Name = 'tools.Fresh'; Metadata = @{ LastRotated = (Get-Date).ToUniversalTime().ToString('o') } }
-                [pscustomobject]@{ Name = 'tools.Stale'; Metadata = @{ LastRotated = (Get-Date).AddDays(-90).ToUniversalTime().ToString('o') } }
+                [pscustomobject]@{ Name = 'tools.Old'; Metadata = @{ LastRotated = (Get-Date).AddDays(-90).ToUniversalTime().ToString('o') } }
             )
         }
     }
@@ -344,38 +357,34 @@ Describe 'Get-StrongboxSecretList / Get-StrongboxStaleSecrets' {
         $list.Count | Should -Be 2
     }
 
-    It 'marks a secret stale once its age exceeds RotationDays' {
-        $list = Get-StrongboxSecretList
-        ($list | Where-Object Name -eq 'tools.Fresh').Stale | Should -BeFalse
-        ($list | Where-Object Name -eq 'tools.Stale').Stale | Should -BeTrue
+    It 'returns exactly the documented columns' {
+        foreach ($entry in Get-StrongboxSecretList) {
+            $entry.PSObject.Properties.Name | Should -Be @(
+                'Name', 'Owner', 'Purpose', 'UsedBy', 'RotationDays', 'LastRotated', 'Scope', 'Project')
+        }
     }
 
-    It 'Get-StrongboxStaleSecrets returns only the stale ones' {
-        $stale = Get-StrongboxStaleSecrets
-        $stale.Count | Should -Be 1
-        $stale[0].Name | Should -Be 'tools.Stale'
+    It 'joins the manifest entry with the vault metadata' {
+        $entry = Get-StrongboxSecretList | Where-Object Name -eq 'tools.Old'
+        $entry.Owner | Should -Be 'tools'
+        $entry.Purpose | Should -Be 'p2'
+        $entry.RotationDays | Should -Be 30
+        [datetime]$entry.LastRotated | Should -BeLessThan (Get-Date).AddDays(-89)
     }
 
-    It 'defaults Scope/Synced/SyncVersion/SyncedAt when the manifest entry has none of those fields' {
+    It 'defaults to global scope when the manifest entry has no scope' {
         $entry = Get-StrongboxSecretList | Where-Object Name -eq 'tools.Fresh'
         $entry.Scope | Should -Be 'global'
         $entry.Project | Should -BeNullOrEmpty
-        $entry.Synced | Should -BeFalse
-        $entry.SyncVersion | Should -Be 0
-        $entry.SyncedAt | Should -BeNullOrEmpty
     }
-}
 
-Describe 'Get-StrongboxSecretList scope/sync properties' {
-    It 'surfaces scope/project/sync fields from a project-scoped manifest entry' {
-        $manifestPath = Join-Path $TestDrive 'manifest.json'
+    It 'surfaces the scope and project of a project-scoped manifest entry' {
         @(
             [pscustomobject]@{
                 oldName = $null; newName = 'tools.Example'; usedBy = @('x'); purpose = 'p'; status = 'keep'
-                scope = 'project'; project = 'owner/myapp'; synced = $true; syncVersion = 3; syncedAt = '2026-08-01T12:00:00Z'
+                scope = 'project'; project = 'owner/myapp'
             }
         ) | ConvertTo-Json | Set-Content -LiteralPath $manifestPath
-        Mock -ModuleName Strongbox Get-StrongboxManifestPath { $manifestPath }
         Mock -ModuleName Strongbox Get-SecretInfo {
             @([pscustomobject]@{ Name = 'tools.Example::owner/myapp'; Metadata = @{} })
         }
@@ -383,9 +392,6 @@ Describe 'Get-StrongboxSecretList scope/sync properties' {
         $entry = Get-StrongboxSecretList
         $entry.Scope | Should -Be 'project'
         $entry.Project | Should -Be 'owner/myapp'
-        $entry.Synced | Should -BeTrue
-        $entry.SyncVersion | Should -Be 3
-        ([datetime]$entry.SyncedAt).ToUniversalTime() | Should -Be ([datetime]'2026-08-01T12:00:00Z').ToUniversalTime()
     }
 }
 
@@ -548,267 +554,5 @@ Describe 'Export-StrongboxBackup / Import-StrongboxBackup' {
 
         Import-StrongboxBackup -Path $backupPath -Passphrase $pass -Force
         Should -Invoke -ModuleName Strongbox Set-Secret -Times 1
-    }
-}
-
-Describe 'Initialize-StrongboxSync' {
-    It 'registers the device and caches server URL, token, and encrypted passphrase' {
-        $cacheDir = Join-Path $TestDrive 'strongbox-home'
-        Mock -ModuleName Strongbox Get-StrongboxSyncCachePath {
-            param($Item)
-            switch ($Item) {
-                'Directory' { $cacheDir }
-                'ServerUrl' { Join-Path $cacheDir 'server-url' }
-                'DeviceToken' { Join-Path $cacheDir 'device-token' }
-                'Passphrase' { Join-Path $cacheDir 'sync-passphrase' }
-            }
-        }
-        Mock -ModuleName Strongbox Invoke-RestMethod {
-            [pscustomobject]@{ deviceId = 'abc-123'; token = 'the-device-token' }
-        }
-
-        $pass = ConvertTo-SecureString 'sync-pw' -AsPlainText -Force
-        $bootstrap = ConvertTo-SecureString 'bootstrap-token' -AsPlainText -Force
-        Initialize-StrongboxSync -ServerUrl 'http://127.0.0.1:8080/' -DeviceName 'test-device' -SyncPassphrase $pass -BootstrapToken $bootstrap
-
-        Should -Invoke -ModuleName Strongbox Invoke-RestMethod -Times 1 -ParameterFilter {
-            $Uri -eq 'http://127.0.0.1:8080/devices' -and $Headers.Authorization -eq 'Bearer bootstrap-token'
-        }
-        (Get-Content -LiteralPath (Join-Path $cacheDir 'server-url') -Raw) | Should -Be 'http://127.0.0.1:8080'
-        (Get-Content -LiteralPath (Join-Path $cacheDir 'device-token') -Raw) | Should -Be 'the-device-token'
-        { Get-Content -LiteralPath (Join-Path $cacheDir 'sync-passphrase') -Raw | ConvertTo-SecureString } | Should -Not -Throw
-    }
-
-    It 'restricts the cached device token to the owning user on Linux/macOS' -Skip:(-not ($IsLinux -or $IsMacOS)) {
-        $cacheDir = Join-Path $TestDrive 'strongbox-home'
-        Mock -ModuleName Strongbox Get-StrongboxSyncCachePath {
-            param($Item)
-            switch ($Item) {
-                'Directory' { $cacheDir }
-                'ServerUrl' { Join-Path $cacheDir 'server-url' }
-                'DeviceToken' { Join-Path $cacheDir 'device-token' }
-                'Passphrase' { Join-Path $cacheDir 'sync-passphrase' }
-            }
-        }
-        Mock -ModuleName Strongbox Invoke-RestMethod {
-            [pscustomobject]@{ deviceId = 'abc-123'; token = 'the-device-token' }
-        }
-
-        $pass = ConvertTo-SecureString 'sync-pw' -AsPlainText -Force
-        $bootstrap = ConvertTo-SecureString 'bootstrap-token' -AsPlainText -Force
-        Initialize-StrongboxSync -ServerUrl 'http://127.0.0.1:8080/' -DeviceName 'test-device' -SyncPassphrase $pass -BootstrapToken $bootstrap
-
-        $mode = [System.IO.File]::GetUnixFileMode((Join-Path $cacheDir 'device-token'))
-        $mode | Should -Be ([System.IO.UnixFileMode]::UserRead -bor [System.IO.UnixFileMode]::UserWrite)
-    }
-}
-
-Describe 'Push-StrongboxSecret / Pull-StrongboxSecret / Get-StrongboxSyncStatus' {
-    BeforeEach {
-        $manifestPath = Join-Path $TestDrive 'manifest.json'
-        @(
-            [pscustomobject]@{
-                oldName = 'A'; newName = 'tools.Example'; usedBy = @('x'); purpose = 'p'; status = 'keep'
-                synced = $true; syncVersion = 1; syncedAt = '2026-01-01T00:00:00Z'
-            }
-            [pscustomobject]@{ oldName = 'B'; newName = 'tools.NotSynced'; usedBy = @('y'); purpose = 'p2'; status = 'keep' }
-        ) | ConvertTo-Json | Set-Content -LiteralPath $manifestPath
-        Mock -ModuleName Strongbox Get-StrongboxManifestPath { $manifestPath }
-        Mock -ModuleName Strongbox Get-StrongboxSyncContext {
-            [pscustomobject]@{
-                ServerUrl   = 'http://127.0.0.1:8080'
-                DeviceToken = 'device-token'
-                Passphrase  = (ConvertTo-SecureString 'sync-pw' -AsPlainText -Force)
-            }
-        }
-    }
-
-    It 'Push-StrongboxSecret pushes every synced:true entry and updates syncVersion/syncedAt' {
-        Mock -ModuleName Strongbox Get-Secret { 'plaintext-value' }
-        Mock -ModuleName Strongbox Invoke-RestMethod {
-            [pscustomobject]@{ name = 'tools.Example'; version = 2 }
-        }
-
-        Push-StrongboxSecret
-
-        Should -Invoke -ModuleName Strongbox Invoke-RestMethod -Times 1 -ParameterFilter {
-            $Uri -eq 'http://127.0.0.1:8080/secrets/tools.Example' -and $Method -eq 'Post' -and
-            $Headers.Authorization -eq 'Bearer device-token'
-        }
-        $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-        $entry = $manifest | Where-Object newName -eq 'tools.Example'
-        $entry.syncVersion | Should -Be 2
-        $entry.syncedAt | Should -Not -Be '2026-01-01T00:00:00Z'
-    }
-
-    It 'Push-StrongboxSecret throws a pull-first error on a 409 version conflict' {
-        Mock -ModuleName Strongbox Get-Secret { 'plaintext-value' }
-        Mock -ModuleName Strongbox Invoke-RestMethod {
-            $resp = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::Conflict)
-            $ex = [Microsoft.PowerShell.Commands.HttpResponseException]::new('409 conflict', $resp)
-            throw $ex
-        }
-
-        { Push-StrongboxSecret -Name 'tools.Example' } | Should -Throw '*sync pull*'
-    }
-
-    It 'Push-StrongboxSecret throws when -Name has no synced:true manifest entry' {
-        { Push-StrongboxSecret -Name 'tools.NotSynced' } | Should -Throw
-    }
-
-    It 'Pull-StrongboxSecret decrypts the server envelope and writes it locally' {
-        $envelope = InModuleScope Strongbox { Protect-StrongboxSyncValue -Value 'pulled-plaintext' -Passphrase (ConvertTo-SecureString 'sync-pw' -AsPlainText -Force) }
-        Mock -ModuleName Strongbox Invoke-RestMethod {
-            [pscustomobject]@{
-                name = 'tools.Example'; version = 5; salt = $envelope.salt; nonce = $envelope.nonce
-                tag = $envelope.tag; ciphertext = $envelope.ciphertext
-            }
-        }
-        Mock -ModuleName Strongbox Set-Secret { }
-        Mock -ModuleName Strongbox Set-SecretInfo { }
-
-        Pull-StrongboxSecret -Name 'tools.Example'
-
-        Should -Invoke -ModuleName Strongbox Set-Secret -Times 1 -ParameterFilter {
-            $Name -eq 'tools.Example' -and $Secret -eq 'pulled-plaintext'
-        }
-        $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-        ($manifest | Where-Object newName -eq 'tools.Example').syncVersion | Should -Be 5
-    }
-
-    It 'Pull-StrongboxSecret creates a new manifest entry for a name not yet tracked' {
-        $envelope = InModuleScope Strongbox { Protect-StrongboxSyncValue -Value 'brand-new' -Passphrase (ConvertTo-SecureString 'sync-pw' -AsPlainText -Force) }
-        Mock -ModuleName Strongbox Invoke-RestMethod {
-            [pscustomobject]@{
-                name = 'tools.Untracked'; version = 1; salt = $envelope.salt; nonce = $envelope.nonce
-                tag = $envelope.tag; ciphertext = $envelope.ciphertext
-            }
-        }
-        Mock -ModuleName Strongbox Set-Secret { }
-        Mock -ModuleName Strongbox Set-SecretInfo { }
-
-        Pull-StrongboxSecret -Name 'tools.Untracked'
-
-        $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-        $entry = $manifest | Where-Object newName -eq 'tools.Untracked'
-        $entry.synced | Should -BeTrue
-        $entry.syncVersion | Should -Be 1
-    }
-
-    It 'Pull-StrongboxSecret -Scope project pulls a project-scoped name this device has never tracked' {
-        $envelope = InModuleScope Strongbox { Protect-StrongboxSyncValue -Value 'first-time-project-value' -Passphrase (ConvertTo-SecureString 'sync-pw' -AsPlainText -Force) }
-        Mock -ModuleName Strongbox Invoke-RestMethod {
-            [pscustomobject]@{
-                name = 'tools.NewProject'; version = 1; salt = $envelope.salt; nonce = $envelope.nonce
-                tag = $envelope.tag; ciphertext = $envelope.ciphertext
-            }
-        }
-        Mock -ModuleName Strongbox Set-Secret { }
-        Mock -ModuleName Strongbox Set-SecretInfo { }
-
-        Pull-StrongboxSecret -Name 'tools.NewProject' -Scope project -Project 'owner/myapp'
-
-        Should -Invoke -ModuleName Strongbox Invoke-RestMethod -Times 1 -ParameterFilter {
-            $Uri -like '*scope=project*' -and $Uri -like '*project=owner/myapp*'
-        }
-        Should -Invoke -ModuleName Strongbox Set-Secret -Times 1 -ParameterFilter {
-            $Name -eq 'tools.NewProject::owner/myapp'
-        }
-        $manifest = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
-        $entry = $manifest | Where-Object newName -eq 'tools.NewProject'
-        $entry.scope | Should -Be 'project'
-        $entry.project | Should -Be 'owner/myapp'
-    }
-
-    It 'Pull-StrongboxSecret skips a name that is 404 on the server' {
-        Mock -ModuleName Strongbox Invoke-RestMethod {
-            $resp = [System.Net.Http.HttpResponseMessage]::new([System.Net.HttpStatusCode]::NotFound)
-            $ex = [Microsoft.PowerShell.Commands.HttpResponseException]::new('404', $resp)
-            throw $ex
-        }
-        { Pull-StrongboxSecret -Name 'tools.Ghost' } | Should -Not -Throw
-    }
-
-    It 'Get-StrongboxSyncStatus reports drift without mutating the manifest' {
-        Mock -ModuleName Strongbox Invoke-RestMethod {
-            @([pscustomobject]@{ name = 'tools.Example'; scope = 'global'; project = $null; version = 3 })
-        }
-        $before = Get-Content -LiteralPath $manifestPath -Raw
-
-        $status = Get-StrongboxSyncStatus
-
-        $status.Name | Should -Be 'tools.Example'
-        $status.LocalVersion | Should -Be 1
-        $status.RemoteVersion | Should -Be 3
-        $status.Drift | Should -Be 'out-of-sync'
-        (Get-Content -LiteralPath $manifestPath -Raw) | Should -Be $before
-    }
-
-    It 'Pull-StrongboxSecret pulls the global secret when the project entry was never synced' {
-        @(
-            [pscustomobject]@{ oldName = 'A'; newName = 'tools.Both'; status = 'keep'; synced = $true; syncVersion = 0 }
-            [pscustomobject]@{ oldName = 'B'; newName = 'tools.Both'; status = 'keep'; scope = 'project'; project = 'owner/myapp' }
-        ) | ConvertTo-Json | Set-Content -LiteralPath $manifestPath
-        Mock -ModuleName Strongbox Resolve-StrongboxProjectScope { 'owner/myapp' }
-        $envelope = InModuleScope Strongbox { Protect-StrongboxSyncValue -Value 'global-value' -Passphrase (ConvertTo-SecureString 'sync-pw' -AsPlainText -Force) }
-        Mock -ModuleName Strongbox Invoke-RestMethod {
-            [pscustomobject]@{
-                name = 'tools.Both'; version = 1; salt = $envelope.salt; nonce = $envelope.nonce
-                tag = $envelope.tag; ciphertext = $envelope.ciphertext
-            }
-        }
-        Mock -ModuleName Strongbox Set-Secret { }
-        Mock -ModuleName Strongbox Set-SecretInfo { }
-
-        Pull-StrongboxSecret -Name 'tools.Both'
-
-        Should -Invoke -ModuleName Strongbox Invoke-RestMethod -Times 1 -ParameterFilter { $Uri -like '*scope=global*' }
-        Should -Invoke -ModuleName Strongbox Set-Secret -Times 1 -ParameterFilter { $Name -eq 'tools.Both' }
-    }
-
-    It 'Pull-StrongboxSecret queries and writes under the project-scoped name for a synced project entry' {
-        @(
-            [pscustomobject]@{
-                oldName = 'A'; newName = 'tools.ProjExample'; usedBy = @('x'); purpose = 'p'; status = 'keep'
-                scope = 'project'; project = 'owner/myapp'; synced = $true; syncVersion = 0
-            }
-        ) | ConvertTo-Json | Set-Content -LiteralPath $manifestPath
-        Mock -ModuleName Strongbox Resolve-StrongboxProjectScope { 'owner/myapp' }
-        $envelope = InModuleScope Strongbox { Protect-StrongboxSyncValue -Value 'proj-value' -Passphrase (ConvertTo-SecureString 'sync-pw' -AsPlainText -Force) }
-        Mock -ModuleName Strongbox Invoke-RestMethod {
-            [pscustomobject]@{
-                name = 'tools.ProjExample'; version = 1; salt = $envelope.salt; nonce = $envelope.nonce
-                tag = $envelope.tag; ciphertext = $envelope.ciphertext
-            }
-        }
-        Mock -ModuleName Strongbox Set-Secret { }
-        Mock -ModuleName Strongbox Set-SecretInfo { }
-
-        Pull-StrongboxSecret -Name 'tools.ProjExample'
-
-        Should -Invoke -ModuleName Strongbox Invoke-RestMethod -Times 1 -ParameterFilter {
-            $Uri -like '*scope=project*' -and $Uri -like '*project=owner/myapp*'
-        }
-        Should -Invoke -ModuleName Strongbox Set-Secret -Times 1 -ParameterFilter {
-            $Name -eq 'tools.ProjExample::owner/myapp'
-        }
-    }
-
-    It 'Push-StrongboxSecret does not throw on a malformed scope: project entry with no project value' {
-        @(
-            [pscustomobject]@{
-                oldName = 'A'; newName = 'tools.Malformed'; usedBy = @('x'); purpose = 'p'; status = 'keep'
-                scope = 'project'; synced = $true; syncVersion = 0
-            }
-        ) | ConvertTo-Json | Set-Content -LiteralPath $manifestPath
-        Mock -ModuleName Strongbox Get-Secret { 'plaintext' }
-        Mock -ModuleName Strongbox Invoke-RestMethod {
-            [pscustomobject]@{ name = 'tools.Malformed'; version = 1 }
-        }
-
-        { Push-StrongboxSecret } | Should -Not -Throw
-        Should -Invoke -ModuleName Strongbox Invoke-RestMethod -Times 1 -ParameterFilter {
-            $Uri -eq 'http://127.0.0.1:8080/secrets/tools.Malformed'
-        }
     }
 }
