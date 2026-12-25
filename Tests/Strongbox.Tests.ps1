@@ -80,10 +80,25 @@ Describe 'New-StrongboxPassword' {
         $entries[0].rotationDays | Should -Be 30
     }
 
-    It 'writes and tracks a project-scoped password under its own name' {
-        New-StrongboxPassword -Name 'tools.Example' -Scope Project -Project 'owner/myapp'
-        Should -Invoke -ModuleName Strongbox Set-Secret -Times 1 -Exactly -ParameterFilter { $Name -eq 'tools.Example::owner/myapp' }
-        (Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json).project | Should -Be 'owner/myapp'
+    It 'refuses a name that is synced but absent from this vault' {
+        '[{"newName":"tools.Example","status":"keep","synced":true,"syncVersion":3}]' | Set-Content -LiteralPath $manifestPath
+        { New-StrongboxPassword -Name 'tools.Example' } | Should -Throw '*sync server*'
+        Should -Invoke -ModuleName Strongbox Set-Secret -Times 0
+    }
+
+    It 'prefers the manifest rotation policy to vault metadata, and revives a retired entry' {
+        '[{"newName":"tools.Example","status":"remove","rotationDays":30}]' | Set-Content -LiteralPath $manifestPath
+        Mock -ModuleName Strongbox Get-SecretInfo { [pscustomobject]@{ Name = 'tools.Example'; Metadata = @{ RotationDays = 90 } } }
+        New-StrongboxPassword -Name 'tools.Example' -Force
+        $entry = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+        $entry.rotationDays | Should -Be 30
+        $entry.status | Should -Be 'keep'
+    }
+
+    It 'does not touch the vault when the manifest cannot be written' {
+        Mock -ModuleName Strongbox Set-Content { throw 'manifest locked' }
+        { New-StrongboxPassword -Name 'tools.Example' } | Should -Throw '*manifest locked*'
+        Should -Invoke -ModuleName Strongbox Set-Secret -Times 0
     }
 
     It 'refuses a global password that a project entry would hide' {
@@ -101,10 +116,10 @@ Describe 'New-StrongboxPassword' {
         }
     }
 
-    It 'makes vault write errors terminating and tracks nothing when the write fails' {
+    It 'makes vault write errors terminating and leaves the name tracked' {
         Mock -ModuleName Strongbox Set-Secret { throw 'store rejected the write' } -ParameterFilter { $PesterBoundParameters.ErrorAction -eq 'Stop' }
         { New-StrongboxPassword -Name 'tools.Example' } | Should -Throw '*store rejected*'
-        @(Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json).Count | Should -Be 0
+        @(Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json).Count | Should -Be 1
     }
 
     It 'stores a password of the requested length and returns nothing' {
