@@ -59,6 +59,53 @@ Describe 'Set-StrongboxSecret' {
     }
 }
 
+Describe 'New-StrongboxPassword' {
+    BeforeEach {
+        Mock -ModuleName Strongbox Set-Secret { }
+        Mock -ModuleName Strongbox Set-SecretInfo { }
+        Mock -ModuleName Strongbox Get-SecretInfo { }
+    }
+
+    It 'stores a password of the requested length and returns nothing' {
+        New-StrongboxPassword -Name 'tools.Example' -Length 32 | Should -BeNullOrEmpty
+        Should -Invoke -ModuleName Strongbox Set-Secret -Times 1 -Exactly -ParameterFilter {
+            $Name -eq 'tools.Example' -and $Secret.Length -eq 32
+        }
+    }
+
+    It 'refuses to replace an existing secret without -Force' {
+        Mock -ModuleName Strongbox Get-SecretInfo { [pscustomobject]@{ Name = 'tools.Example' } }
+        { New-StrongboxPassword -Name 'tools.Example' } | Should -Throw '*already exists*'
+        Should -Invoke -ModuleName Strongbox Set-Secret -Times 0
+    }
+
+    It 'replaces an existing secret with -Force' {
+        Mock -ModuleName Strongbox Get-SecretInfo { [pscustomobject]@{ Name = 'tools.Example' } }
+        New-StrongboxPassword -Name 'tools.Example' -Force
+        Should -Invoke -ModuleName Strongbox Set-Secret -Times 1 -Exactly
+    }
+
+    It 'stores nothing when the vault cannot be listed' {
+        Mock -ModuleName Strongbox Get-SecretInfo { throw 'vault locked' }
+        { New-StrongboxPassword -Name 'tools.Example' } | Should -Throw '*vault locked*'
+        Should -Invoke -ModuleName Strongbox Set-Secret -Times 0
+    }
+
+    It 'always includes every character class, even at the minimum length' {
+        InModuleScope Strongbox {
+            $values = 1..200 | ForEach-Object { New-StrongboxRandomString -Length 12 }
+            $values | ForEach-Object {
+                $_.Length | Should -Be 12
+                $_ | Should -MatchExactly '[a-z]'
+                $_ | Should -MatchExactly '[A-Z]'
+                $_ | Should -MatchExactly '[2-9]'
+                $_ | Should -MatchExactly '[^a-zA-Z0-9]'
+            }
+            ($values | Select-Object -Unique).Count | Should -Be 200
+        }
+    }
+}
+
 Describe 'Remove-StrongboxSecret' {
     It 'calls Remove-Secret with the given name' {
         Mock -ModuleName Strongbox Remove-Secret { }

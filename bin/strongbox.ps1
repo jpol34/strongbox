@@ -53,6 +53,10 @@ strongbox <command> [args]
                                     writes a project-scoped secret that shadows any global one of
                                     the same name while inside that project; --project defaults
                                     to the current repo when not given
+  generate <name> [--length N] [--rotation-days N] [--owner X] [--force]
+                                    Store a new random password without printing it (24
+                                    characters by default). Refuses to replace an existing
+                                    secret unless --force; use 'reveal' to copy it
   remove <name> [--force]           Delete a secret (prompts for confirmation unless --force)
   reveal <name> [--stdout] [--real] Copy a secret to the clipboard (auto-clears after 30s);
                                     --stdout prints it instead, for cases where you truly need
@@ -410,6 +414,19 @@ switch ($Command) {
         if ($projectIdx -ge 0 -and $Rest.Count -gt $projectIdx + 1) { $params.Project = $Rest[$projectIdx + 1] }
         Set-StrongboxSecret @params
         Write-Host "Set '$name'."
+    }
+    'generate' {
+        $name = $Rest[0]
+        if (-not $name -or $name -like '--*') { throw "Usage: strongbox generate <name> [--length N] [--rotation-days N] [--owner X] [--force]" }
+        $params = @{ Name = $name; Force = ($Rest -contains '--force') }
+        $lenIdx = [array]::IndexOf($Rest, '--length')
+        if ($lenIdx -ge 0 -and $Rest.Count -gt $lenIdx + 1) { $params.Length = [int]$Rest[$lenIdx + 1] }
+        $rdIdx = [array]::IndexOf($Rest, '--rotation-days')
+        if ($rdIdx -ge 0 -and $Rest.Count -gt $rdIdx + 1) { $params.RotationDays = [int]$Rest[$rdIdx + 1] }
+        $ownerIdx = [array]::IndexOf($Rest, '--owner')
+        if ($ownerIdx -ge 0 -and $Rest.Count -gt $ownerIdx + 1) { $params.Owner = $Rest[$ownerIdx + 1] }
+        New-StrongboxPassword @params
+        Write-Host "Generated and stored '$name'. Copy it with: strongbox reveal $name"
     }
     'remove' {
         $name = $Rest[0]

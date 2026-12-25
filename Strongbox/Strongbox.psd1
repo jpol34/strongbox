@@ -74,7 +74,7 @@ FunctionsToExport = 'Get-StrongboxSecret', 'Set-StrongboxSecret', 'Remove-Strong
                'Get-StrongboxSecretHeaders', 'Test-Strongbox', 'Get-StrongboxSecretList',
                'Get-StrongboxStaleSecrets', 'Export-StrongboxBackup', 'Import-StrongboxBackup',
                'Initialize-StrongboxSync', 'Push-StrongboxSecret', 'Pull-StrongboxSecret',
-               'Get-StrongboxSyncStatus'
+               'Get-StrongboxSyncStatus', 'New-StrongboxPassword'
 
 # Cmdlets to export from this module, for best performance, do not use wildcards and do not delete the entry, use an empty array if there are no cmdlets to export.
 CmdletsToExport = '*'
