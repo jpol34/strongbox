@@ -1,61 +1,56 @@
 function New-StrongboxPassword {
     <#
     .SYNOPSIS
-        Generate a random password and store it in the vault without ever returning it.
+        Stores a new random password without ever returning it.
     .DESCRIPTION
-        Global secrets only. The manifest entry is written before the vault, because backups only
-        cover names in the manifest and this vault may hold the only copy of the value.
-
-        Refuses to replace an existing secret unless -Force is given: the old value may be the only
-        copy of a password some site still expects. Replacing keeps the stored owner and rotation
-        policy unless new ones are given.
+        Global secrets only. Refuses to replace an existing secret without -Force, because the old value may be the
+        only copy of a password some site still expects. Replacing keeps the notes that are not given.
+        Each target that is left with an out-of-date copy is named on the information stream.
+    .PARAMETER Length
+        12 to 128 characters.
     #>
+    [CmdletBinding()]
     param(
-        [Parameter(Mandatory)][string] $Name,
-        [ValidateRange(12, 128)][int] $Length = 24,
+        [Parameter(Position = 0)][string] $Name,
+        [int] $Length = 24,
+        [string] $Purpose,
         [string] $Owner,
-        [ValidateRange(1, 3650)][int] $RotationDays,
-        [switch] $Force
+        [switch] $Force,
+        [Parameter(ValueFromRemainingArguments, DontShow)][object[]] $Extra
     )
-    Assert-StrongboxVault
+    $ErrorActionPreference = 'Stop'
+    if ($PSBoundParameters.ContainsKey('Extra')) { throw (New-StrongboxArgumentError) }
 
-    $vaultEntries = @(Get-SecretInfo -Vault $script:StrongboxVaultName -ErrorAction Stop)
-    $manifestPath = Get-StrongboxManifestPath
-    $manifest = @(if (Test-Path -LiteralPath $manifestPath) {
-            Get-Content -LiteralPath $manifestPath -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-        })
+    $null = Get-StrongboxRecordPath -Name $Name -StoreHome (Get-StrongboxHome)
+    if ($null -ne (Split-StrongboxStoredName -Name $Name).Project) {
+        throw (New-StrongboxError -Id 'StrongboxNameRefused' -Category InvalidArgument -Name $Name -Message "The secret name '$Name' is refused: generated passwords are global, so the name cannot hold a project.")
+    }
+    if ($Length -lt 12 -or $Length -gt 128) {
+        throw (New-StrongboxError -Id 'StrongboxLengthRefused' -Category InvalidArgument -Name $Name -Message "The length $Length is refused: a password takes 12 to 128 characters.")
+    }
 
     # Reading the name back in this project would return the project's value, not the new one.
-    $currentProject = Resolve-StrongboxProjectScope
-    if ($currentProject) {
-        $shadow = Resolve-StrongboxSecretStoreName -Name $Name -Scope 'project' -Project $currentProject
-        if ($vaultEntries.Name -contains $shadow) {
-            throw "New-StrongboxPassword: '$Name' has an entry for project '$currentProject' that would hide a global one here. Run this outside that project."
+    $project = Resolve-StrongboxProjectScope
+    if ($project) {
+        $hiding = $null
+        try {
+            $hiding = Get-StrongboxRecord -Name "${Name}::$project"
+        } catch {
+            # A name too long to be stored with this project cannot be hidden by one of its secrets.
+            if ($_.FullyQualifiedErrorId -notlike 'StrongboxNameRefused*') { throw }
+        }
+        if ($hiding) {
+            throw (New-StrongboxError -Id 'StrongboxSecretHidden' -Category ResourceExists -Name $Name -Message "No password was made: '$Name' has a secret of project '$project' that would hide a global one here. Run this outside that project.")
         }
     }
 
-    $existing = $vaultEntries | Where-Object Name -eq $Name | Select-Object -First 1
-    $entry = $manifest | Where-Object {
-        $_.newName -eq $Name -and (Resolve-StrongboxManifestScope -Entry $_).Scope -eq 'global'
-    } | Select-Object -First 1
-    if ($existing -and -not $Force) { throw "New-StrongboxPassword: '$Name' already exists. Pass -Force to replace it." }
-
-    $metadata = if ($existing.Metadata) { $existing.Metadata } else { @{} }
-    if (-not $Owner -and $metadata.ContainsKey('Owner')) { $Owner = $metadata['Owner'] }
-    $days = if ($RotationDays) { $RotationDays }
-    elseif ($entry.rotationDays) { [int]$entry.rotationDays }
-    elseif ($metadata.ContainsKey('RotationDays')) { [int]$metadata['RotationDays'] }
-
-    if (-not $entry) {
-        $entry = [pscustomobject][ordered]@{ oldName = $Name; newName = $Name; usedBy = @(); purpose = ''; status = 'keep' }
-        $manifest += $entry
+    $record = @{ Name = $Name; Value = New-StrongboxRandomString -Length $Length; IfAbsent = -not $Force; Force = $Force }
+    foreach ($note in 'Purpose', 'Owner') { if ($PSBoundParameters.ContainsKey($note)) { $record[$note] = $PSBoundParameters[$note] } }
+    try {
+        Save-StrongboxRecord @record
+    } catch {
+        if ($_.FullyQualifiedErrorId -notlike 'StrongboxSecretExists*') { throw }
+        throw (New-StrongboxError -Id 'StrongboxSecretExists' -Category ResourceExists -Name $Name -Message "Secret '$Name' already exists. Pass -Force to replace it.")
     }
-    if ($entry.status -notin 'keep', 'keep-unverified') { $entry | Add-Member -NotePropertyName status -NotePropertyValue 'keep' -Force }
-    if ($days) { $entry | Add-Member -NotePropertyName rotationDays -NotePropertyValue $days -Force }
-    ConvertTo-Json -InputObject $manifest -Depth 6 | Set-Content -LiteralPath $manifestPath -ErrorAction Stop
-
-    $params = @{ Name = $Name; Value = New-StrongboxRandomString -Length $Length }
-    if ($Owner) { $params.Owner = $Owner }
-    if ($days) { $params.RotationDays = $days }
-    Set-StrongboxSecret @params
+    Write-StrongboxSentNotice -Name $Name
 }
