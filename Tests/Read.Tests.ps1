@@ -14,6 +14,8 @@ BeforeDiscovery {
             Break = { Save @{ Name = 'KEY::owner/repo'; Value = 'made-up-p' }; $script:held = [IO.File]::Open((Get-RecordFile 'KEY::owner/repo'), 'Open', 'ReadWrite', 'None') }
         }
         @{ Case = 'git refuses the repo'; Id = 'StrongboxProjectUnknown'; Break = { Set-Location -LiteralPath (New-BrokenRepo) } }
+        @{ Case = 'git refuses the repo and would answer for the one around it'; Id = 'StrongboxProjectUnknown'; Break = { Set-Location -LiteralPath (New-NestedBrokenRepo) } }
+        @{ Case = 'a worktree has no main checkout to name its project'; Id = 'StrongboxProjectUnknown'; Break = { Set-Location -LiteralPath (New-BareWorktree) } }
         @{ Case = 'git is not installed'; Id = 'StrongboxProjectUnknown'; Break = { $env:PATH = $script:store } }
     )
     $script:unopened = @(
@@ -60,6 +62,32 @@ BeforeAll {
         $repo = New-Folder
         git init --quiet $repo
         if ($Origin) { git -C $repo remote add origin $Origin }
+        $repo
+    }
+    function New-Worktree([string] $Repo) {
+        # A linked worktree, which has another folder name than its main checkout.
+        $tree = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        git -C $Repo -c user.name=Test -c user.email=test@example.invalid -c commit.gpgsign=false -c core.hooksPath=none commit --quiet --allow-empty -m first
+        git -C $Repo worktree add --quiet --detach $tree 2>$null
+        $tree
+    }
+    function New-BareWorktree {
+        # A worktree of a bare repo without an origin: there is no main checkout to take a name from.
+        $main = New-Repo
+        $null = New-Worktree $main
+        $bare = "$main.git"
+        git clone --quiet --bare $main $bare 2>$null
+        git -C $bare remote remove origin
+        $tree = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        git -C $bare worktree add --quiet --detach $tree 2>$null
+        $tree
+    }
+    function New-NestedBrokenRepo {
+        # A damaged repo inside a healthy one.
+        $repo = Join-Path (New-Repo 'https://example.invalid/owner/outer.git') 'inner'
+        git init --quiet $repo
+        git -C $repo remote add origin 'https://example.invalid/owner/repo.git'
+        [IO.File]::Delete((Join-Path $repo '.git/HEAD'))
         $repo
     }
     function New-BrokenRepo {
@@ -155,7 +183,79 @@ Describe 'Which secret a name stands for' {
         Get-StrongboxSecret -Name 'KEY' | Should -BeExactly 'made-up-local'
     }
 
-    It 'reads an explicit project name from <Case>' -ForEach @(
+    It 'takes the main checkout''s folder name in a linked worktree without an origin' {
+        # The accent shows that git's answer is read as UTF-8.
+        $repo = Join-Path (New-Folder) "caf$([char]0xE9) [main]"
+        git init --quiet $repo
+        Save @{ Name = "KEY::$(Split-Path -Leaf $repo)"; Value = 'made-up-local' }
+        $tree = New-Worktree $repo
+        foreach ($folder in $repo, $tree) {
+            Set-Location -LiteralPath $folder
+            Get-StrongboxSecret -Name 'KEY' | Should -BeExactly 'made-up-local'
+        }
+        git -C $repo remote add origin 'https://example.invalid/owner/repo.git'
+        Get-StrongboxSecret -Name 'KEY' | Should -BeExactly 'made-up-project'
+    }
+
+    It 'takes the folder name when the main checkout keeps its git data elsewhere' {
+        $repo = Join-Path (New-Folder) 'apart'
+        git init --quiet --separate-git-dir (Join-Path (New-Folder) 'data') $repo
+        Save @{ Name = 'KEY::apart'; Value = 'made-up-local' }
+        Set-Location -LiteralPath $repo
+        Get-StrongboxSecret -Name 'KEY' | Should -BeExactly 'made-up-local'
+    }
+
+    It 'asks this folder''s own repo when the environment has <Case>' -ForEach @(
+        @{ Case = 'GIT_DIR'; Set = { @{ GIT_DIR = "$other/.git" } } }
+        @{ Case = 'GIT_COMMON_DIR'; Set = { @{ GIT_COMMON_DIR = "$other/.git" } } }
+        @{ Case = 'GIT_CONFIG_COUNT'; Set = { @{ GIT_CONFIG_COUNT = '1'; GIT_CONFIG_KEY_0 = 'url.https://example.invalid/owner/other.insteadOf'; GIT_CONFIG_VALUE_0 = 'https://example.invalid/owner/repo' } } }
+        @{ Case = 'GIT_CONFIG_PARAMETERS'; Set = { @{ GIT_CONFIG_PARAMETERS = "'url.https://example.invalid/owner/other.insteadof'='https://example.invalid/owner/repo'" } } }
+        @{ Case = 'GIT_CONFIG_GLOBAL'; Set = {
+                $file = Join-Path (New-Folder) 'config'
+                [IO.File]::WriteAllText($file, "[url `"https://example.invalid/owner/other`"]`n  insteadOf = https://example.invalid/owner/repo`n")
+                @{ GIT_CONFIG_GLOBAL = $file }
+            }
+        }
+    ) {
+        $other = New-Repo 'https://example.invalid/owner/other.git'
+        $repo = New-Repo 'https://example.invalid/owner/repo.git'
+        $plain = New-Repo
+        Save @{ Name = "KEY::$(Split-Path -Leaf $plain)"; Value = 'made-up-local' }
+        $variables = . $Set
+        $saved = @{}
+        foreach ($name in $variables.Keys) { $saved[$name] = [Environment]::GetEnvironmentVariable($name) }
+        try {
+            foreach ($name in $variables.Keys) { [Environment]::SetEnvironmentVariable($name, $variables[$name]) }
+            Set-Location -LiteralPath $repo
+            Get-StrongboxSecret -Name 'KEY' | Should -BeExactly 'made-up-project'
+            Set-Location -LiteralPath $plain
+            Get-StrongboxSecret -Name 'KEY' | Should -BeExactly 'made-up-local'
+            foreach ($name in $variables.Keys) { [Environment]::GetEnvironmentVariable($name) | Should -BeExactly $variables[$name] }
+        } finally {
+            # Set-Item removes a variable whose value is null. The .NET call would leave an empty one.
+            foreach ($name in $saved.Keys) { Set-Item -LiteralPath "Env:$name" -Value $saved[$name] }
+        }
+    }
+
+    It 'follows the folder when it becomes a repo and when its origin changes' {
+        $folder = New-Folder
+        Set-Location -LiteralPath $folder
+        Get-StrongboxSecret -Name 'KEY' | Should -BeExactly 'made-up-global'
+        git init --quiet $folder
+        git -C $folder remote add origin 'https://example.invalid/owner/repo.git'
+        Get-StrongboxSecret -Name 'KEY' | Should -BeExactly 'made-up-project'
+        git -C $folder remote set-url origin 'https://example.invalid/owner/other.git'
+        Get-StrongboxSecret -Name 'KEY' | Should -BeExactly 'made-up-global'
+    }
+
+    It 'reads in a hidden folder' {
+        $folder = New-Folder
+        [IO.File]::SetAttributes($folder, 'Directory, Hidden')
+        Set-Location -LiteralPath $folder
+        Get-StrongboxSecret -Name 'KEY' | Should -BeExactly 'made-up-global'
+    }
+
+    It 'reads an explicit project name from <Case>'-ForEach @(
         @{ Case = 'outside a repo'; Go = { New-Folder } }
         @{ Case = 'another repo'; Go = { New-Repo 'https://example.invalid/owner/other.git' } }
         @{ Case = 'its own repo'; Go = { New-Repo 'https://example.invalid/owner/repo.git' } }
@@ -543,31 +643,134 @@ try { & (Get-Module Strongbox) { Set-StrongboxClipboard -Value 'made-up' } } cat
         Should -Invoke -ModuleName Strongbox Get-Clipboard -Times 1 -Exactly -ParameterFilter { $Raw }
     }
 
-    It 'is cleared after a delay when it <Case>' -ForEach @(
-        @{ Case = 'still holds the value'; Then = ''; Expected = '' }
-        @{ Case = 'holds the value in other letter case'; Then = 'MADE-UP'; Expected = 'MADE-UP' }
-        @{ Case = 'holds something else'; Then = 'other'; Expected = 'other' }
-    ) {
-        # A file takes the place of the clipboard, in the job as well: the job gets the functions as they are in the module.
-        Use-NewStore
-        Save @{ Name = 'x'; Value = 'made-up' }
-        $file = Join-Path $TestDrive "$([guid]::NewGuid().ToString('N')).txt"
-        $run = Invoke-Child @'
+    It 'is not taken for empty while another program holds it' {
+        $run = Invoke-Child ($script:fakeWindows + @'
+
+& (Get-Module Strongbox) { function script:Get-Clipboard { '' } }
+$read = { & (Get-Module Strongbox) { Get-StrongboxClipboard } }
+[StrongboxWin32Clipboard]::Refusals = 1
+try { $null = & $read; $held = 'no error' } catch { $held = "$_" }
+$null = & $read
+[Console]::Out.Write("$held opened=$([StrongboxWin32Clipboard]::Opened) closed=$([StrongboxWin32Clipboard]::Closed)")
+'@)
+        $run.Output | Should -Match 'holding the clipboard.* opened=1 closed=1$'
+    }
+
+    Context 'after a copy' {
+        BeforeAll {
+            # A file takes the place of the clipboard, in the clearing as well: it gets the functions as they are in the module.
+            $script:fakeFile = @'
 & (Get-Module Strongbox) {
     function script:Set-StrongboxClipboard { param([string] $Value) [IO.File]::WriteAllText($env:FAKE_CLIPBOARD, $Value) }
     function script:Get-StrongboxClipboard { [IO.File]::ReadAllText($env:FAKE_CLIPBOARD) }
     $script:StrongboxClipboardSeconds = 1
 }
+function Wait-Clearing {
+    $clearing = & (Get-Module Strongbox) { $script:StrongboxClipboardClearing }
+    for ($i = 0; $i -lt 300 -and $clearing.InvocationStateInfo.State -eq 'Running'; $i++) { Start-Sleep -Milliseconds 100 }
+    $kept = $clearing.Commands.Commands[0].Parameters[0].Value.Value
+    [Console]::Error.WriteLine("state=$($clearing.InvocationStateInfo.State) kept=[$kept] jobs=$(@(Get-Job).Count)")
+}
+
+'@
+            function Invoke-Copy([string] $Script, [string] $Then) {
+                Use-NewStore
+                Save @{ Name = 'x'; Value = 'made-up' }
+                $script:clipboardFile = Join-Path $TestDrive "$([guid]::NewGuid().ToString('N')).txt"
+                [IO.File]::WriteAllText($script:clipboardFile, 'before')
+                Invoke-Child ($script:fakeFile + $Script) @{ FAKE_CLIPBOARD = $script:clipboardFile; FAKE_THEN = $Then }
+            }
+        }
+
+        It 'is cleared after a delay, and nothing keeps the value, when it <Case>' -ForEach @(
+            @{ Case = 'still holds the value'; Then = ''; Expected = '' }
+            @{ Case = 'holds the value in other letter case'; Then = 'MADE-UP'; Expected = 'MADE-UP' }
+            @{ Case = 'holds something else'; Then = 'other'; Expected = 'other' }
+        ) {
+            $run = Invoke-Copy -Then $Then -Script @'
 Show-StrongboxSecret -Name x -To clipboard -Real
-$copied = [IO.File]::ReadAllText($env:FAKE_CLIPBOARD)
+[Console]::Error.WriteLine("copied=$([IO.File]::ReadAllText($env:FAKE_CLIPBOARD))")
 if ($env:FAKE_THEN) { [IO.File]::WriteAllText($env:FAKE_CLIPBOARD, $env:FAKE_THEN) }
-$job = Get-Job
-$null = $job | Wait-Job
-[Console]::Error.WriteLine("copied=$copied jobs=$(@($job).Count) $($job.State)")
-'@ @{ FAKE_CLIPBOARD = $file; FAKE_THEN = $Then }
-        $run.Errors | Should -Match 'copied=made-up jobs=1 Completed'
-        $run.Errors | Should -Match 'clears in 1 s'
-        $run.Output | Should -BeExactly ''
-        [IO.File]::ReadAllText($file) | Should -BeExactly $Expected
+Wait-Clearing
+'@
+            $run.Errors | Should -Match 'clears in 1 s'
+            $run.Errors | Should -Match 'copied=made-up\r?\n'
+            $run.Errors | Should -Match 'state=Completed kept=\[\] jobs=0'
+            $run.Output | Should -BeExactly ''
+            [IO.File]::ReadAllText($script:clipboardFile) | Should -BeExactly $Expected
+        }
+
+        It 'is cleared on time while the session''s own thread jobs take every place' {
+            $run = Invoke-Copy @'
+$jobs = 1..5 | ForEach-Object { Start-ThreadJob { Start-Sleep -Seconds 60 } }
+Show-StrongboxSecret -Name x -To clipboard -Real
+$watch = [Diagnostics.Stopwatch]::StartNew()
+while ([IO.File]::ReadAllText($env:FAKE_CLIPBOARD) -and $watch.Elapsed.TotalSeconds -lt 20) { Start-Sleep -Milliseconds 100 }
+[Console]::Error.WriteLine("cleared=$($watch.Elapsed.TotalSeconds -lt 20) running=$(@($jobs | Where-Object State -eq Running).Count)")
+'@
+            $run.Errors | Should -Match 'cleared=True running=5'
+        }
+
+        It 'counts the delay from the last copy' {
+            $run = Invoke-Copy @'
+& (Get-Module Strongbox) { $script:StrongboxClipboardSeconds = 5 }
+Show-StrongboxSecret -Name x -To clipboard -Real
+Start-Sleep -Seconds 3
+Show-StrongboxSecret -Name x -To clipboard -Real
+Start-Sleep -Seconds 3
+[Console]::Error.WriteLine("then=$([IO.File]::ReadAllText($env:FAKE_CLIPBOARD)).")
+Wait-Clearing
+'@
+            $run.Errors | Should -Match 'then=made-up\.'
+            $run.Errors | Should -Match 'state=Completed kept=\[\]'
+            [IO.File]::ReadAllText($script:clipboardFile) | Should -BeExactly ''
+        }
+
+        It 'is cleared once another program lets go of it' {
+            $run = Invoke-Copy @'
+$env:FAKE_REFUSALS = '3'
+& (Get-Module Strongbox) {
+    function script:Get-StrongboxClipboard {
+        if ([int]$env:FAKE_REFUSALS -gt 0) { $env:FAKE_REFUSALS = [int]$env:FAKE_REFUSALS - 1; throw 'held' }
+        [IO.File]::ReadAllText($env:FAKE_CLIPBOARD)
+    }
+}
+Show-StrongboxSecret -Name x -To clipboard -Real
+Wait-Clearing
+'@
+            $run.Errors | Should -Match 'state=Completed kept=\[\]'
+            $run.Errors | Should -Not -Match 'could not be cleared'
+            [IO.File]::ReadAllText($script:clipboardFile) | Should -BeExactly ''
+        }
+
+        It 'says so on stderr when it cannot be cleared, and nothing keeps the value' {
+            $run = Invoke-Copy @'
+& (Get-Module Strongbox) { function script:Get-StrongboxClipboard { throw 'held' } }
+Show-StrongboxSecret -Name x -To clipboard -Real
+Wait-Clearing
+'@
+            $run.Errors | Should -Match 'could not be cleared'
+            $run.Errors | Should -Match 'state=Completed kept=\[\]'
+        }
+
+        It 'gets nothing, and no notice is printed, when the clearing does not start' {
+            $run = Invoke-Copy @'
+& (Get-Module Strongbox) { function script:Start-StrongboxClipboardClearing { }; $script:StrongboxClipboardStartSeconds = 1 }
+try { Show-StrongboxSecret -Name x -To clipboard -Real } catch { [Console]::Error.WriteLine("id=$($_.FullyQualifiedErrorId)") }
+'@
+            $run.Errors | Should -Match 'id=StrongboxClipboardFailed'
+            $run.Errors | Should -Not -Match 'clears in'
+            [IO.File]::ReadAllText($script:clipboardFile) | Should -BeExactly 'before'
+        }
+
+        It 'prints no notice when the copy fails' {
+            $run = Invoke-Copy @'
+& (Get-Module Strongbox) { function script:Set-StrongboxClipboard { throw (New-StrongboxClipboardError 'Nothing was copied.') } }
+try { Show-StrongboxSecret -Name x -To clipboard -Real } catch { [Console]::Error.WriteLine("id=$($_.FullyQualifiedErrorId)") }
+Start-Sleep -Seconds 2
+'@
+            $run.Errors | Should -Match 'id=StrongboxClipboardFailed'
+            $run.Errors | Should -Not -Match 'clears in|could not be cleared'
+        }
     }
 }

@@ -1,4 +1,6 @@
 $script:StrongboxClipboardSeconds = 30
+$script:StrongboxClipboardStartSeconds = 10
+$script:StrongboxClipboardClearing = $null
 
 function New-StrongboxClipboardError {
     param([Parameter(Mandatory)][string] $Message)
@@ -84,33 +86,79 @@ function Set-StrongboxClipboardWindows {
 }
 
 function Set-StrongboxClipboard {
-    # An empty value clears the clipboard. That path calls no other function of this module, because the clearing job has none.
+    # An empty value clears the clipboard. That path calls no other function of this module, because the clearing has none.
     param([string] $Value)
     $ErrorActionPreference = 'Stop'
     if ($Value.Length -gt 0) { Set-StrongboxClipboardWindows -Value $Value } else { Set-Clipboard -Value '' }
 }
 
 function Get-StrongboxClipboard {
-    Get-Clipboard -Raw -ErrorAction SilentlyContinue
+    $text = Get-Clipboard -Raw -ErrorAction SilentlyContinue
+    # Get-Clipboard gives no text and no error while another program holds the clipboard, so opening it tells the two apart.
+    if (-not $text -and ('StrongboxWin32Clipboard' -as [type])) {
+        if (-not [StrongboxWin32Clipboard]::OpenClipboard([IntPtr]::Zero)) { throw 'Another program is holding the clipboard.' }
+        $null = [StrongboxWin32Clipboard]::CloseClipboard()
+    }
+    $text
+}
+
+function Start-StrongboxClipboardClearing {
+    # Starts the clearing of the clipboard and returns it. It waits for $Shared.Copied, then for $Shared.Deadline.
+    # It has a runspace of its own, because thread jobs queue behind the session's other ones.
+    param([Parameter(Mandatory)][hashtable] $Shared)
+    $script = @"
+param(`$Shared)
+function Set-StrongboxClipboard { ${function:Set-StrongboxClipboard} }
+function Get-StrongboxClipboard { ${function:Get-StrongboxClipboard} }
+
+"@ + {
+        try {
+            $Shared.Started.Set()
+            $Shared.Copied.Wait()
+            if ($null -eq $Shared.Value) { return }
+            if ($Shared.Deadline) {
+                $left = ($Shared.Deadline - [datetime]::UtcNow).TotalMilliseconds
+                if ($left -gt 0) { Start-Sleep -Milliseconds $left }
+            }
+            # Set-Clipboard fails without an error while another program holds the clipboard, so each try reads it again.
+            for ($i = 0; $i -lt 20; $i++) {
+                try {
+                    if (-not [string]::Equals((Get-StrongboxClipboard), $Shared.Value, 'Ordinal')) { return }
+                    Set-StrongboxClipboard -Value ''
+                    if (-not [string]::Equals((Get-StrongboxClipboard), $Shared.Value, 'Ordinal')) { return }
+                } catch { }
+                Start-Sleep -Milliseconds 500
+            }
+            [Console]::Error.WriteLine('Strongbox: the clipboard could not be cleared, so it may still hold the copied value.')
+        } finally { $Shared.Value = $null }
+    }.ToString()
+    $clearing = [powershell]::Create()
+    $null = $clearing.AddScript($script).AddArgument($Shared).BeginInvoke()
+    $clearing
 }
 
 function Copy-StrongboxValue {
-    # Copies a value, and clears it after a while if the clipboard still holds it.
+    # Copies a value, and clears it after a while if the clipboard still holds it. Copies nothing unless the clearing runs.
     param([Parameter(Mandatory)][string] $Value)
     $ErrorActionPreference = 'Stop'
     $seconds = $script:StrongboxClipboardSeconds
-    Set-StrongboxClipboard -Value $Value
+    $shared = @{ Value = $null; Deadline = $null; Started = [Threading.ManualResetEventSlim]::new(); Copied = [Threading.ManualResetEventSlim]::new() }
+    try {
+        $clearing = Start-StrongboxClipboardClearing -Shared $shared
+        if (-not $shared.Started.Wait([timespan]::FromSeconds($script:StrongboxClipboardStartSeconds))) {
+            throw (New-StrongboxClipboardError 'Nothing was copied: the task that clears the clipboard afterwards did not start. Try again.')
+        }
+        # Set before the copy, so that a copy stopped halfway with Ctrl+C is cleared too.
+        $shared.Value = $Value
+        Set-StrongboxClipboard -Value $Value
+        $shared.Deadline = [datetime]::UtcNow.AddSeconds($seconds)
+    } catch {
+        $shared.Value = $null
+        throw
+    } finally { $shared.Copied.Set() }
+
+    # The clearing of an earlier copy would cut this one's time short when both hold the same value.
+    if ($script:StrongboxClipboardClearing) { $script:StrongboxClipboardClearing.Dispose() }
+    $script:StrongboxClipboardClearing = $clearing
     [Console]::Error.WriteLine("Copied to the clipboard. It clears in $seconds s, unless this PowerShell session is closed first.")
-    # The job runs in a runspace of its own, without this module's functions.
-    $functions = [scriptblock]::Create(@"
-function Set-StrongboxClipboard { ${function:Set-StrongboxClipboard} }
-function Get-StrongboxClipboard { ${function:Get-StrongboxClipboard} }
-"@)
-    $null = Start-ThreadJob -InitializationScript $functions -ArgumentList $Value, $seconds -ScriptBlock {
-        param($Copied, $Delay)
-        Start-Sleep -Seconds $Delay
-        try {
-            if ([string]::Equals((Get-StrongboxClipboard), $Copied, 'Ordinal')) { Set-StrongboxClipboard -Value '' }
-        } catch { }
-    }
 }
