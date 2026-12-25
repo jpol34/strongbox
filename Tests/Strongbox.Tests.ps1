@@ -393,6 +393,19 @@ Describe 'Get-StrongboxSecretList' {
         $entry.Scope | Should -Be 'project'
         $entry.Project | Should -Be 'owner/myapp'
     }
+
+    It 'lists a project-scoped manifest entry with no project as global, beside the others' {
+        @(
+            [pscustomobject]@{ oldName = $null; newName = 'tools.Bad'; usedBy = @('x'); purpose = 'p'; status = 'keep'; scope = 'project' }
+            [pscustomobject]@{ oldName = $null; newName = 'tools.Good'; usedBy = @('x'); purpose = 'p'; status = 'keep' }
+        ) | ConvertTo-Json | Set-Content -LiteralPath $manifestPath
+
+        $entries = Get-StrongboxSecretList
+        $entries.Name | Sort-Object | Should -Be @('tools.Bad', 'tools.Good')
+        $bad = $entries | Where-Object Name -eq 'tools.Bad'
+        $bad.Scope | Should -Be 'global'
+        $bad.Project | Should -BeNullOrEmpty
+    }
 }
 
 Describe 'Test-Strongbox' {
