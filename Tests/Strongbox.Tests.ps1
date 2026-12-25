@@ -16,6 +16,7 @@ Describe 'Module and CLI surface' {
         (Get-Command -Module Strongbox -CommandType Function).Name | Sort-Object | Should -Be @(
             'Export-StrongboxBackup', 'Get-StrongboxSecret', 'Get-StrongboxSecretHeaders', 'Get-StrongboxSecretList', 'Get-StrongboxSentList',
             'Import-StrongboxBackup', 'Import-StrongboxSecretEnv', 'New-StrongboxPassword', 'Remove-StrongboxSecret',
+            'Send-StrongboxSecret',
             'Set-StrongboxSecret', 'Show-StrongboxSecret', 'Test-Strongbox', 'Test-StrongboxSecret')
     }
 
