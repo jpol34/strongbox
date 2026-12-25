@@ -166,6 +166,10 @@ function Read-StrongboxProjectFile {
                     $texts = @{}
                     foreach ($key in 'project', 'environment', 'service', 'host', 'path') {
                         $texts[$key] = Get-StrongboxJsonText $fields $key $place $problems
+                        # These become arguments of ssh and railway, which would read a leading dash as an option.
+                        if ($texts[$key] -match '^\s*-|[\x00-\x1f\x7f]') {
+                            $problems.Add("$place.${key}: must not start with a dash or hold a control character")
+                        }
                     }
                     if ($texts.path -match '^([/\\~]|[a-z]:)|\.\.') {
                         $problems.Add("$place.path: must be relative to the login's home, without '..'")

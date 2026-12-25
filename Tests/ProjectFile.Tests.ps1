@@ -226,4 +226,16 @@ Describe 'Read-StrongboxProjectFile' {
             { Read-From $repo } | Should -Throw '*not valid JSON*'
         }
     }
+
+    It 'refuses a target <Key> that a tool would read as an option, or that holds a control character' -ForEach @(
+        'host', 'path', 'project', 'environment', 'service' | ForEach-Object { @{ Key = $_ } }
+    ) {
+        $keys = $Key -in 'host', 'path' ? @('ssh', 'host', 'path') : @('railway', 'project', 'environment', 'service')
+        foreach ($bad in '-oPASTED', ' -PASTED', 'a\nPASTED') {
+            $rest = $keys[1..9] | ForEach-Object { '"{0}": "{1}"' -f $_, ($_ -eq $Key ? $bad : 'fine-name') }
+            $message = Get-ReadError ('{ "secrets": [], "targets": { "t": { "kind": "' + $keys[0] + '", "secrets": [], ' + ($rest -join ', ') + ' } } }')
+            $message | Should -Match "targets\.t\.${Key}: must not start with a dash"
+            $message | Should -Not -Match 'PASTED'
+        }
+    }
 }
