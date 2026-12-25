@@ -2,7 +2,7 @@ name: Test
 
 on:
   push:
-    branches: [main]
+    branches: [main, redesign]
   pull_request:
 
 jobs:
@@ -11,16 +11,38 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Pester and SecretManagement/SecretStore
+      - name: Install Pester, Pode and SecretManagement/SecretStore
         shell: pwsh
         run: |
           Install-Module -Name Pester -MinimumVersion 5.0.0 -Force -SkipPublisherCheck -Scope CurrentUser
+          Install-Module -Name Pode -RequiredVersion 2.14.1 -Force -Scope CurrentUser
           Install-Module -Name Microsoft.PowerShell.SecretManagement -Force -Scope CurrentUser
           Install-Module -Name Microsoft.PowerShell.SecretStore -Force -Scope CurrentUser
+
+      - name: Install age
+        shell: pwsh
+        env:
+          AGE_VERSION: v1.4.0
+          AGE_SHA256: 127128b0b996b289f83515cf623665c720260cbfbb3546fbf5954e5f50b7b45f
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'age.zip'
+          Invoke-WebRequest -Uri "https://github.com/FiloSottile/age/releases/download/$env:AGE_VERSION/age-$env:AGE_VERSION-windows-amd64.zip" -OutFile $zip
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $env:AGE_SHA256) { throw 'The age download does not match its pinned hash.' }
+          Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP
+          $folder = Join-Path $env:RUNNER_TEMP 'age'
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $folder
+          & (Join-Path $folder 'age.exe') --version
+          & (Join-Path $folder 'age-keygen.exe') --version
 
       - name: Run Pester tests
         shell: pwsh
         run: |
           Import-Module Pester -MinimumVersion 5.0.0
-          $result = Invoke-Pester -Path Tests/Strongbox.Tests.ps1 -PassThru
-          if ($result.FailedCount -gt 0) { exit 1 }
+          $config = New-PesterConfiguration
+          $config.Run.Path = 'Tests'
+          $config.Run.PassThru = $true
+          $config.Output.Verbosity = 'Detailed'
+          $result = Invoke-Pester -Configuration $config
+          $result.Containers | ForEach-Object { "$($_.Result): $(Split-Path $_.Item -Leaf)" }
+          if ($result.Result -ne 'Passed') { exit 1 }
