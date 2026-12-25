@@ -5,9 +5,10 @@ BeforeAll {
     $modulePath = Join-Path $PSScriptRoot '..' 'Strongbox' 'Strongbox.psd1'
     Import-Module $modulePath -Force
 
-    # Every test mocks Assert-StrongboxVault as a no-op and Get-StrongboxManifestPath to point at
+    # Every test mocks Assert-StrongboxVault as a no-op, Get-SecretInfo as an empty vault, and Get-StrongboxManifestPath to point at
     # a per-test fixture in TestDrive - nothing here ever touches a real vault or manifest.json.
     Mock -ModuleName Strongbox Assert-StrongboxVault { }
+    Mock -ModuleName Strongbox Get-SecretInfo { }
 }
 
 Describe 'Get-StrongboxSecret' {
@@ -122,6 +123,9 @@ Describe 'Project scope resolution and shadowing' {
             [pscustomobject]@{ oldName = 'B'; newName = 'tools.Example'; purpose = 'project one'; status = 'keep'; scope = 'project'; project = 'owner/myapp' }
         ) | ConvertTo-Json | Set-Content -LiteralPath $manifestPath
         Mock -ModuleName Strongbox Get-StrongboxManifestPath { $manifestPath }
+        Mock -ModuleName Strongbox Get-SecretInfo { [pscustomobject]@{ Name = 'tools.Example::owner/myapp' } } -ParameterFilter {
+            $Name -eq 'tools.Example::owner/myapp'
+        }
     }
 
     It 'Get-StrongboxSecret reads the project-scoped internal name when inside that project' {
