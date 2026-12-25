@@ -3,7 +3,8 @@ function Get-StrongboxSentList {
     .SYNOPSIS
         Lists every target that holds, or may hold, a copy of a secret. Returns no values.
     .DESCRIPTION
-        One row per target and secret, with State:
+        One row per target, place, secret and value sent. Place is where the target pointed at the time. A
+        secret has more than one row at a place while a send of a newer value has begun and not ended. State is:
           current      the target received the value the store holds now
           may hold     a send of that value began, and its end was not recorded
           out of date  the secret has changed since
@@ -30,12 +31,13 @@ function Get-StrongboxSentList {
 
     foreach ($file in $sent) {
         $row = [ordered]@{
-            Project = $file.Project; Target = $file.Target; Name = $null; State = 'unknown'; Time = $null
+            Project = $file.Project; Target = $file.Target; Place = $null; Name = $null; State = 'unknown'; Time = $null
             Damaged = $file.Damaged; Blocked = $file.Blocked
         }
         if ($file.Damaged -or $file.Blocked) { [pscustomobject]$row; continue }
         foreach ($entry in $file.Entries) {
             $secret = $secrets[$entry.Name.ToLowerInvariant()]
+            $row.Place = $entry.Place
             $row.Name = $entry.Name
             $row.Time = $entry.Time
             $row.State = if (-not $usable) { 'unknown' }

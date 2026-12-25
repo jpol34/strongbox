@@ -16,18 +16,23 @@ BeforeAll {
         InModuleScope Strongbox -Parameters @{ N = $Name; V = $Value } { Save-StrongboxRecord -Name $N -Value $V }
     }
     function Read-Record([string] $Name) { InModuleScope Strongbox -Parameters @{ N = $Name } { Get-StrongboxRecord -Name $N } }
-    function Save-Sent([string] $State, $Records, [string] $Target = 'api', [string] $Project = 'owner/repo', [switch] $Replace) {
+    function Save-Sent([string] $State, $Records, [string] $Target = 'api', [string] $Project = 'owner/repo', [switch] $Replace, $Place = 'host:path') {
         $Records = @($Records | ForEach-Object { $_ -is [string] ? (Read-Record $_) : $_ })
-        $p = @{ Project = $Project; Target = $Target; Records = @($Records); State = $State; Replace = $Replace }
+        $p = @{ Project = $Project; Target = $Target; Place = $Place; Records = @($Records); State = $State; Replace = $Replace }
         InModuleScope Strongbox -Parameters @{ P = $p } { Save-StrongboxSent @P }
     }
-    function Send([string[]] $Names, [string] $Target = 'api', [switch] $Replace) {
-        Save-Sent 'may-hold' $Names $Target -Replace:$Replace
-        Save-Sent 'sent' $Names $Target -Replace:$Replace
+    function Send([string[]] $Names, [string] $Target = 'api', [switch] $Replace, $Place = 'host:path') {
+        Save-Sent 'may-hold' $Names $Target -Replace:$Replace -Place $Place
+        Save-Sent 'sent' $Names $Target -Replace:$Replace -Place $Place
     }
+    function Enter-Send([string] $Target = 'api', [string] $Project = 'owner/repo') {
+        InModuleScope Strongbox -Parameters @{ P = @{ Project = $Project; Target = $Target } } { Enter-StrongboxSendLock @P }
+    }
+    function Exit-Send($Lock) { InModuleScope Strongbox -Parameters @{ L = $Lock } { Exit-StrongboxLock -Lock $L } }
     function Get-States([string] $Target = 'api') {
-        @(Get-StrongboxSentList | Where-Object Target -EQ $Target | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.State)" }) -join '; '
+        @(Get-StrongboxSentList | Where-Object Target -EQ $Target | Sort-Object Name, State | ForEach-Object { "$($_.Name)=$($_.State)" }) -join '; '
     }
+    function Get-Places { @(Get-StrongboxSentList | ForEach-Object { "$($_.Place) $($_.Name)=$($_.State)" } | Sort-Object -CaseSensitive) }
     function Get-ThrownError([scriptblock] $Action) {
         try { & $Action | Out-Null } catch { return $_ }
         throw 'Expected an error, and none was thrown.'
@@ -55,9 +60,10 @@ Describe 'What a target holds' {
         Save-Sent 'sent' 'x' | Should -BeNullOrEmpty
 
         $row = Get-StrongboxSentList
-        $row.PSObject.Properties.Name | Should -Be @('Project', 'Target', 'Name', 'State', 'Time', 'Damaged', 'Blocked')
+        $row.PSObject.Properties.Name | Should -Be @('Project', 'Target', 'Place', 'Name', 'State', 'Time', 'Damaged', 'Blocked')
         $row.Project | Should -BeExactly 'owner/repo'
         $row.Target | Should -BeExactly 'api'
+        $row.Place | Should -BeExactly 'host:path'
         $row.Name | Should -BeExactly 'x'
         $row.State | Should -BeExactly 'current'
         $row.Time.Kind | Should -Be 'Utc'
@@ -86,9 +92,20 @@ Describe 'What a target holds' {
         Get-States | Should -BeExactly 'x=out of date'
     }
 
-    It 'is may hold when sending the new value did not end' {
+    It 'lists the old value and the new one until a send of the new one has ended' {
         Send 'x'
         Set-Value 'x' 'made-up-2'
+        Save-Sent 'may-hold' 'x'
+        Get-States | Should -BeExactly 'x=may hold; x=out of date'
+        Set-Value 'x' 'made-up-3'
+        Save-Sent 'may-hold' 'x'
+        Get-States | Should -BeExactly 'x=may hold; x=out of date; x=out of date'
+        Send 'x'
+        Get-States | Should -BeExactly 'x=current'
+    }
+
+    It 'has one entry for a value that is sent twice without an end' {
+        Save-Sent 'may-hold' 'x'
         Save-Sent 'may-hold' 'x'
         Get-States | Should -BeExactly 'x=may hold'
     }
@@ -165,43 +182,129 @@ Describe 'What a target holds' {
 
         $json = $text | ConvertFrom-Json -AsHashtable
         @($json.Keys) | Should -Be @('format', 'project', 'target', 'secrets')
-        @($json.secrets[0].Keys) | Should -Be @('name', 'valueId', 'state', 'time')
+        @($json.secrets[0].Keys) | Should -Be @('name', 'place', 'valueId', 'state', 'time')
     }
 }
 
-Describe 'Senders that overlap' {
-    BeforeEach { Use-NewStore; Set-Value 'x' 'made-up-1'; Set-Value 'y'; $script:old = Read-Record 'x' }
+Describe 'Where a target points' {
+    BeforeEach { Use-NewStore; Set-Value 'x' 'made-up-x'; Set-Value 'y' 'made-up-y' }
 
-    It 'is not current while another sender may still deliver the old value' {
+    It 'keeps what was sent to the old place, also when the new place is replaced' {
+        Send 'x', 'y' -Place 'old:p'
+        Send 'x' -Place 'new:p' -Replace
+        Get-Places | Should -BeExactly @('new:p x=current', 'old:p x=current', 'old:p y=current')
         Set-Value 'x' 'made-up-2'
-        Save-Sent 'may-hold' 'x'
-        Save-Sent 'may-hold' $script:old
-        Save-Sent 'sent' 'x'
-        Get-States | Should -BeExactly 'x=may hold'
-        Save-Sent 'sent' $script:old
-        Get-States | Should -BeExactly 'x=out of date'
-        Send 'x'
-        Get-States | Should -BeExactly 'x=current'
+        Send 'x' -Place 'new:p'
+        Get-Places | Should -BeExactly @('new:p x=current', 'old:p x=out of date', 'old:p y=current')
     }
 
-    It 'is not current when the old value may have landed last' {
-        Set-Value 'x' 'made-up-2'
-        Save-Sent 'may-hold' $script:old
-        Save-Sent 'may-hold' 'x'
-        Save-Sent 'sent' $script:old
-        Save-Sent 'sent' 'x'
-        Get-States | Should -BeExactly 'x=may hold'
+    It 'settles nothing at another place' {
+        Save-Sent 'may-hold' 'x' -Place 'old:p'
+        Send 'x' -Place 'new:p'
+        Get-Places | Should -BeExactly @('new:p x=current', 'old:p x=may hold')
     }
 
-    It 'keeps the entry of a sender that started after a replacing one' {
-        Save-Sent 'may-hold' 'x' -Replace
-        Save-Sent 'may-hold' 'y' -Replace
-        Save-Sent 'sent' 'x' -Replace
-        Get-States | Should -BeExactly 'x=current; y=may hold'
-        Save-Sent 'sent' 'y' -Replace
-        Get-States | Should -BeExactly 'x=may hold; y=current'
-        Send 'y' -Replace
-        Get-States | Should -BeExactly 'y=current'
+    It 'tells places apart by <Case>' -ForEach @(
+        @{ Case = 'case'; One = 'h:/a'; Other = 'h:/A' }
+        @{ Case = 'an invisible character'; One = 'h:/ab'; Other = "h:/a$([char]0xAD)b" }
+        @{ Case = 'the form of an accent'; One = "h:/$([char]0xE9)"; Other = "h:/e$([char]0x301)" }
+    ) {
+        Send 'x' -Place $One
+        Send 'y' -Place $Other -Replace
+        $rows = @(Get-StrongboxSentList | Sort-Object Name)
+        $rows | Should -HaveCount 2
+        $rows[0].Place.Equals($One) | Should -BeTrue
+        $rows[1].Place.Equals($Other) | Should -BeTrue
+    }
+
+    It 'accepts an empty place, and refuses one that is null or not text' {
+        foreach ($place in $null, 5) {
+            Assert-Refused (Get-ThrownError { Save-Sent 'may-hold' 'x' -Place $place }) 'StrongboxSentRefused'
+        }
+        Test-Path -LiteralPath $script:sent | Should -BeFalse
+        Send 'x' -Place ''
+        $row = Get-StrongboxSentList
+        $row.State | Should -BeExactly 'current'
+        $row.Place | Should -BeOfType [string]
+        $row.Place | Should -BeExactly ''
+    }
+
+    It 'must be given' {
+        InModuleScope Strongbox { (Get-Command Save-StrongboxSent).Parameters['Place'].Attributes.Mandatory } | Should -Contain $true
+    }
+}
+
+Describe 'One send to a target at a time' {
+    BeforeEach { Use-NewStore; Set-Value 'x' 'made-up-1'; Set-Value 'y'; $script:lock = $null }
+    AfterEach { if ($script:lock) { Exit-Send $script:lock } }
+
+    # First and Second are what two senders send. Began is listed after the first sender's first record, Open when neither
+    # sender recorded an end, and Ended once the second one did.
+    Context '<Case>' -ForEach @(
+        @{ Case = 'two replacing sends of different secrets'; First = @('x'); Second = @('y'); Replace = $true
+            Began = 'x=may hold'; FirstEnded = 'x=current'; Open = 'x=may hold; y=may hold'; Ended = 'y=current' }
+        @{ Case = 'a second replacing send of fewer secrets'; First = @('x', 'y'); Second = @('x'); Replace = $true
+            Began = 'x=may hold; y=may hold'; FirstEnded = 'x=current; y=current'; Open = 'x=may hold; y=may hold'; Ended = 'x=current' }
+        @{ Case = 'a second replacing send of a new value and one more secret'; First = @('x'); Second = @('x', 'y'); Replace = $true; Change = $true
+            Began = 'x=out of date'; FirstEnded = 'x=out of date'; Open = 'x=may hold; x=out of date; y=may hold'; Ended = 'x=current; y=current' }
+        @{ Case = 'a first replacing send of nothing'; First = @(); Second = @('y'); Replace = $true
+            Began = ''; FirstEnded = ''; Open = 'y=may hold'; Ended = 'y=current' }
+        @{ Case = 'a second send of a new value'; First = @('x'); Second = @('x'); Replace = $false; Change = $true
+            Began = 'x=out of date'; FirstEnded = 'x=out of date'; Open = 'x=may hold; x=out of date'; Ended = 'x=current' }
+    ) {
+        BeforeEach {
+            $script:records = @($First | ForEach-Object { Read-Record $_ })
+            $script:lock = Enter-Send
+            Save-Sent 'may-hold' $script:records -Replace:$Replace
+            if ($Change) { Set-Value 'x' 'made-up-2' }
+        }
+
+        It 'refuses the second sender until the first is done' {
+            $before = [IO.File]::ReadAllText((Get-SentFile))
+            Assert-Refused (Get-ThrownError { Enter-Send }) 'StrongboxSendRunning'
+            [IO.File]::ReadAllText((Get-SentFile)) | Should -BeExactly $before
+            Get-States | Should -BeExactly $Began
+
+            Save-Sent 'sent' $script:records -Replace:$Replace
+            Get-States | Should -BeExactly $FirstEnded
+            Exit-Send $script:lock
+            $script:lock = $null
+            $script:lock = Enter-Send
+            Send $Second -Replace:$Replace
+            Get-States | Should -BeExactly $Ended
+        }
+
+        It 'lists every value while neither send has ended' {
+            Exit-Send $script:lock
+            $script:lock = $null
+            $script:lock = Enter-Send
+            Save-Sent 'may-hold' $Second -Replace:$Replace
+            Get-States | Should -BeExactly $Open
+            Save-Sent 'sent' $Second -Replace:$Replace
+            Get-States | Should -BeExactly $Ended
+        }
+    }
+
+    It 'names the target, and knows it in any case' {
+        $script:lock = Enter-Send
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $fault = Get-ThrownError { Enter-Send 'API' 'Owner/Repo' }
+        $clock.Elapsed.TotalSeconds | Should -BeLessThan 5
+        Assert-Refused $fault 'StrongboxSendRunning'
+        $fault.Exception.Message | Should -BeLike "*target 'API' of 'Owner/Repo'*"
+        $fault.CategoryInfo.TargetName | Should -BeExactly 'API'
+    }
+
+    It 'leaves other targets, projects and homes free' {
+        $locks = [Collections.Generic.List[object]]::new()
+        try {
+            $locks.Add((Enter-Send))
+            $locks.Add((Enter-Send 'other'))
+            $locks.Add((Enter-Send 'api' 'owner/other'))
+            Use-NewStore
+            $locks.Add((Enter-Send))
+            $locks | Should -HaveCount 4
+        } finally { foreach ($lock in $locks) { Exit-Send $lock } }
     }
 }
 
@@ -236,6 +339,8 @@ Describe 'What cannot be told' {
         @{ Case = 'the record of another target'; Edit = { param($t) $t -replace '"api"', '"web"' } }
         @{ Case = 'an unknown state'; Edit = { param($t) $t -replace '"sent"', '"later"' } }
         @{ Case = 'an entry without a valueId'; Edit = { param($t) $t -replace '"valueId": "[^"]+"', '"valueId": null' } }
+        @{ Case = 'an entry without a place'; Edit = { param($t) $t -replace '"place"', '"where"' } }
+        @{ Case = 'null for a place'; Edit = { param($t) $t -replace '"place": "[^"]+"', '"place": null' } }
         @{ Case = 'no list of secrets'; Edit = { param($t) $t -replace '"secrets"', '"others"' } }
         @{ Case = 'null for the list of secrets'; Edit = { '{"format":1,"project":"owner/repo","target":"api","secrets":null}' } }
     ) {
@@ -276,6 +381,14 @@ Describe 'What cannot be told' {
             $fault.Exception.Message | Should -Match "target 'api' of 'owner/repo'"
         }
         [IO.File]::ReadAllText($file) | Should -BeExactly '{'
+    }
+
+    It 'reads a healthy home however its path is written' {
+        foreach ($path in $env:STRONGBOX_HOME.Replace('\', '/'), "$env:STRONGBOX_HOME\", "$env:STRONGBOX_HOME\store\..") {
+            $read = @(InModuleScope Strongbox -Parameters @{ H = $path } { Get-StrongboxSentRecord -StoreHome $H })
+            $read.Damaged | Should -Be @($false, $false)
+            $read[0].Entries | Should -HaveCount 2
+        }
     }
 
     It 'ignores leftover temporary files' {
@@ -328,7 +441,8 @@ Describe 'Refusals and faults' {
 
     It 'stops a caller that silences errors: <Case>' -ForEach @(
         @{ Case = 'the list'; Call = 'Get-StrongboxSentList'; Message = '*cannot be used*' }
-        @{ Case = 'a save'; Call = "Save-StrongboxSent -Project p -Target t -State sent -Records ([pscustomobject]@{ Name = 'x'; ValueId = '1' })"; Message = '*was not saved*' }
+        @{ Case = 'a save'; Call = "Save-StrongboxSent -Project p -Target t -Place '' -State sent -Records ([pscustomobject]@{ Name = 'x'; ValueId = '1' })"; Message = '*was not saved*' }
+        @{ Case = 'a second send'; Call = 'foreach ($n in 1, 2) { $lock = Enter-StrongboxSendLock -Project p -Target t }'; Message = '*is being sent to*' }
     ) {
         # A runspace of its own: a try anywhere up the stack, such as Pester's, makes every throw stop the function.
         [IO.File]::WriteAllText($script:sent, '')
@@ -351,8 +465,9 @@ Import-Module $Module
     param($Signals, $Role, $Id)
     [IO.File]::WriteAllText("$Signals/ready-$Id", '')
     while (-not [IO.File]::Exists("$Signals/go")) { Start-Sleep -Milliseconds 10 }
-    $to = @{ Project = 'owner/repo'; Target = 'api' }
+    $to = @{ Project = 'owner/repo'; Target = 'api'; Place = 'host:path' }
     if ($Role -eq 'die') {
+        $lock = Enter-StrongboxSendLock -Project 'owner/repo' -Target 'api'
         Save-StrongboxSent @to -Records (Get-StrongboxRecord -Name 'x') -State may-hold
         [IO.File]::WriteAllText("$Signals/recorded", '')
         Start-Sleep -Seconds 600
@@ -387,20 +502,45 @@ Import-Module $Module
 
     BeforeEach { Use-NewStore; Set-Value 'x' }
 
-    It 'leaves may hold when a sender is killed between its two records' {
+    It 'refuses a second process until the sender is killed, which leaves may hold (<Case>)' -ForEach @(
+        @{ Case = 'the lock vanishes with it'; KeepHandle = $false }
+        @{ Case = 'the lock is abandoned'; KeepHandle = $true }
+    ) {
         $signals = New-SignalFolder
         [IO.File]::WriteAllText("$signals/go", '')
+        $handle = $lock = $null
         $process = Start-Worker $signals 'die' 1
-        try { Wait-Until { [IO.File]::Exists("$signals/recorded") -or $process.HasExited } } finally { Stop-Worker $process }
-        Get-States | Should -BeExactly 'x=may hold'
+        try {
+            Wait-Until { [IO.File]::Exists("$signals/recorded") -or $process.HasExited }
+            $process.HasExited | Should -BeFalse
+            # An open handle keeps the mutex alive after its owner dies; without one it vanishes.
+            if ($KeepHandle) {
+                $name = InModuleScope Strongbox { Get-StrongboxSendLockName -Project 'owner/repo' -Target 'api' -StoreHome (Get-StrongboxHome) }
+                $handle = [Threading.Mutex]::OpenExisting($name)
+            }
+            $before = [IO.File]::ReadAllText((Get-SentFile))
+            Assert-Refused (Get-ThrownError { Enter-Send }) 'StrongboxSendRunning'
+            [IO.File]::ReadAllText((Get-SentFile)) | Should -BeExactly $before
+
+            Stop-Worker $process
+            Get-States | Should -BeExactly 'x=may hold'
+            $lock = Enter-Send
+            Send 'x'
+            Get-States | Should -BeExactly 'x=current'
+        } finally {
+            Stop-Worker $process
+            if ($lock) { Exit-Send $lock }
+            if ($handle) { $handle.Dispose() }
+        }
     }
 
-    It 'loses no entry when four senders record to one target at once' {
+    It 'loses no entry when four processes record to one target at once' {
         $signals = New-SignalFolder
         $processes = [Collections.Generic.List[object]]::new()
         try {
             foreach ($id in 1..4) { $processes.Add((Start-Worker $signals 'send' $id)) }
-            Wait-Until { [IO.Directory]::GetFiles($signals, 'ready-*').Count -eq 4 }
+            Wait-Until { [IO.Directory]::GetFiles($signals, 'ready-*').Count -eq 4 -or ($processes | Where-Object HasExited) }
+            $processes.HasExited | Should -Not -Contain $true
             [IO.File]::WriteAllText("$signals/go", '')
             Wait-Until { -not ($processes | Where-Object { -not $_.HasExited }) }
             $processes.ExitCode | Should -Be @(0, 0, 0, 0)
