@@ -1,0 +1,573 @@
+#Requires -Version 7.0
+#Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0.0' }
+
+BeforeDiscovery {
+    # Each Break makes the read of KEY in a repo of owner/repo fail for a reason other than a missing secret.
+    $script:unusable = @(
+        @{ Case = 'the store folder is absent'; Id = 'StrongboxStoreUnavailable'; Break = { [IO.Directory]::Delete($script:store, $true) } }
+        @{ Case = 'the home folder is not a full path'; Id = 'StrongboxStoreUnavailable'; Break = { $env:STRONGBOX_HOME = 'some\folder' } }
+        @{ Case = 'the record is damaged'; Id = 'StrongboxRecordDamaged'; Break = { [IO.File]::WriteAllText((Get-RecordFile 'KEY'), '{"format":1,"na') } }
+        @{ Case = 'the record is empty'; Id = 'StrongboxRecordDamaged'; Break = { [IO.File]::WriteAllText((Get-RecordFile 'KEY'), '') } }
+        @{ Case = 'the record is held by another program'; Id = 'StrongboxStoreUnavailable'; Break = { $script:held = [IO.File]::Open((Get-RecordFile 'KEY'), 'Open', 'ReadWrite', 'None') } }
+        @{ Case = 'the project''s record is damaged beside a good global one'; Id = 'StrongboxRecordDamaged'; Break = { [IO.File]::WriteAllText((Get-RecordFile 'KEY::owner/repo'), '{') } }
+        @{ Case = 'the project''s record is held by another program beside a good global one'; Id = 'StrongboxStoreUnavailable'
+            Break = { Save @{ Name = 'KEY::owner/repo'; Value = 'made-up-p' }; $script:held = [IO.File]::Open((Get-RecordFile 'KEY::owner/repo'), 'Open', 'ReadWrite', 'None') }
+        }
+        @{ Case = 'git refuses the repo'; Id = 'StrongboxProjectUnknown'; Break = { Set-Location -LiteralPath (New-BrokenRepo) } }
+        @{ Case = 'git is not installed'; Id = 'StrongboxProjectUnknown'; Break = { $env:PATH = $script:store } }
+    )
+    $script:unopened = @(
+        @{ Case = 'Windows refuses the value'; Id = 'StrongboxValueLocked'; Break = { Set-SealedValue 'KEY' ([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('made-up'))) } }
+        @{ Case = 'the read cannot be logged inside Claude Code'; Id = 'StrongboxReadNotLogged'; Break = { $env:CLAUDECODE = '1'; $script:held = [IO.File]::Open($script:log, 'OpenOrCreate', 'ReadWrite', 'None') } }
+    )
+}
+
+BeforeAll {
+    $script:modulePath = (Resolve-Path (Join-Path $PSScriptRoot '..' 'Strongbox' 'Strongbox.psd1')).Path
+    Import-Module $script:modulePath -Force
+
+    $script:savedHome = $env:STRONGBOX_HOME
+    $script:savedClaude = $env:CLAUDECODE
+    $script:savedPath = $env:PATH
+    $script:pwsh = (Get-Process -Id $PID).Path
+
+    # The patterns by which two callers decide that a secret does not exist, copied from their sources.
+    $script:kurrentMissing = '^(GetSecretNotFound|empty)(,|$)'
+    $script:harnessMissing = 'not found|missing|unreadable'
+
+    function Use-NewStore {
+        $env:STRONGBOX_HOME = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $env:CLAUDECODE = $null
+        $script:store = Join-Path $env:STRONGBOX_HOME 'store'
+        $script:log = Join-Path $env:STRONGBOX_HOME 'reads.log'
+        InModuleScope Strongbox { Initialize-StrongboxStore }
+    }
+    function Save { $p = $args[0]; InModuleScope Strongbox -Parameters @{ P = $p } { Save-StrongboxRecord @P } }
+    function Get-RecordFile([string] $Name) {
+        InModuleScope Strongbox -Parameters @{ N = $Name } { Get-StrongboxRecordPath -Name $N -StoreHome (Get-StrongboxHome) }
+    }
+    function Set-SealedValue([string] $Name, [string] $Sealed) {
+        $path = Get-RecordFile $Name
+        $record = [IO.File]::ReadAllText($path) | ConvertFrom-Json -DateKind String
+        $record.value = $Sealed
+        [IO.File]::WriteAllText($path, ($record | ConvertTo-Json))
+    }
+    function Set-EmptyValue([string] $Name) {
+        Set-SealedValue $Name ([Convert]::ToBase64String([Security.Cryptography.ProtectedData]::Protect([byte[]]::new(0), $null, 'CurrentUser')))
+    }
+    function New-Folder { (New-Item -ItemType Directory -Path (Join-Path $TestDrive ([guid]::NewGuid().ToString('N')))).FullName }
+    function New-Repo([string] $Origin) {
+        $repo = New-Folder
+        git init --quiet $repo
+        if ($Origin) { git -C $repo remote add origin $Origin }
+        $repo
+    }
+    function New-BrokenRepo {
+        # A worktree whose main repo has gone.
+        $repo = New-Folder
+        [IO.File]::WriteAllText((Join-Path $repo '.git'), 'gitdir: gone')
+        $repo
+    }
+    function Set-Terminal([bool] $Present) {
+        if ($Present) { Mock -ModuleName Strongbox Test-StrongboxInteractive { $true } }
+        else { Mock -ModuleName Strongbox Test-StrongboxInteractive { $false } }
+    }
+    function Get-LogLine {
+        if (-not [IO.File]::Exists($script:log)) { return }
+        [IO.File]::ReadAllLines($script:log) | ForEach-Object { $_ | ConvertFrom-Json -DateKind String }
+    }
+    function Get-ThrownError([scriptblock] $Action) {
+        try { $null = & $Action } catch { return $_ }
+        throw 'Expected an error, and none was thrown.'
+    }
+    function Assert-Missing($ErrorRecord, [string] $Name) {
+        $ErrorRecord | Should -BeOfType [Management.Automation.ErrorRecord]
+        $ErrorRecord.FullyQualifiedErrorId | Should -Match $script:kurrentMissing
+        $ErrorRecord.FullyQualifiedErrorId | Should -Match '^GetSecretNotFound(,|$)'
+        $ErrorRecord.Exception.Message | Should -Match $script:harnessMissing
+        $ErrorRecord.Exception.Message | Should -Match 'not found'
+        $ErrorRecord.Exception.Message | Should -Match ([regex]::Escape($Name))
+    }
+    function Assert-Unusable($ErrorRecord, [string] $Id) {
+        $ErrorRecord.FullyQualifiedErrorId | Should -Match "^$Id(,|$)"
+        $ErrorRecord.FullyQualifiedErrorId | Should -Not -Match $script:kurrentMissing
+        $ErrorRecord.Exception.Message | Should -Not -Match $script:harnessMissing
+        "$ErrorRecord" | Should -Not -Match $script:harnessMissing
+        $ErrorRecord.Exception.ToString() | Should -Not -Match 'made-up'
+    }
+    function Invoke-Child([string] $Script, [hashtable] $Variables = @{}) {
+        # Runs a script the way callers do, and returns what each stream held.
+        $start = [Diagnostics.ProcessStartInfo]::new($script:pwsh)
+        $start.RedirectStandardInput = $true
+        $start.RedirectStandardOutput = $true
+        $start.RedirectStandardError = $true
+        $start.WorkingDirectory = (Get-Location -PSProvider FileSystem).ProviderPath
+        foreach ($name in $Variables.Keys) { $start.Environment[$name] = $Variables[$name] }
+        foreach ($argument in '-NoProfile', '-NonInteractive', '-Command', "Import-Module '$script:modulePath'; $Script") { $start.ArgumentList.Add($argument) }
+        $process = [Diagnostics.Process]::Start($start)
+        try {
+            $process.StandardInput.Close()
+            $errors = $process.StandardError.ReadToEndAsync()
+            $output = $process.StandardOutput.ReadToEnd()
+            $process.WaitForExit()
+            [pscustomobject]@{ ExitCode = $process.ExitCode; Output = $output; Errors = $errors.Result }
+        } finally { $process.Dispose() }
+    }
+}
+
+AfterAll {
+    $env:STRONGBOX_HOME = $script:savedHome
+    $env:CLAUDECODE = $script:savedClaude
+    $env:PATH = $script:savedPath
+}
+
+Describe 'Which secret a name stands for' {
+    BeforeEach {
+        Use-NewStore
+        Save @{ Name = 'KEY'; Value = 'made-up-global' }
+        Save @{ Name = 'KEY::owner/repo'; Value = 'made-up-project' }
+        Push-Location
+    }
+    AfterEach { Pop-Location }
+
+    It 'reads the global secret outside a repo' {
+        Set-Location -LiteralPath (New-Folder)
+        Get-StrongboxSecret -Name 'KEY' | Should -BeExactly 'made-up-global'
+    }
+
+    It 'reads the project''s secret inside its repo, also from a subfolder' {
+        $repo = New-Repo 'https://example.invalid/Owner/Repo.git'
+        Set-Location -LiteralPath $repo
+        Get-StrongboxSecret -Name 'KEY' | Should -BeExactly 'made-up-project'
+        Set-Location -LiteralPath (New-Item -ItemType Directory -Path (Join-Path $repo 'a/b')).FullName
+        Get-StrongboxSecret 'key' | Should -BeExactly 'made-up-project'
+    }
+
+    It 'reads the global secret inside another repo' {
+        Set-Location -LiteralPath (New-Repo 'https://example.invalid/owner/other.git')
+        Get-StrongboxSecret -Name 'KEY' | Should -BeExactly 'made-up-global'
+    }
+
+    It 'takes the folder name as the project of a repo without an origin' {
+        $repo = New-Repo
+        Save @{ Name = "KEY::$(Split-Path -Leaf $repo)"; Value = 'made-up-local' }
+        Set-Location -LiteralPath $repo
+        Get-StrongboxSecret -Name 'KEY' | Should -BeExactly 'made-up-local'
+    }
+
+    It 'reads an explicit project name from <Case>' -ForEach @(
+        @{ Case = 'outside a repo'; Go = { New-Folder } }
+        @{ Case = 'another repo'; Go = { New-Repo 'https://example.invalid/owner/other.git' } }
+        @{ Case = 'its own repo'; Go = { New-Repo 'https://example.invalid/owner/repo.git' } }
+        @{ Case = 'a repo git refuses'; Go = { New-BrokenRepo } }
+        @{ Case = 'a place that is no folder'; Go = { 'HKCU:\' } }
+    ) {
+        Set-Location -LiteralPath (& $Go)
+        Get-StrongboxSecret -Name 'KEY::owner/repo' | Should -BeExactly 'made-up-project'
+        Test-StrongboxSecret -Name 'KEY::owner/repo' | Should -BeTrue
+    }
+
+    It 'does not fall back to the global secret for an explicit project name' {
+        Assert-Missing (Get-ThrownError { Get-StrongboxSecret -Name 'KEY::owner/other' }) 'KEY::owner/other'
+        Test-StrongboxSecret -Name 'KEY::owner/other' | Should -BeFalse
+    }
+
+    It 'reads the global secret from a place that is no folder' {
+        Set-Location -LiteralPath 'HKCU:\'
+        Get-StrongboxSecret -Name 'KEY' | Should -BeExactly 'made-up-global'
+    }
+
+    It 'reads a global secret whose name is too long to have a project' {
+        $name = 'k' * 195
+        Save @{ Name = $name; Value = 'made-up-long' }
+        Set-Location -LiteralPath (New-Repo 'https://example.invalid/owner/repo.git')
+        Get-StrongboxSecret -Name $name | Should -BeExactly 'made-up-long'
+    }
+
+    It 'reads in a repo without an origin when the caller lets native commands throw' {
+        $repo = New-Repo
+        Set-Location -LiteralPath $repo
+        $saved = $global:PSNativeCommandUseErrorActionPreference
+        $global:PSNativeCommandUseErrorActionPreference = $true
+        try { Get-StrongboxSecret -Name 'KEY' | Should -BeExactly 'made-up-global' }
+        finally { $global:PSNativeCommandUseErrorActionPreference = $saved }
+    }
+
+    It 'logs a project secret read by its short name under its stored name' {
+        Set-Location -LiteralPath (New-Repo 'https://example.invalid/owner/repo.git')
+        $null = Get-StrongboxSecret -Name 'key'
+        $lines = @(Get-LogLine)
+        $lines | Should -HaveCount 1
+        $lines[0].name | Should -BeExactly 'KEY::owner/repo'
+        $lines[0].use | Should -BeExactly 'code'
+        $lines[0].process | Should -Match "\($PID\)$"
+        [IO.File]::ReadAllText($script:log) | Should -Not -Match 'made-up'
+    }
+}
+
+Describe 'A missing secret' {
+    BeforeEach { Use-NewStore; Set-Terminal $true; Push-Location (New-Folder) }
+    AfterEach { Pop-Location }
+
+    It 'is reported with the id and the words callers look for' {
+        Assert-Missing (Get-ThrownError { Get-StrongboxSecret -Name 'tools.Example' -ErrorAction Stop }) 'tools.Example'
+    }
+
+    It 'is reported the same way inside a repo' {
+        Set-Location -LiteralPath (New-Repo 'https://example.invalid/owner/repo.git')
+        Assert-Missing (Get-ThrownError { Get-StrongboxSecret -Name 'tools.Example' }) 'tools.Example'
+    }
+
+    It 'includes one that holds an empty value' {
+        Save @{ Name = 'tools.Example'; Value = 'made-up' }
+        Set-EmptyValue 'tools.Example'
+        Assert-Missing (Get-ThrownError { Get-StrongboxSecret -Name 'tools.Example' }) 'tools.Example'
+        Assert-Missing (Get-ThrownError { Show-StrongboxSecret -Name 'tools.Example' -To print }) 'tools.Example'
+        Get-StrongboxSecret -Name 'tools.Example' -Optional | Should -Be $null
+    }
+
+    It 'does not include a value of one invisible character: <Code>' -ForEach @(@{ Code = 0 }, @{ Code = 0xFEFF }) {
+        Save @{ Name = 'x'; Value = 'made-up' }
+        $bytes = [Text.Encoding]::UTF8.GetBytes([string][char]$Code)
+        Set-SealedValue 'x' ([Convert]::ToBase64String([Security.Cryptography.ProtectedData]::Protect($bytes, $null, 'CurrentUser')))
+        [string]::Equals((Get-StrongboxSecret -Name 'x'), [string][char]$Code, 'Ordinal') | Should -BeTrue
+    }
+
+    It 'is null with -Optional' {
+        Get-StrongboxSecret -Name 'tools.Example' -Optional | Should -Be $null
+    }
+
+    It 'gives Kurrent''s own script its exit code for a missing secret, and another for an unusable store' {
+        $script = '$WarningPreference = ''SilentlyContinue''; [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); ' +
+            'try { $value = Get-StrongboxSecret -Name $env:KURRENT_SECRET_NAME -ErrorAction Stop } ' +
+            "catch { if (`$_.FullyQualifiedErrorId -match '$script:kurrentMissing') { exit 44 }; exit 1 }; [Console]::Out.WriteLine(`$value)"
+        $name = @{ KURRENT_SECRET_NAME = 'tools.Example' }
+        (Invoke-Child $script $name).ExitCode | Should -Be 44
+        Save @{ Name = 'tools.Example'; Value = 'made-up' }
+        $good = Invoke-Child $script $name
+        $good.ExitCode | Should -Be 0
+        $good.Output | Should -BeExactly "made-up$([Environment]::NewLine)"
+        [IO.Directory]::Delete($script:store, $true)
+        (Invoke-Child $script $name).ExitCode | Should -Be 1
+    }
+}
+
+Describe 'A failure that is not a missing secret' {
+    BeforeEach {
+        Use-NewStore
+        Set-Terminal $true
+        $script:held = $null
+        Save @{ Name = 'KEY'; Value = 'made-up' }
+        Push-Location (New-Repo 'https://example.invalid/owner/repo.git')
+    }
+    AfterEach {
+        if ($script:held) { $script:held.Dispose() }
+        $env:PATH = $script:savedPath
+        Pop-Location
+    }
+
+    It 'has its own id and wording when <Case>' -ForEach ($script:unusable + $script:unopened) {
+        . $Break
+        Assert-Unusable (Get-ThrownError { Get-StrongboxSecret -Name 'KEY' }) $Id
+        Assert-Unusable (Get-ThrownError { Get-StrongboxSecret -Name 'KEY' -Optional }) $Id
+        Assert-Unusable (Get-ThrownError { Show-StrongboxSecret -Name 'KEY' -To print }) $Id
+    }
+
+    It 'makes Test-StrongboxSecret throw when <Case>' -ForEach $script:unusable {
+        . $Break
+        Assert-Unusable (Get-ThrownError { Test-StrongboxSecret -Name 'KEY' }) $Id
+    }
+
+    It 'has its own id and wording for <Case>, and asks for nothing' -ForEach @(
+        @{ Case = 'no name'; Arguments = @{} }
+        @{ Case = 'an empty name'; Arguments = @{ Name = '' } }
+        @{ Case = 'a null name'; Arguments = @{ Name = $null } }
+        @{ Case = 'an empty project'; Arguments = @{ Name = 'KEY::' } }
+        @{ Case = 'a name that is too long'; Arguments = @{ Name = 'k' * 201 } }
+    ) {
+        Assert-Unusable (Get-ThrownError { Get-StrongboxSecret @Arguments }) 'StrongboxNameRefused'
+        Assert-Unusable (Get-ThrownError { Get-StrongboxSecret @Arguments -Optional }) 'StrongboxNameRefused'
+        Assert-Unusable (Get-ThrownError { Test-StrongboxSecret @Arguments }) 'StrongboxNameRefused'
+        Assert-Unusable (Get-ThrownError { Show-StrongboxSecret @Arguments -To print }) 'StrongboxNameRefused'
+    }
+
+    It 'stops a caller that silences errors: <Call>, <Case>' -ForEach @(
+        @{ Case = 'missing'; Call = 'Get-StrongboxSecret -Name none'; Message = '*not found*' }
+        @{ Case = 'missing, silenced on the call'; Call = 'Get-StrongboxSecret -Name none -ErrorAction SilentlyContinue'; Message = '*not found*' }
+        @{ Case = 'missing'; Call = 'Show-StrongboxSecret -Name none -To print -Real'; Message = '*not found*' }
+        @{ Case = 'no name'; Call = 'Get-StrongboxSecret -Name $null'; Message = '*is refused*' }
+        @{ Case = 'no name'; Call = 'Test-StrongboxSecret -Name $null'; Message = '*is refused*' }
+        @{ Case = 'damaged'; Call = 'Get-StrongboxSecret -Name BAD -Optional'; Message = '*is damaged*' }
+        @{ Case = 'damaged'; Call = 'Test-StrongboxSecret -Name BAD -ErrorAction SilentlyContinue'; Message = '*is damaged*' }
+        @{ Case = 'no store'; Call = '$env:STRONGBOX_HOME += "-gone"; Get-StrongboxSecret -Name KEY -Optional'; Message = '*does not exist*' }
+        @{ Case = 'no store'; Call = '$env:STRONGBOX_HOME += "-gone"; Test-StrongboxSecret -Name KEY'; Message = '*does not exist*' }
+        @{ Case = 'a repo git refuses'; Call = 'Set-Location -LiteralPath $broken; Get-StrongboxSecret -Name KEY -Optional'; Message = '*git*' }
+        @{ Case = 'a repo git refuses'; Call = 'Set-Location -LiteralPath $broken; Test-StrongboxSecret -Name KEY'; Message = '*git*' }
+        @{ Case = 'no terminal'; Call = '& (Get-Module Strongbox) { function script:Test-StrongboxInteractive { $false } }; Show-StrongboxSecret -Name KEY -To print'; Message = '*strongbox run*' }
+        @{ Case = 'another destination'; Call = 'Show-StrongboxSecret -Name KEY -To mask'; Message = '*print or clipboard*' }
+        @{ Case = 'missing'; Call = 'Import-StrongboxSecretEnv -Map @{ SB_READ_TEST = "none" }'; Message = '*not found*' }
+        @{ Case = 'missing'; Call = 'Get-StrongboxSecretHeaders -Name none -Header X'; Message = '*not found*' }
+    ) {
+        # A runspace of its own: a try anywhere up the stack, such as Pester's, makes every throw stop the function.
+        [IO.File]::WriteAllText((Get-RecordFile 'BAD'), '{')
+        $broken = New-BrokenRepo
+        $savedStore = $env:STRONGBOX_HOME
+        $shell = [powershell]::Create()
+        try {
+            $null = $shell.AddScript("Set-Location -LiteralPath '$TestDrive'; Import-Module '$script:modulePath'; `$broken = '$broken'; `$ErrorActionPreference = 'SilentlyContinue'; $Call")
+            { $shell.Invoke() } | Should -Throw $Message
+        } finally {
+            $shell.Dispose()
+            $env:STRONGBOX_HOME = $savedStore
+        }
+    }
+}
+
+Describe 'Test-StrongboxSecret' {
+    BeforeEach { Use-NewStore; Push-Location (New-Folder) }
+    AfterEach { Pop-Location }
+
+    It 'says whether the store holds the secret' {
+        Test-StrongboxSecret -Name 'x' | Should -BeExactly $false
+        Save @{ Name = 'x'; Value = 'made-up' }
+        Test-StrongboxSecret -Name 'X' | Should -BeExactly $true
+    }
+
+    It 'sees the project''s own secret only from its repo' {
+        Save @{ Name = 'x::owner/repo'; Value = 'made-up' }
+        Test-StrongboxSecret -Name 'x' | Should -BeFalse
+        Set-Location -LiteralPath (New-Repo 'https://example.invalid/owner/repo.git')
+        Test-StrongboxSecret -Name 'x' | Should -BeTrue
+    }
+
+    It 'reads no value and logs nothing' {
+        Save @{ Name = 'x'; Value = 'made-up' }
+        Mock -ModuleName Strongbox Read-StrongboxValue { }
+        Test-StrongboxSecret -Name 'x' | Should -BeTrue
+        Should -Invoke -ModuleName Strongbox Read-StrongboxValue -Times 0 -Exactly
+        Test-Path -LiteralPath $script:log | Should -BeFalse
+    }
+}
+
+Describe 'Show-StrongboxSecret' {
+    BeforeEach {
+        Use-NewStore
+        Save @{ Name = 'x'; Value = 'made-up' }
+        Mock -ModuleName Strongbox Copy-StrongboxValue { }
+        Push-Location (New-Folder)
+    }
+    AfterEach { Pop-Location }
+
+    It 'returns the value and logs use print' {
+        Set-Terminal $true
+        Show-StrongboxSecret -Name 'x' -To print | Should -BeExactly 'made-up'
+        (Get-LogLine).use | Should -BeExactly 'print'
+        Should -Invoke -ModuleName Strongbox Copy-StrongboxValue -Times 0 -Exactly
+    }
+
+    It 'copies the value, returns nothing and logs use clipboard' {
+        Set-Terminal $true
+        Show-StrongboxSecret -Name 'x' -To clipboard | Should -BeNullOrEmpty
+        (Get-LogLine).use | Should -BeExactly 'clipboard'
+        Should -Invoke -ModuleName Strongbox Copy-StrongboxValue -Times 1 -Exactly -ParameterFilter { $Value -ceq 'made-up' }
+    }
+
+    It 'is refused without a terminal for <To>, and works with -Real' -ForEach @(@{ To = 'print' }, @{ To = 'clipboard' }) {
+        Set-Terminal $false
+        $thrown = Get-ThrownError { Show-StrongboxSecret -Name 'x' -To $To }
+        Assert-Unusable $thrown 'StrongboxShowRefused'
+        $thrown.Exception.Message | Should -Match 'strongbox run'
+        Should -Invoke -ModuleName Strongbox Copy-StrongboxValue -Times 0 -Exactly
+        Test-Path -LiteralPath $script:log | Should -BeFalse
+        $null = Show-StrongboxSecret -Name 'x' -To $To -Real
+        (Get-LogLine).use | Should -BeExactly $To
+    }
+
+    It 'refuses <Case> as a destination and reads nothing' -ForEach @(
+        @{ Case = 'none'; Arguments = @{} }
+        @{ Case = 'the unlogged use mask'; Arguments = @{ To = 'mask' } }
+        @{ Case = 'the use code'; Arguments = @{ To = 'code' } }
+    ) {
+        Set-Terminal $true
+        Assert-Unusable (Get-ThrownError { Show-StrongboxSecret -Name 'x' @Arguments }) 'StrongboxUseRefused'
+        Test-Path -LiteralPath $script:log | Should -BeFalse
+    }
+}
+
+Describe 'What reaches stdout' {
+    BeforeEach { Use-NewStore; Save @{ Name = 'x'; Value = 'made-up' }; Push-Location (New-Repo) }
+    AfterEach { Pop-Location }
+
+    It 'is the value alone for <Call>' -ForEach @(
+        @{ Call = 'Get-StrongboxSecret -Name x' }
+        @{ Call = 'Show-StrongboxSecret -Name x -To print -Real' }
+    ) {
+        $result = Invoke-Child $Call
+        $result.Output | Should -BeExactly "made-up$([Environment]::NewLine)"
+        $result.Errors | Should -BeExactly ''
+        $result.ExitCode | Should -Be 0
+    }
+
+    It 'is the value alone when the read cannot be logged' {
+        $held = [IO.File]::Open($script:log, 'OpenOrCreate', 'ReadWrite', 'None')
+        try { $result = Invoke-Child 'Get-StrongboxSecret -Name x' } finally { $held.Dispose() }
+        $result.Output | Should -BeExactly "made-up$([Environment]::NewLine)"
+        $result.Errors | Should -Match 'reads\.log'
+    }
+
+    It 'is nothing for <Call>' -ForEach @(
+        @{ Call = 'Get-StrongboxSecret -Name none' }
+        @{ Call = 'Get-StrongboxSecret -Name none -Optional' }
+        @{ Call = 'Show-StrongboxSecret -Name x -To print' }
+    ) {
+        (Invoke-Child $Call).Output | Should -BeExactly ''
+    }
+}
+
+Describe 'The callers of the getter in this module' {
+    BeforeEach { Use-NewStore; Save @{ Name = 'x'; Value = 'made-up' }; Push-Location (New-Folder) }
+    AfterEach { Pop-Location; $env:SB_READ_TEST = $null }
+
+    It 'sets one variable of this process per map entry' {
+        Import-StrongboxSecretEnv -Map @{ SB_READ_TEST = 'x' }
+        [Environment]::GetEnvironmentVariable('SB_READ_TEST', 'Process') | Should -BeExactly 'made-up'
+    }
+
+    It 'returns the prefixed value as a JSON header' {
+        (Get-StrongboxSecretHeaders -Name 'x' -Header 'Authorization' -Prefix 'Bearer ' | ConvertFrom-Json).Authorization | Should -BeExactly 'Bearer made-up'
+    }
+}
+
+Describe 'The clipboard' {
+    BeforeAll {
+        # Runs in a process of its own, where this class takes the place of the Windows calls and no real clipboard is touched.
+        $script:fakeWindows = @'
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @"
+using System; using System.Collections.Generic; using System.Runtime.InteropServices;
+public static class StrongboxWin32Clipboard {
+    public static int Refusals, Opened, Closed, Emptied, Live; public static string Fail = "";
+    public static Dictionary<uint, byte[]> Data = new Dictionary<uint, byte[]>();
+    public static List<string> Formats = new List<string>();
+    static Dictionary<IntPtr, int> sizes = new Dictionary<IntPtr, int>();
+    public static bool OpenClipboard(IntPtr h) { if (Refusals > 0) { Refusals--; return false; } Opened++; return true; }
+    public static bool CloseClipboard() { Closed++; return true; }
+    public static bool EmptyClipboard() { Emptied++; Data.Clear(); return true; }
+    public static uint RegisterClipboardFormat(string n) { Formats.Add(n); return (uint)(50000 + Formats.Count); }
+    public static IntPtr GlobalAlloc(uint f, UIntPtr n) { if (Fail == "alloc") return IntPtr.Zero; var p = Marshal.AllocHGlobal((int)n); sizes[p] = (int)n; Live++; return p; }
+    public static IntPtr GlobalLock(IntPtr p) { return Fail == "lock" ? IntPtr.Zero : p; }
+    public static bool GlobalUnlock(IntPtr p) { return true; }
+    public static IntPtr GlobalFree(IntPtr p) { Live--; Marshal.FreeHGlobal(p); return IntPtr.Zero; }
+    public static IntPtr SetClipboardData(uint f, IntPtr p) {
+        if (Fail == "set" || (Fail == "flags" && f != 13)) return IntPtr.Zero;
+        var b = new byte[sizes[p]]; Marshal.Copy(p, b, 0, b.Length); Data[f] = b; Live--; return p;
+    }
+}
+"@
+'@
+        function Invoke-Clipboard([string] $Setup) {
+            $run = Invoke-Child ($script:fakeWindows + @"
+
+$Setup
+`$problem = `$null
+try { & (Get-Module Strongbox) { Set-StrongboxClipboard -Value 'made-up' } } catch { `$problem = `$_ }
+`$seen = `$global:Error | ForEach-Object { `$_ | Format-List * -Force | Out-String -Width 4000; `$_.InvocationInfo.BoundParameters.Values }
+`$c = [StrongboxWin32Clipboard]
+[Console]::Out.Write((@{
+    id = "`$(`$problem.FullyQualifiedErrorId)"; message = "`$(`$problem.Exception.Message)"; seen = "`$seen"; formats = `$c::Formats; live = `$c::Live
+    opened = `$c::Opened; closed = `$c::Closed; text = `$c::Data.ContainsKey(13) ? [Text.Encoding]::Unicode.GetString(`$c::Data[13]) : `$null
+    flags = @(`$c::Data.Keys | Where-Object { `$_ -ne 13 } | Sort-Object | ForEach-Object { `$c::Data[`$_] -join ',' })
+} | ConvertTo-Json))
+"@)
+            $run.Output | Should -Match '^\{'
+            $result = $run.Output | ConvertFrom-Json
+            $result | Add-Member errors $run.Errors
+            $result
+        }
+    }
+
+    It 'takes the text, and marks it to stay out of the history and the cloud' {
+        $result = Invoke-Clipboard ''
+        $result.id | Should -BeExactly ''
+        $result.text | Should -BeExactly "made-up`0"
+        $result.formats | Should -Be @('CanIncludeInClipboardHistory', 'CanUploadToCloudClipboard')
+        $result.flags | Should -Be @('0,0,0,0', '0,0,0,0')
+        $result.closed | Should -Be 1
+        $result.live | Should -Be 0
+    }
+
+    It 'tries again while another program holds the clipboard' {
+        (Invoke-Clipboard '[StrongboxWin32Clipboard]::Refusals = 4').text | Should -BeExactly "made-up`0"
+    }
+
+    It 'fails without the value in the error when <Case>' -ForEach @(
+        @{ Case = 'the clipboard stays held'; Setup = '[StrongboxWin32Clipboard]::Refusals = 99'; Closed = 0 }
+        @{ Case = 'no memory is given'; Setup = '[StrongboxWin32Clipboard]::Fail = "alloc"'; Closed = 1 }
+        @{ Case = 'the memory cannot be locked'; Setup = '[StrongboxWin32Clipboard]::Fail = "lock"'; Closed = 1 }
+        @{ Case = 'Windows refuses the text'; Setup = '[StrongboxWin32Clipboard]::Fail = "set"'; Closed = 1 }
+    ) {
+        $result = Invoke-Clipboard $Setup
+        $result.id | Should -Match '^StrongboxClipboardFailed(,|$)'
+        $result.message | Should -Not -Match $script:harnessMissing
+        $result.seen | Should -Match 'StrongboxClipboardFailed'
+        # 109 0 97 0 100 0 is 'mad' in UTF-16.
+        $result.seen | Should -Not -Match 'made-up|109\s+0\s+97\s+0\s+100'
+        $result.closed | Should -Be $Closed
+        $result.live | Should -Be 0
+    }
+
+    It 'keeps the text and says so on stderr when a mark is refused' {
+        $result = Invoke-Clipboard '[StrongboxWin32Clipboard]::Fail = "flags"'
+        $result.id | Should -BeExactly ''
+        $result.text | Should -BeExactly "made-up`0"
+        $result.errors | Should -Match 'CanUploadToCloudClipboard'
+        $result.live | Should -Be 0
+    }
+
+    It 'has Windows calls that compile' {
+        $run = Invoke-Child '& (Get-Module Strongbox) { Install-StrongboxWin32ClipboardType }; [StrongboxWin32Clipboard].GetMethods().Name -join " "'
+        $run.Errors | Should -BeExactly ''
+        foreach ($name in 'OpenClipboard', 'CloseClipboard', 'EmptyClipboard', 'SetClipboardData', 'RegisterClipboardFormat', 'GlobalAlloc', 'GlobalLock', 'GlobalUnlock', 'GlobalFree') {
+            $run.Output | Should -Match "\b$name\b"
+        }
+    }
+
+    It 'is cleared and read through the PowerShell cmdlets' {
+        Mock -ModuleName Strongbox Set-Clipboard { }
+        Mock -ModuleName Strongbox Get-Clipboard { 'made-up' }
+        Mock -ModuleName Strongbox Set-StrongboxClipboardWindows { }
+        InModuleScope Strongbox { Set-StrongboxClipboard -Value '' }
+        Should -Invoke -ModuleName Strongbox Set-Clipboard -Times 1 -Exactly -ParameterFilter { "$Value" -ceq '' }
+        Should -Invoke -ModuleName Strongbox Set-StrongboxClipboardWindows -Times 0 -Exactly
+        InModuleScope Strongbox { Get-StrongboxClipboard } | Should -BeExactly 'made-up'
+        Should -Invoke -ModuleName Strongbox Get-Clipboard -Times 1 -Exactly -ParameterFilter { $Raw }
+    }
+
+    It 'is cleared after a delay when it <Case>' -ForEach @(
+        @{ Case = 'still holds the value'; Then = ''; Expected = '' }
+        @{ Case = 'holds the value in other letter case'; Then = 'MADE-UP'; Expected = 'MADE-UP' }
+        @{ Case = 'holds something else'; Then = 'other'; Expected = 'other' }
+    ) {
+        # A file takes the place of the clipboard, in the job as well: the job gets the functions as they are in the module.
+        Use-NewStore
+        Save @{ Name = 'x'; Value = 'made-up' }
+        $file = Join-Path $TestDrive "$([guid]::NewGuid().ToString('N')).txt"
+        $run = Invoke-Child @'
+& (Get-Module Strongbox) {
+    function script:Set-StrongboxClipboard { param([string] $Value) [IO.File]::WriteAllText($env:FAKE_CLIPBOARD, $Value) }
+    function script:Get-StrongboxClipboard { [IO.File]::ReadAllText($env:FAKE_CLIPBOARD) }
+    $script:StrongboxClipboardSeconds = 1
+}
+Show-StrongboxSecret -Name x -To clipboard -Real
+$copied = [IO.File]::ReadAllText($env:FAKE_CLIPBOARD)
+if ($env:FAKE_THEN) { [IO.File]::WriteAllText($env:FAKE_CLIPBOARD, $env:FAKE_THEN) }
+$job = Get-Job
+$null = $job | Wait-Job
+[Console]::Error.WriteLine("copied=$copied jobs=$(@($job).Count) $($job.State)")
+'@ @{ FAKE_CLIPBOARD = $file; FAKE_THEN = $Then }
+        $run.Errors | Should -Match 'copied=made-up jobs=1 Completed'
+        $run.Errors | Should -Match 'clears in 1 s'
+        $run.Output | Should -BeExactly ''
+        [IO.File]::ReadAllText($file) | Should -BeExactly $Expected
+    }
+}
