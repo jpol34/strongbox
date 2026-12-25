@@ -5,9 +5,10 @@ BeforeAll {
     $modulePath = Join-Path $PSScriptRoot '..' 'Strongbox' 'Strongbox.psd1'
     Import-Module $modulePath -Force
 
-    # Every test mocks Assert-StrongboxVault as a no-op and Get-StrongboxManifestPath to point at
+    # Every test mocks Assert-StrongboxVault as a no-op, Get-SecretInfo as an empty vault, and Get-StrongboxManifestPath to point at
     # a per-test fixture in TestDrive - nothing here ever touches a real vault or manifest.json.
     Mock -ModuleName Strongbox Assert-StrongboxVault { }
+    Mock -ModuleName Strongbox Get-SecretInfo { }
 }
 
 Describe 'Get-StrongboxSecret' {
@@ -59,6 +60,121 @@ Describe 'Set-StrongboxSecret' {
     }
 }
 
+Describe 'New-StrongboxPassword' {
+    BeforeEach {
+        Mock -ModuleName Strongbox Set-Secret { }
+        Mock -ModuleName Strongbox Set-SecretInfo { }
+        Mock -ModuleName Strongbox Get-SecretInfo { }
+        Mock -ModuleName Strongbox Resolve-StrongboxProjectScope { $null }
+        $manifestPath = Join-Path $TestDrive 'generate-manifest.json'
+        '[]' | Set-Content -LiteralPath $manifestPath
+        Mock -ModuleName Strongbox Get-StrongboxManifestPath { $manifestPath }
+    }
+
+    It 'adds a new name to the manifest once, with its rotation policy' {
+        New-StrongboxPassword -Name 'tools.Example' -RotationDays 90
+        New-StrongboxPassword -Name 'tools.Example' -RotationDays 30
+        $entries = @(Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json)
+        $entries.Count | Should -Be 1
+        $entries[0].newName | Should -Be 'tools.Example'
+        $entries[0].rotationDays | Should -Be 30
+    }
+
+    It 'refuses a global password that a synced project entry would hide after a pull' {
+        '[{"newName":"tools.Example","status":"keep","scope":"project","project":"owner/myapp","synced":true}]' | Set-Content -LiteralPath $manifestPath
+        Mock -ModuleName Strongbox Resolve-StrongboxProjectScope { 'owner/myapp' }
+        { New-StrongboxPassword -Name 'tools.Example' } | Should -Throw '*would hide*'
+        Should -Invoke -ModuleName Strongbox Set-Secret -Times 0
+    }
+
+    It 'warns to push after replacing a synced password' {
+        '[{"newName":"tools.Example","status":"keep","synced":true,"syncVersion":3}]' | Set-Content -LiteralPath $manifestPath
+        New-StrongboxPassword -Name 'tools.Example' -Force -WarningVariable warned -WarningAction SilentlyContinue
+        "$warned" | Should -BeLike '*sync push*'
+    }
+
+    It 'refuses a name that is synced but absent from this vault' {
+        '[{"newName":"tools.Example","status":"keep","synced":true,"syncVersion":3}]' | Set-Content -LiteralPath $manifestPath
+        { New-StrongboxPassword -Name 'tools.Example' } | Should -Throw '*sync server*'
+        Should -Invoke -ModuleName Strongbox Set-Secret -Times 0
+    }
+
+    It 'prefers the manifest rotation policy to vault metadata, and revives a retired entry' {
+        '[{"newName":"tools.Example","status":"remove","rotationDays":30}]' | Set-Content -LiteralPath $manifestPath
+        Mock -ModuleName Strongbox Get-SecretInfo { [pscustomobject]@{ Name = 'tools.Example'; Metadata = @{ RotationDays = 90 } } }
+        New-StrongboxPassword -Name 'tools.Example' -Force
+        $entry = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+        $entry.rotationDays | Should -Be 30
+        $entry.status | Should -Be 'keep'
+    }
+
+    It 'does not touch the vault when the manifest cannot be written' {
+        Mock -ModuleName Strongbox Set-Content { throw 'manifest locked' }
+        { New-StrongboxPassword -Name 'tools.Example' } | Should -Throw '*manifest locked*'
+        Should -Invoke -ModuleName Strongbox Set-Secret -Times 0
+    }
+
+    It 'refuses a global password that a project entry would hide' {
+        Mock -ModuleName Strongbox Resolve-StrongboxProjectScope { 'owner/myapp' }
+        Mock -ModuleName Strongbox Get-SecretInfo { [pscustomobject]@{ Name = 'tools.Example::owner/myapp' } }
+        { New-StrongboxPassword -Name 'tools.Example' } | Should -Throw '*would hide*'
+        Should -Invoke -ModuleName Strongbox Set-Secret -Times 0
+    }
+
+    It 'keeps the stored owner and rotation policy when replacing' {
+        Mock -ModuleName Strongbox Get-SecretInfo { [pscustomobject]@{ Name = 'tools.Example'; Metadata = @{ Owner = 'me'; RotationDays = 90 } } }
+        New-StrongboxPassword -Name 'tools.Example' -Force
+        Should -Invoke -ModuleName Strongbox Set-SecretInfo -Times 1 -Exactly -ParameterFilter {
+            $Metadata.Owner -eq 'me' -and $Metadata.RotationDays -eq 90
+        }
+    }
+
+    It 'makes vault write errors terminating and leaves the name tracked' {
+        Mock -ModuleName Strongbox Set-Secret { throw 'store rejected the write' } -ParameterFilter { $PesterBoundParameters.ErrorAction -eq 'Stop' }
+        { New-StrongboxPassword -Name 'tools.Example' } | Should -Throw '*store rejected*'
+        @(Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json).Count | Should -Be 1
+    }
+
+    It 'stores a password of the requested length and returns nothing' {
+        New-StrongboxPassword -Name 'tools.Example' -Length 32 | Should -BeNullOrEmpty
+        Should -Invoke -ModuleName Strongbox Set-Secret -Times 1 -Exactly -ParameterFilter {
+            $Name -eq 'tools.Example' -and $Secret.Length -eq 32
+        }
+    }
+
+    It 'refuses to replace an existing secret without -Force' {
+        Mock -ModuleName Strongbox Get-SecretInfo { [pscustomobject]@{ Name = 'tools.Example' } }
+        { New-StrongboxPassword -Name 'tools.Example' } | Should -Throw '*already exists*'
+        Should -Invoke -ModuleName Strongbox Set-Secret -Times 0
+    }
+
+    It 'replaces an existing secret with -Force' {
+        Mock -ModuleName Strongbox Get-SecretInfo { [pscustomobject]@{ Name = 'tools.Example' } }
+        New-StrongboxPassword -Name 'tools.Example' -Force
+        Should -Invoke -ModuleName Strongbox Set-Secret -Times 1 -Exactly
+    }
+
+    It 'stores nothing when the vault cannot be listed' {
+        Mock -ModuleName Strongbox Get-SecretInfo { throw 'vault locked' }
+        { New-StrongboxPassword -Name 'tools.Example' } | Should -Throw '*vault locked*'
+        Should -Invoke -ModuleName Strongbox Set-Secret -Times 0
+    }
+
+    It 'always includes every character class, even at the minimum length' {
+        InModuleScope Strongbox {
+            $values = 1..200 | ForEach-Object { New-StrongboxRandomString -Length 12 }
+            $values | ForEach-Object {
+                $_.Length | Should -Be 12
+                $_ | Should -MatchExactly '[a-z]'
+                $_ | Should -MatchExactly '[A-Z]'
+                $_ | Should -MatchExactly '[2-9]'
+                $_ | Should -MatchExactly '[^a-zA-Z0-9]'
+            }
+            ($values | Select-Object -Unique).Count | Should -Be 200
+        }
+    }
+}
+
 Describe 'Remove-StrongboxSecret' {
     It 'calls Remove-Secret with the given name' {
         Mock -ModuleName Strongbox Remove-Secret { }
@@ -75,6 +191,9 @@ Describe 'Project scope resolution and shadowing' {
             [pscustomobject]@{ oldName = 'B'; newName = 'tools.Example'; purpose = 'project one'; status = 'keep'; scope = 'project'; project = 'owner/myapp' }
         ) | ConvertTo-Json | Set-Content -LiteralPath $manifestPath
         Mock -ModuleName Strongbox Get-StrongboxManifestPath { $manifestPath }
+        Mock -ModuleName Strongbox Get-SecretInfo { [pscustomobject]@{ Name = 'tools.Example::owner/myapp' } } -ParameterFilter {
+            $Name -eq 'tools.Example::owner/myapp'
+        }
     }
 
     It 'Get-StrongboxSecret reads the project-scoped internal name when inside that project' {
@@ -568,6 +687,28 @@ Describe 'Push-StrongboxSecret / Pull-StrongboxSecret / Get-StrongboxSyncStatus'
         $status.RemoteVersion | Should -Be 3
         $status.Drift | Should -Be 'out-of-sync'
         (Get-Content -LiteralPath $manifestPath -Raw) | Should -Be $before
+    }
+
+    It 'Pull-StrongboxSecret pulls the global secret when the project entry was never synced' {
+        @(
+            [pscustomobject]@{ oldName = 'A'; newName = 'tools.Both'; status = 'keep'; synced = $true; syncVersion = 0 }
+            [pscustomobject]@{ oldName = 'B'; newName = 'tools.Both'; status = 'keep'; scope = 'project'; project = 'owner/myapp' }
+        ) | ConvertTo-Json | Set-Content -LiteralPath $manifestPath
+        Mock -ModuleName Strongbox Resolve-StrongboxProjectScope { 'owner/myapp' }
+        $envelope = InModuleScope Strongbox { Protect-StrongboxSyncValue -Value 'global-value' -Passphrase (ConvertTo-SecureString 'sync-pw' -AsPlainText -Force) }
+        Mock -ModuleName Strongbox Invoke-RestMethod {
+            [pscustomobject]@{
+                name = 'tools.Both'; version = 1; salt = $envelope.salt; nonce = $envelope.nonce
+                tag = $envelope.tag; ciphertext = $envelope.ciphertext
+            }
+        }
+        Mock -ModuleName Strongbox Set-Secret { }
+        Mock -ModuleName Strongbox Set-SecretInfo { }
+
+        Pull-StrongboxSecret -Name 'tools.Both'
+
+        Should -Invoke -ModuleName Strongbox Invoke-RestMethod -Times 1 -ParameterFilter { $Uri -like '*scope=global*' }
+        Should -Invoke -ModuleName Strongbox Set-Secret -Times 1 -ParameterFilter { $Name -eq 'tools.Both' }
     }
 
     It 'Pull-StrongboxSecret queries and writes under the project-scoped name for a synced project entry' {

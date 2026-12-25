@@ -26,7 +26,7 @@ function Set-StrongboxSecret {
         $internalName = Resolve-StrongboxSecretStoreName -Name $Name -Scope 'project' -Project $Project
     }
 
-    Set-Secret -Name $internalName -Secret $Value -Vault $script:StrongboxVaultName
+    Set-Secret -Name $internalName -Secret $Value -Vault $script:StrongboxVaultName -ErrorAction Stop
 
     $metadata = @{ LastRotated = (Get-Date).ToUniversalTime().ToString('o') }
     if ($Owner) { $metadata.Owner = $Owner }

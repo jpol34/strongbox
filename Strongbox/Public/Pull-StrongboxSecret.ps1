@@ -42,6 +42,14 @@ function Pull-StrongboxSecret {
             $resolvedScope = $target.Scope
             $resolvedProject = $target.Project
             $internalName = $target.InternalName
+            # A synced project entry in the manifest may not be in this device's vault yet.
+            $currentProject = Resolve-StrongboxProjectScope
+            if ($resolvedScope -eq 'global' -and $currentProject -and ($manifest | Where-Object {
+                        $_.newName -eq $Name -and $_.scope -eq 'project' -and $_.project -eq $currentProject -and $_.synced -eq $true })) {
+                $resolvedScope = 'project'
+                $resolvedProject = $currentProject
+                $internalName = Resolve-StrongboxSecretStoreName -Name $Name -Scope 'project' -Project $currentProject
+            }
         }
         $existing = if ($resolvedScope -eq 'project') {
             $manifest | Where-Object { $_.newName -eq $Name -and $_.scope -eq 'project' -and $_.project -eq $resolvedProject } | Select-Object -First 1

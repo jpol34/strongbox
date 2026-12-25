@@ -87,6 +87,7 @@ Get-Command -Module Strongbox
 |---|---|
 | `Get-StrongboxSecret -Name X [-Optional]` | Read a plaintext value (a project-scoped entry shadows a global one of the same name while inside that project) |
 | `Set-StrongboxSecret -Name X -Value Y [-Owner ...] [-RotationDays N] [-Scope Project [-Project slug]]` | Write a value; stamps `LastRotated` automatically. `-Scope Project` writes a project-scoped secret instead of global |
+| `New-StrongboxPassword -Name X [-Length 24] [-Owner ...] [-RotationDays N] [-Force]` | Store a new random password without returning it. Won't replace an existing secret unless `-Force` |
 | `Remove-StrongboxSecret -Name X` | Delete a value |
 | `Get-StrongboxSecretList` | Every tracked secret's name/owner/purpose/rotation/staleness/scope/sync state - never values |
 | `Get-StrongboxStaleSecrets` | Just the entries past their `RotationDays` policy |
@@ -116,6 +117,9 @@ strongbox set <name> [<value>|-|--from-clipboard] [--rotation-days N] [--owner X
                                             --scope project writes a project-scoped secret that
                                             shadows a global one of the same name inside that
                                             project; --project defaults to the current repo
+strongbox generate <name> [--length N] [--rotation-days N] [--owner X] [--force]
+                                            Store a new random password without printing it;
+                                            won't replace an existing secret unless --force
 strongbox remove <name> [--force]          Prompts for confirmation unless --force
 strongbox reveal <name> [--stdout] [--real] Copies to clipboard (auto-clears in 30s) by default;
                                              --stdout prints it instead
