@@ -6,12 +6,15 @@ function Import-StrongboxBackup {
         Adds the secrets the store lacks and replaces those that are damaged or that Windows cannot open. Healthy ones
         stay as they are. A record that another program holds open stops the import before anything is written.
         Other writes to the store wait until the import has ended.
+        The records of what each target holds are merged with the backup's, and what only the backup has shows as may
+        hold in Get-StrongboxSentList. Where such a record was damaged, the target is also listed as one that may hold
+        any secret.
     .PARAMETER Path
         The backup file.
     .PARAMETER Into
         Restores into this folder as if it were the home folder, and leaves the real one alone.
     .PARAMETER Force
-        Replaces healthy secrets too, and names each that was changed after the backup was made.
+        Replaces healthy secrets too, and first names each that was changed after the backup was made.
     #>
     param(
         [Parameter(Mandatory)][string] $Path,

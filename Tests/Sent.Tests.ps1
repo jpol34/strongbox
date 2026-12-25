@@ -69,7 +69,7 @@ Describe 'What a target holds' {
         Save-Sent 'sent' 'x' | Should -BeNullOrEmpty
 
         $row = Get-StrongboxSentList
-        $row.PSObject.Properties.Name | Should -Be @('Project', 'Target', 'Place', 'Name', 'State', 'Time', 'Damaged', 'Blocked')
+        $row.PSObject.Properties.Name | Should -Be @('Project', 'Target', 'Place', 'Name', 'State', 'Time', 'Damaged', 'Blocked', 'Settled')
         $row.Project | Should -BeExactly 'owner/repo'
         $row.Target | Should -BeExactly 'api'
         $row.Place | Should -BeExactly 'host:path'
@@ -403,6 +403,66 @@ Describe 'What cannot be told' {
     It 'ignores leftover temporary files' {
         [IO.File]::WriteAllText((Join-Path $script:sent 'left.tmp'), '{')
         @(Get-StrongboxSentList) | Should -HaveCount 3
+    }
+}
+
+Describe 'A target with unknown sends' {
+    BeforeEach {
+        Use-NewStore
+        Set-Value 'x'
+        Set-Value 'y'
+        Send 'x'
+        $record = [IO.File]::ReadAllText((Get-SentFile)) | ConvertFrom-Json -AsHashtable -DateKind String
+        $record.unknown = @{ since = '2026-12-25T10:00:00.0000000Z'; until = '2026-12-25T11:00:00.0000000Z'; settled = @() }
+        [IO.File]::WriteAllText((Get-SentFile), ($record | ConvertTo-Json -Depth 6))
+    }
+
+    It 'has a last row without a name, with the time since when' {
+        $rows = @(Get-StrongboxSentList)
+        $rows | Should -HaveCount 2
+        $rows[0].Name | Should -BeExactly 'x'
+        $rows[1].Name | Should -BeNullOrEmpty
+        $rows[1].Place | Should -BeNullOrEmpty
+        $rows[1].State | Should -BeExactly 'unknown'
+        $rows[1].Time | Should -Be ([datetime]::new(2026, 12, 25, 10, 0, 0, [DateTimeKind]::Utc))
+        $rows[1].Damaged, $rows[1].Blocked | Should -Be $false, $false
+        @($rows[1].Settled) | Should -HaveCount 0
+    }
+
+    It 'keeps the row through sends, and ends it for a place only when a replacing send there has ended' {
+        $settled = { @(Get-StrongboxSentList | Where-Object { -not $_.Name } | ForEach-Object { "[$($_.Settled -join ',')]" }) }
+        Send 'x', 'y'
+        & $settled | Should -Be '[]'
+        Save-Sent 'may-hold' 'x' -Replace
+        & $settled | Should -Be '[]'
+        Save-Sent 'sent' 'x' -Replace
+        & $settled | Should -Be '[host:path]'
+        Send 'y' -Place 'other:path'
+        & $settled | Should -Be '[host:path]'
+        Send 'y' -Place 'other:path' -Replace
+        Save-Sent 'may-hold' 'y' -Replace
+        & $settled | Should -Be '[host:path,other:path]'
+    }
+}
+
+Describe 'Merging the unknown sends of a home and a backup' {
+    It 'keeps a place settled only when no unknown send can still be there: <Case>' -ForEach @(
+        @{ Case = 'only the home did, before the backup''s sends ended'; Mine = 3; MineSettled = @{ p = 4 }; Theirs = 5; TheirsSettled = @{}; Settled = @() }
+        @{ Case = 'only the backup did, before the home''s sends ended'; Mine = 5; MineSettled = @{}; Theirs = 3; TheirsSettled = @{ p = 4 }; Settled = @() }
+        @{ Case = 'the home did, after the backup''s sends ended'; Mine = 3; MineSettled = @{ p = 6 }; Theirs = 5; TheirsSettled = @{}; Settled = @('p at 6') }
+        @{ Case = 'each did, at its own time'; Mine = 3; MineSettled = @{ p = 4 }; Theirs = 5; TheirsSettled = @{ p = 6 }; Settled = @('p at 6') }
+        @{ Case = 'the places differ only in case'; Mine = 3; MineSettled = @{ p = 4 }; Theirs = 5; TheirsSettled = @{ P = 6 }; Settled = @('P at 6') }
+    ) {
+        $day = [datetime]::new(2026, 12, 25, 0, 0, 0, [DateTimeKind]::Utc)
+        $side = {
+            param($Since, $Until, $Places)
+            [pscustomobject]@{ Since = $day.AddHours($Since); Until = $day.AddHours($Until); Settled = @($Places.GetEnumerator() | ForEach-Object { [pscustomobject]@{ Place = $_.Key; Time = $day.AddHours($_.Value) } }) }
+        }
+        $sides = @{ Mine = & $side 2 $Mine $MineSettled; Theirs = & $side 1 $Theirs $TheirsSettled }
+        $merged = InModuleScope Strongbox -Parameters @{ S = $sides } { Merge-StrongboxSentUnknown @S }
+        $merged.Since.Hour | Should -Be 1
+        $merged.Until.Hour | Should -Be 5
+        @($merged.Settled | ForEach-Object { "$($_.Place) at $($_.Time.Hour)" }) | Should -BeExactly $Settled
     }
 }
 

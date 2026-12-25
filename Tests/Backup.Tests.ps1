@@ -68,6 +68,19 @@ BeforeAll {
         Mock -ModuleName Strongbox Read-StrongboxRecoveryKey { $script:typed }
     }
     function Import { $p = $args[0] ?? @{}; "$(Import-StrongboxBackup -Path $script:file @p 6>&1)" }
+    function Import-Noted([hashtable] $Options = @{}) {
+        # What was said is kept when the import throws.
+        $said = [Collections.Generic.List[string]]::new()
+        $thrown = $null
+        try { Import-StrongboxBackup -Path $script:file @Options 6>&1 | ForEach-Object { $said.Add("$_") } } catch { $thrown = $_ }
+        [pscustomobject]@{ Said = $said -join "`n"; Error = $thrown }
+    }
+    function Get-States { @(Get-StrongboxSentList | ForEach-Object { "$($_.Name)=$($_.State)" }) }
+    function Get-Payload { InModuleScope Strongbox { , (Get-StrongboxBackupPayload) } }
+    function Restore-Payload([byte[]] $Bytes) {
+        # An import without age and without the key.
+        InModuleScope Strongbox -Parameters @{ B = $Bytes } { Restore-StrongboxBackup -Backup (ConvertFrom-StrongboxBackupPayload -Bytes $B) -StoreHome (Get-StrongboxHome) 6>$null }
+    }
     function Open-Backup([string] $Key, [string] $Path = $script:file) {
         InModuleScope Strongbox -Parameters @{ P = $Path; K = $Key } { Read-StrongboxBackup -Path $P -Key $K }
     }
@@ -193,6 +206,30 @@ Describe 'Exporting' {
         Break-File (Get-SentFile)
         Assert-Refused (Get-ThrownError { Export-StrongboxBackup -Path $script:file }) 'StrongboxBackupRefused' "'api'"
         Test-Path -LiteralPath $script:file | Should -BeFalse
+    }
+
+    It 'gives the file of a damaged sent record, what is lost with it and the way on, which works' {
+        Send 'a'
+        Break-File (Get-SentFile)
+        $thrown = Get-ThrownError { Export-StrongboxBackup -Path $script:file }
+        Assert-Refused $thrown 'StrongboxBackupRefused' "'$(Get-SentFile)'"
+        $thrown.Exception.Message | Should -Match 'move its file out of the folder.*lost'
+        [IO.File]::Move((Get-SentFile), (Join-Path $TestDrive "$([guid]::NewGuid().ToString('N')).json"))
+        Export-StrongboxBackup -Path $script:file | Should -Be $script:file
+    }
+
+    It 'does not replace a file that appears while it runs' {
+        $folder = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $null = [IO.Directory]::CreateDirectory($folder)
+        $script:file = Join-Path $folder 'x.age'
+        Mock -ModuleName Strongbox Get-StrongboxRecipient { $script:check.Public }
+        Mock -ModuleName Strongbox Invoke-StrongboxTool -ParameterFilter { $Tool -eq 'age' } {
+            [IO.File]::WriteAllText($script:file, 'theirs')
+            [pscustomobject]@{ ExitCode = 0; Output = [byte[]](1, 2, 3); ErrorText = '' }
+        }
+        Assert-Refused (Get-ThrownError { Export-StrongboxBackup -Path $script:file }) 'StrongboxBackupRefused' $script:file
+        [IO.File]::ReadAllText($script:file) | Should -Be 'theirs'
+        @(Get-ChildItem -LiteralPath $folder -Force) | Should -HaveCount 1
     }
 
     It 'fails without a store folder' {
@@ -431,6 +468,16 @@ Describe 'Importing into a store that is there' {
         Read-Value 'c' | Should -Be 'made-up-c'
     }
 
+    It 'names a newer value before it replaces it, so that an import that fails later has shown it' {
+        Save @{ Name = 'b'; Value = 'made-up-newer' }
+        Mock -ModuleName Strongbox Move-StrongboxFile { if ($Destination -like '*s_c.json') { throw [IO.IOException]::new('disk') }; [IO.File]::Move($Source, $Destination, $true) }
+        $first = Import-Noted @{ Force = $true }
+        Assert-Refused $first.Error 'StrongboxWriteFailed' '2 of 3'
+        $first.Said | Should -Match "'b'"
+        $first.Said | Should -Not -Match "'a'|'c'"
+        Read-Value 'b' | Should -Be 'made-up-b'
+    }
+
     It 'names a record it replaces that was changed after the backup and could not be opened' {
         Save @{ Name = 'c'; Value = 'made-up-newer' }
         Lock-Value 'c'
@@ -486,7 +533,107 @@ Describe 'Importing into a store that is there' {
         Get-Bytes | Should -BeExactly $hash
     }
 
-    It 'keeps healthy sent records even with -Force, and brings back absent and damaged ones' {
+    It 'adds what only the backup has to a healthy sent record, as may hold<Case>' -ForEach @(
+        @{ Case = ''; Options = @{}; States = 'a=current', 'a=out of date', 'b=may hold' }
+        @{ Case = ', with -Force'; Options = @{ Force = $true }; States = 'a=out of date', 'a=may hold', 'b=may hold' }
+    ) {
+        $monday = $script:file
+        Save @{ Name = 'a'; Value = 'made-up-later' }
+        Send 'a'
+        Send 'b'
+        $friday = Join-Path $TestDrive "$([guid]::NewGuid().ToString('N')).age"
+        $null = Export-StrongboxBackup -Path $friday
+        Use-NewHome
+        $script:file = $monday
+        $null = Import
+        Get-States | Should -Be 'a=current'
+        $script:file = $friday
+        $null = Import $Options
+        Get-States | Should -Be $States
+        # The home now knows more than the earlier backup.
+        $merged = @(Get-Bytes $script:sent)
+        $script:file = $monday
+        $null = Import
+        Get-Bytes $script:sent | Should -BeExactly $merged
+    }
+
+    It 'adds the later backup to the sent records that a failed import of an earlier one left' {
+        $monday = $script:file
+        Send 'b'
+        $friday = Join-Path $TestDrive "$([guid]::NewGuid().ToString('N')).age"
+        $null = Export-StrongboxBackup -Path $friday
+        Use-NewHome
+        $script:file = $monday
+        Mock -ModuleName Strongbox Move-StrongboxStore { throw [IO.IOException]::new('disk') }
+        Assert-Refused (Get-ThrownError { Import }) 'StrongboxWriteFailed' 'No secret was restored'
+        Mock -ModuleName Strongbox Move-StrongboxStore { [IO.Directory]::Move($Source, $Destination) }
+        $script:file = $friday
+        $null = Import
+        Get-States | Should -Be 'a=current', 'b=may hold'
+    }
+
+    It 'takes the later time of an entry that both have, so that no send in between hides it' {
+        # The target got value 1, then value 2, then value 1 again.
+        $one = Read-Record @{ Name = 'a' }
+        $first = Get-Payload
+        Save @{ Name = 'a'; Value = 'made-up-2' }
+        Send 'a'
+        $second = Get-Payload
+        InModuleScope Strongbox -Parameters @{ R = $one } { Save-StrongboxSent -Project 'owner/repo' -Target 'api' -Place 'host:path' -Records $R -State sent }
+        $third = Get-Payload
+        Use-NewHome
+        Restore-Payload $first
+        Restore-Payload $third
+        $fourth = Get-Payload
+        Use-NewHome
+        Restore-Payload $second
+        Restore-Payload $fourth
+        (InModuleScope Strongbox { Get-StrongboxSentRecord }).Entries.ValueId | Should -Contain $one.ValueId
+    }
+
+    It 'says that sends since the backup are unknown when it replaces a damaged sent record' {
+        Send 'b'
+        Break-File (Get-SentFile)
+        $said = Import
+        $said | Should -Match "'api' of 'owner/repo'"
+        $said | Should -Match 'sent to it after \d{4}-'
+        Get-States | Should -Be 'a=may hold', '=unknown'
+        $row = Get-StrongboxSentList | Where-Object { -not $_.Name }
+        $row.Time | Should -Be (Open-Backup $script:check.Secret).Made
+        $row.Damaged | Should -BeFalse
+
+        # The row outlives later sends, another import and a later backup, and a change of any secret names the target.
+        Send 'c'
+        $null = Import @{ Force = $true }
+        Get-States | Should -Be 'a=may hold', 'c=current', '=unknown'
+        "$(Set-StrongboxSecret -Name 'b' -Value 'made-up-next' 6>&1)" | Should -Match "'api'.*may hold a copy of 'b'"
+        $later = Join-Path $TestDrive "$([guid]::NewGuid().ToString('N')).age"
+        $null = Export-StrongboxBackup -Path $later
+        Use-NewHome
+        $script:file = $later
+        $null = Import
+        Get-States | Should -Be 'a=may hold', 'c=current', '=unknown'
+    }
+
+    It 'names a damaged sent record that the backup does not hold, with its file and the way on' {
+        Send 'b' 'web'
+        Break-File (Get-SentFile 'web')
+        $home1 = @(Get-Bytes)
+        $said = Import
+        $said | Should -Match ([regex]::Escape("'$(Get-SentFile 'web')'"))
+        $said | Should -Match 'move its file out of the folder'
+        Get-Bytes | Should -BeExactly $home1
+    }
+
+    It 'clears what a killed import left, also beside a store' {
+        $left = Join-Path $env:STRONGBOX_HOME '.strongbox-restoring'
+        $null = [IO.Directory]::CreateDirectory((Join-Path $left 'store'))
+        [IO.File]::WriteAllText((Join-Path $left 'store' 's_a.json'), 'x')
+        $null = Import
+        Test-Path -LiteralPath $left | Should -BeFalse
+    }
+
+    It 'leaves a sent record that knows more than the backup as it is, even with -Force, and brings back absent and damaged ones' {
         Save @{ Name = 'b'; Value = 'made-up-newer' }
         Send 'b'
         $kept = @(Get-Bytes $script:sent)
@@ -496,12 +643,12 @@ Describe 'Importing into a store that is there' {
         # Later sends that the damaged file knew of are lost, so what it held is no longer certain.
         Break-File (Get-SentFile)
         $null = Import
-        @(Get-StrongboxSentList | ForEach-Object { "$($_.Name)=$($_.State)" }) | Should -Be 'a=may hold'
+        Get-States | Should -Be 'a=may hold', '=unknown'
         [IO.File]::Exists("$(Get-SentFile).damaged") | Should -BeTrue
 
         [IO.File]::Delete((Get-SentFile))
         $null = Import
-        @(Get-StrongboxSentList | ForEach-Object { "$($_.Name)=$($_.State)" }) | Should -Be 'a=current'
+        Get-States | Should -Be 'a=current'
     }
 
     It 'says how far it got when a write fails, and can be run again' {
@@ -523,6 +670,96 @@ Describe 'Importing into a store that is there' {
         $null = Import
         $script:free | Should -BeExactly $false
         Test-LockFree $script:lockName | Should -BeTrue
+    }
+}
+
+Describe 'Any order of sends, backups, damage and imports' {
+    BeforeAll { $script:cases = [Collections.Generic.HashSet[string]]::new() }
+
+    It 'leaves out no value that a target may hold (seed <_>)' -ForEach (1..24) {
+        Use-NewStore
+        InModuleScope Strongbox -Parameters @{ Seed = $_; Cases = $script:cases } {
+            $random = [Random]::new($Seed)
+            $storeHome = Get-StrongboxHome
+            $file = Get-StrongboxSentPath -Project 'owner/repo' -Target 'api' -StoreHome $storeHome
+            $to = @{ Project = 'owner/repo'; Target = 'api' }
+            $names = 'a', 'b', 'c'
+            foreach ($name in $names) { Save-StrongboxRecord -Name $name -Value 'made-up' }
+
+            # The model: each send whose value the target may still hold, and the numbers of the sends this home was told
+            # of, by the send itself or by a backup. Deleting the file loses those, and only a backup brings them back.
+            $held = @()
+            $known = [Collections.Generic.HashSet[int]]::new()
+            $backups = [Collections.Generic.List[object]]::new()
+            $number = 0
+            $damaged = $false
+            $log = [Collections.Generic.List[string]]::new()
+            for ($step = 0; $step -lt 40; $step++) {
+                $act = ('save', 'send', 'send', 'send', 'send', 'export', 'export', 'damage', 'delete', 'lose', 'import', 'import', 'import')[$random.Next(13)]
+                if ($act -in 'lose', 'import' -and -not $backups.Count) { continue }
+                if ($act -in 'send', 'export' -and $damaged) { continue }
+                if ($act -in 'damage', 'delete' -and -not [IO.File]::Exists($file)) { continue }
+                switch ($act) {
+                    'save' {
+                        $name = $names[$random.Next(3)]
+                        Save-StrongboxRecord -Name $name -Value "made-up-$step"
+                        $log.Add("save $name")
+                    }
+                    'send' {
+                        $place = ('one', 'two')[$random.Next(2)]
+                        $replace = $random.Next(2) -eq 0
+                        $ends = $random.Next(3) -gt 0
+                        $records = @($names | Where-Object { $random.Next(2) } | ForEach-Object { Get-StrongboxRecord -Name $_ })
+                        Save-StrongboxSent @to -Place $place -Records $records -State may-hold -Replace:$replace
+                        if ($ends) {
+                            Save-StrongboxSent @to -Place $place -Records $records -State sent -Replace:$replace
+                            $held = @($held | Where-Object { $_.Place -ne $place -or -not ($replace -or $_.Name -in $records.Name) })
+                        }
+                        $held += @(foreach ($record in $records) {
+                                $null = $known.Add(++$number)
+                                [pscustomobject]@{ Number = $number; Name = $record.Name; Place = $place; ValueId = $record.ValueId }
+                            })
+                        $log.Add("send $($records.Name) to $place, replace $replace, ends $ends")
+                    }
+                    'export' {
+                        $backups.Add([pscustomobject]@{ Bytes = (Get-StrongboxBackupPayload); Known = @($known) })
+                        $log.Add("export $($backups.Count - 1)")
+                    }
+                    'damage' { [IO.File]::WriteAllText($file, '{'); $damaged = $true; $log.Add('damage') }
+                    'delete' { [IO.File]::Delete($file); $damaged = $false; $known.Clear(); $log.Add('delete') }
+                    default {
+                        if ($act -eq 'lose') {
+                            foreach ($folder in 'store', 'sent') {
+                                $path = [IO.Path]::Combine($storeHome, $folder)
+                                if ([IO.Directory]::Exists($path)) { [IO.Directory]::Delete($path, $true) }
+                            }
+                            $damaged = $false
+                            $known.Clear()
+                        }
+                        $state = $damaged ? 'damaged' : [IO.File]::Exists($file) ? 'healthy' : 'absent'
+                        $force = $random.Next(2) -eq 0
+                        $which = $random.Next($backups.Count)
+                        $log.Add("$act, import $which over $state, force $force")
+                        Restore-StrongboxBackup -Backup (ConvertFrom-StrongboxBackupPayload -Bytes $backups[$which].Bytes) -StoreHome $storeHome -Force:$force 6>$null
+                        foreach ($item in $backups[$which].Known) { $null = $known.Add($item) }
+                        # A backup from before the first send has nothing to repair the file with.
+                        $damaged = [bool]@(Get-StrongboxSentRecord | Where-Object Damaged)
+                        $null = $Cases.Add("$state $force")
+                    }
+                }
+                $rows = @(Get-StrongboxSentList)
+                $entries = @(Get-StrongboxSentRecord | ForEach-Object Entries)
+                foreach ($item in $held | Where-Object { $known.Contains($_.Number) }) {
+                    $shown = $entries | Where-Object { $_.Name -eq $item.Name -and $_.Place -ceq $item.Place -and $_.ValueId -ceq $item.ValueId }
+                    $any = $rows | Where-Object { -not $_.Name -and ($_.Damaged -or $item.Place -cnotin $_.Settled) }
+                    if (-not $shown -and -not $any) { throw "Send $($item.Number) of $($item.Name) to $($item.Place) is not listed after:`n$($log -join "`n")" }
+                }
+            }
+        }
+    }
+
+    It 'has tried imports over a healthy, a damaged and an absent record, forced or not' {
+        $script:cases | Sort-Object | Should -Be 'absent False', 'absent True', 'damaged False', 'damaged True', 'healthy False', 'healthy True'
     }
 }
 
@@ -579,6 +816,7 @@ Describe 'Backups that cannot be used' {
         @{ Case = 'a record whose project is not the one in its name'; Change = { $args[0].records[1].project = 'owner/repo' } }
         @{ Case = 'a record whose time is not one'; Change = { $args[0].records[1].changed = 'yesterday' } }
         @{ Case = 'one name twice'; Change = { $args[0].records[1].name = 'A' } }
+        @{ Case = 'unknown sends without a time'; Change = { $args[0].sent[0].unknown = @{ since = $null; until = $null; settled = @() } } }
         @{ Case = 'a sent record that does not parse'; Change = { $args[0].sent[0].secrets[0].state = 'perhaps' } }
     ) {
         $now = [datetime]::UtcNow.ToString('o')

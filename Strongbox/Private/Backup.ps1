@@ -39,6 +39,17 @@ function Get-StrongboxRecipient {
     $public
 }
 
+function Get-StrongboxSentLabel {
+    # A damaged one comes with its file, because only moving that away helps when no backup has it.
+    param([Parameter(Mandatory)][object] $Sent, [Parameter(Mandatory)][string] $StoreHome)
+    $label = "what target '$($Sent.Target)' of '$($Sent.Project)' holds"
+    if ($Sent.Damaged) { "$label (damaged, in '$(Get-StrongboxSentPath -Project $Sent.Project -Target $Sent.Target -StoreHome $StoreHome)')" }
+    elseif ($Sent.Blocked) { "$label (cannot be opened)" }
+    else { $label }
+}
+
+$script:StrongboxSentAdvice = 'If no backup has what a target holds, move its file out of the folder, and exports work again. The record of which secrets that target was sent is then lost: it may hold any of them, and no list or notice names it until it is sent to again.'
+
 function Get-StrongboxBackupPayload {
     <#
     .SYNOPSIS
@@ -60,13 +71,15 @@ function Get-StrongboxBackupPayload {
             if ($record.Damaged) { "secret '$($record.Name)' (damaged)" }
             if ($record.Blocked) { "secret '$($record.Name)' (cannot be opened)" }
         }
-        foreach ($item in $sent) {
-            if ($item.Damaged) { "what target '$($item.Target)' of '$($item.Project)' holds (damaged)" }
-            if ($item.Blocked) { "what target '$($item.Target)' of '$($item.Project)' holds (cannot be opened)" }
-        }
+        foreach ($item in $sent) { if ($item.Damaged -or $item.Blocked) { Get-StrongboxSentLabel -Sent $item -StoreHome $storeHome } }
     )
     if ($unusable) {
-        throw (New-StrongboxError -Id 'StrongboxBackupRefused' -Category InvalidData -Message "No backup was written, because it would lack these records: $($unusable -join ', '). Restore a damaged one from an earlier backup, or remove it. One that cannot be opened may be in use by another program.")
+        $advice = @(
+            if ($records.Damaged -contains $true) { 'Restore a damaged secret from an earlier backup, or remove it.' }
+            if ($sent.Damaged -contains $true) { "Restore what a target holds from an earlier backup. $script:StrongboxSentAdvice" }
+            if (@($records.Blocked) + @($sent.Blocked) -contains $true) { 'One that cannot be opened may be in use by another program.' }
+        )
+        throw (New-StrongboxError -Id 'StrongboxBackupRefused' -Category InvalidData -Message "No backup was written, because it would lack these records: $($unusable -join ', '). $($advice -join ' ')")
     }
 
     $values = @($records | Read-StrongboxValue -Use backup)
@@ -90,8 +103,8 @@ function Get-StrongboxBackupPayload {
                     value   = $values[$i]
                 }
             })
-        sent    = @($sent | ForEach-Object { ConvertTo-StrongboxSentItem -Project $_.Project -Target $_.Target -Entries $_.Entries })
-    } | ConvertTo-Json -Depth 6 -Compress
+        sent    = @($sent | ForEach-Object { ConvertTo-StrongboxSentItem -Project $_.Project -Target $_.Target -Entries $_.Entries -Unknown $_.Unknown })
+    } | ConvertTo-Json -Depth 8 -Compress
     , $script:StrongboxUtf8.GetBytes($json)
 }
 
@@ -104,18 +117,21 @@ function Write-StrongboxBackup {
             throw (New-StrongboxError -Id 'StrongboxKeyRefused' -Category InvalidArgument -Message 'No backup was written: one of the keys to encrypt to is not an age public key. One starts with age1.')
         }
     }
-    if ([IO.Path]::Exists($Path)) {
-        throw (New-StrongboxError -Id 'StrongboxBackupRefused' -Category ResourceExists -Message "No backup was written: '$Path' exists already, and a backup never replaces a file.")
-    }
+    $exists = New-StrongboxError -Id 'StrongboxBackupRefused' -Category ResourceExists -Message "No backup was written: '$Path' exists already, and a backup never replaces a file."
+    if ([IO.Path]::Exists($Path)) { throw $exists }
     $arguments = @('-e') + @($Recipients | ForEach-Object { '-r', $_ })
     $result = Invoke-StrongboxTool -Tool age -Arguments $arguments -InputBytes (Get-StrongboxBackupPayload)
     if ($result.ExitCode -ne 0 -or -not $result.Output.Length) {
         throw (New-StrongboxError -Id 'StrongboxBackupFailed' -Message "No backup was written: age ended with exit code $($result.ExitCode) and $($result.Output.Length) bytes. $($result.ErrorText)".Trim())
     }
+    $whole = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
     try {
         if ($MakeFolder) { $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Path)) }
-        Write-StrongboxFile -Path $Path -Bytes $result.Output
+        Write-StrongboxFile -Path $whole -Bytes $result.Output
+        # Fails when a file has appeared at Path since the check above.
+        try { Invoke-StrongboxFileAction { [IO.File]::Move($whole, $Path) } } finally { try { [IO.File]::Delete($whole) } catch { } }
     } catch {
+        if ([IO.Path]::Exists($Path)) { throw $exists }
         throw (New-StrongboxError -Id 'StrongboxWriteFailed' -Category WriteError -Message "No backup was written: '$Path' could not be written ($($_.Exception.GetBaseException().GetType().Name)).")
     }
 }
@@ -212,7 +228,7 @@ function Restore-StrongboxBackup {
         Holds the store's lock from its first look at the store until its last write, so other writers wait and what it
         decided on stays true. Without a store folder it fills one under '.strongbox-restoring' and moves it into place last.
         Records that are damaged, or that Windows cannot open, are replaced. Healthy ones are replaced only with -Force.
-        A healthy sent record is always kept, because it knows of sends made after the backup.
+        Sent records are merged, with -Force or without, so that no target that may hold a value drops out of the list.
     #>
     param([Parameter(Mandatory)][object] $Backup, [Parameter(Mandatory)][string] $StoreHome, [switch] $Force)
     $ErrorActionPreference = 'Stop'
@@ -232,7 +248,7 @@ function Restore-StrongboxBackup {
 
         $blocked = @(
             foreach ($record in $there.Values) { if ($record.Blocked) { "secret '$($record.Name)'" } }
-            foreach ($item in $sentThere.Values) { if ($item.Blocked) { "what target '$($item.Target)' of '$($item.Project)' holds" } }
+            foreach ($item in $sentThere.Values) { if ($item.Blocked) { Get-StrongboxSentLabel -Sent $item -StoreHome $StoreHome } }
         )
         if ($blocked) {
             throw (New-StrongboxError -Id 'StrongboxRecordBlocked' -Category ResourceBusy -Message "Nothing was restored: these records cannot be opened, perhaps because another program is using them: $($blocked -join ', '). Try again once that program has closed them.")
@@ -249,29 +265,35 @@ function Restore-StrongboxBackup {
                 $key = $record.Name.ToLowerInvariant()
                 if ($Force -or -not $there.ContainsKey($key) -or $there[$key].Damaged -or $locked.Contains($key)) { $record }
             })
-        $newer = @(foreach ($record in $write) {
-                $old = $there[$record.Name.ToLowerInvariant()]
-                if ($old.Changed -and $old.Changed -gt $record.Changed) { "'$($record.Name)'" }
-            })
         $stillDamaged = @(foreach ($key in $there.Keys) { if ($there[$key].Damaged -and -not $inBackup.Contains($key)) { "'$key'" } })
+        $sentInBackup = @($Backup.Sent | ForEach-Object { Get-StrongboxSentPath -Project $_.Project -Target $_.Target -StoreHome $StoreHome })
+        $sentStillDamaged = @(foreach ($path in $sentThere.Keys) {
+                if ($sentThere[$path].Damaged -and $path -notin $sentInBackup) { Get-StrongboxSentLabel -Sent $sentThere[$path] -StoreHome $StoreHome }
+            })
 
+        # Left by an import that was killed. The lock shows that none is running.
+        if ([IO.Directory]::Exists($staging)) { [IO.Directory]::Delete($staging, $true) }
         $into = $StoreHome
         if ($isNew) {
             $into = $staging
-            # Left by an import that was killed. The lock shows that none is running.
-            if ([IO.Directory]::Exists($staging)) { [IO.Directory]::Delete($staging, $true) }
             Initialize-StrongboxStore -StoreHome $staging
         }
         foreach ($record in $write) {
+            $old = $there[$record.Name.ToLowerInvariant()]
+            # Said first, because after the write nothing shows that there was a newer value.
+            if ($old.Changed -and $old.Changed -gt $record.Changed) {
+                Write-Host "'$($record.Name)' was changed after this backup was made, and goes back to the earlier value and notes."
+            }
             # Empty text clears a note, so none of the replaced record's notes stays.
             Save-StrongboxRecord -Name $record.Name -Value $record.Value -Purpose "$($record.Purpose)" -Owner "$($record.Owner)" `
                 -Created $record.Created -Changed $record.Changed -ValueId $record.ValueId -StoreHome $into -Force
             $done++
         }
         foreach ($item in $Backup.Sent) {
-            $path = Get-StrongboxSentPath -Project $item.Project -Target $item.Target -StoreHome $StoreHome
-            if (-not $sentThere.ContainsKey($path) -or $sentThere[$path].Damaged) {
-                Restore-StrongboxSent -Sent $item -StoreHome $StoreHome
+            $current = $sentThere[(Get-StrongboxSentPath -Project $item.Project -Target $item.Target -StoreHome $StoreHome)]
+            Restore-StrongboxSent -Sent $item -Current $current -Made $Backup.Made -StoreHome $StoreHome
+            if ($current.Damaged) {
+                Write-Host "The record of what target '$($item.Target)' of '$($item.Project)' holds was damaged. What this backup has of it is back as 'may hold'. Secrets sent to it after $($Backup.Made.ToString('u')) are not known, so it is listed as one that may hold any secret."
             }
         }
         if ($isNew) { Move-StrongboxStore -Source ([IO.Path]::Combine($staging, 'store')) -Destination $store }
@@ -291,6 +313,6 @@ function Restore-StrongboxBackup {
     Write-Host "Restored $done $($done -eq 1 ? 'secret' : 'secrets')."
     $kept = $Backup.Records.Count - $done
     if ($kept) { Write-Host "Kept $kept that the store already holds and that can be read. -Force replaces them too." }
-    if ($newer) { Write-Host "Changed after this backup was made, and now back to the earlier value and notes: $($newer -join ', ')." }
     if ($stillDamaged) { Write-Host "Still damaged, because this backup does not hold them: $($stillDamaged -join ', '). Remove them, or restore a backup that does." }
+    if ($sentStillDamaged) { Write-Host "Still damaged, because this backup does not hold it: $($sentStillDamaged -join ', '). $script:StrongboxSentAdvice" }
 }
