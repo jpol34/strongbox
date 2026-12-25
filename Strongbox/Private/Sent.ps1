@@ -154,7 +154,7 @@ function Save-StrongboxSent {
         at other places are never touched.
         An entry is one secret, one place and one valueId. may-hold adds or renews its entry and leaves the others.
         sent settles its entry and drops the secret's other values at that place. With -Replace, for a target replaced
-        whole, it drops every other entry at that place too.
+        whole, it drops every other entry at that place too, and may-hold turns those entries to may-hold until then.
         The sender must hold the lock from Enter-StrongboxSendLock from before its first call until after its last.
         This function does not take it: without it, sent can drop what another sender delivers.
         Throws when the earlier entries cannot be read, so a sender must stop when the first call fails.
@@ -208,6 +208,8 @@ function Save-StrongboxSent {
                 $new = $given[$entry.Name.ToLowerInvariant()]
                 if ($new -and $new.ValueId -ceq $entry.ValueId) { continue }
                 if ($State -eq 'sent' -and ($new -or $Replace)) { continue }
+                # The file being replaced may already be gone, and this secret with it.
+                if ($Replace -and -not $new) { $entry.State = 'may-hold' }
             }
             $entry
         }

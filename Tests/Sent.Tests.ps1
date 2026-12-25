@@ -53,6 +53,15 @@ Describe 'What a target holds' {
         @(Get-StrongboxSentList) | Should -HaveCount 0
     }
 
+    It 'shows nothing as current at a place that a replacing send may have emptied' {
+        Send 'x', 'y' -Replace
+        Send 'y' -Place 'other:path'
+        Save-Sent 'may-hold' 'x' -Replace
+        Get-Places | Should -Be 'host:path x=may hold', 'host:path y=may hold', 'other:path y=current'
+        Save-Sent 'sent' 'x' -Replace
+        Get-Places | Should -Be 'host:path x=current', 'other:path y=current'
+    }
+
     It 'is may hold before the send ends, and current after' {
         $before = [datetime]::UtcNow
         Save-Sent 'may-hold' 'x'
@@ -131,7 +140,7 @@ Describe 'What a target holds' {
     It 'drops nothing until a replacing send has ended' {
         Send 'x', 'y'
         Save-Sent 'may-hold' 'x' -Replace
-        Get-States | Should -BeExactly 'x=may hold; y=current'
+        Get-States | Should -BeExactly 'x=may hold; y=may hold'
     }
 
     It 'drops what an earlier failed send may have left, once the target is replaced' {
