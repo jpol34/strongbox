@@ -151,7 +151,7 @@ function Get-StrongboxClipboard { ${function:Get-StrongboxClipboard} }
 
 function Copy-StrongboxValue {
     # Copies a value, and clears it after a while if the clipboard still holds it. Copies nothing unless the clearing runs.
-    param([Parameter(Mandatory)][string] $Value)
+    param([Parameter(Mandatory)][string] $Value, [switch] $MarksRequired)
     $ErrorActionPreference = 'Stop'
     $seconds = $script:StrongboxClipboardSeconds
     $shared = @{ Value = $null; Deadline = $null; Started = [Threading.ManualResetEventSlim]::new(); Copied = [Threading.ManualResetEventSlim]::new() }
@@ -162,7 +162,7 @@ function Copy-StrongboxValue {
         }
         # Set before the copy, so that a copy stopped halfway with Ctrl+C is cleared too.
         $shared.Value = $Value
-        Set-StrongboxClipboard -Value $Value
+        Set-StrongboxClipboard -Value $Value -MarksRequired:$MarksRequired
         $shared.Deadline = [datetime]::UtcNow.AddSeconds($seconds)
     } finally {
         # Without a deadline, the clearing clears at once whatever of the value a failed copy left.
