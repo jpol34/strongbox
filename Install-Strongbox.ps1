@@ -68,9 +68,6 @@ function Install-Copy {
     param([Collections.IDictionary] $Files, [string] $Folder)
     $parent = [IO.Path]::GetDirectoryName($Folder)
     $null = [IO.Directory]::CreateDirectory($parent)
-    foreach ($left in [IO.Directory]::GetDirectories($parent)) {
-        if ([IO.Path]::GetFileName($left) -match '\A\.(new|old)-[0-9a-f]{32}\z') { try { [IO.Directory]::Delete($left, $true) } catch { } }
-    }
     $id = [guid]::NewGuid().ToString('N')
     $new, $old = "$parent\.new-$id", "$parent\.old-$id"
     try {
@@ -81,13 +78,15 @@ function Install-Copy {
             [IO.File]::WriteAllBytes($path, [IO.File]::ReadAllBytes($Files[$name]))
         }
         if ([IO.Directory]::Exists($Folder)) { [IO.Directory]::Move($Folder, $old) }
-        try { [IO.Directory]::Move($new, $Folder) } catch {
-            if ([IO.Directory]::Exists($old)) { [IO.Directory]::Move($old, $Folder) }
-            throw
-        }
+        [IO.Directory]::Move($new, $Folder)
     } finally {
-        # What cannot be deleted now is deleted by the next install.
-        foreach ($left in $new, $old) { if ([IO.Directory]::Exists($left)) { try { [IO.Directory]::Delete($left, $true) } catch { } } }
+        # Also runs after Ctrl+C, which can come between the two moves.
+        if (-not [IO.Directory]::Exists($Folder) -and [IO.Directory]::Exists($old)) { try { [IO.Directory]::Move($old, $Folder) } catch { } }
+        # An old copy goes only when there is one in its place. What stays now, also of a killed run, goes at the next install.
+        $done = [IO.Directory]::Exists($Folder) ? 'new|old' : 'new'
+        foreach ($left in [IO.Directory]::GetDirectories($parent)) {
+            if ([IO.Path]::GetFileName($left) -match "\A\.($done)-[0-9a-f]{32}\z") { try { [IO.Directory]::Delete($left, $true) } catch { } }
+        }
     }
 }
 
@@ -112,12 +111,30 @@ function Initialize-Home {
     } catch { Write-Problem "The secret 'tools.StrongboxSelfTest' could not be checked or stored: $($_.Exception.Message)" }
 }
 
+function Test-Age {
+    param([object] $Module, [string] $SearchPath)
+    $before = $env:PATH
+    try {
+        $env:PATH = $SearchPath
+        $null = & $Module { Find-StrongboxTool -Tool age; Find-StrongboxTool -Tool age-keygen }
+        $true
+    } catch { $false } finally { $env:PATH = $before }
+}
+
+function Get-NewShellPath {
+    # The PATH that a shell started now gets. That of this process is as old as the process.
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($EnvironmentKey)
+    try { $user = $key ? [string]$key.GetValue('Path', '') : '' } finally { if ($key) { $key.Dispose() } }
+    [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + $user
+}
+
 function Install-Age {
     param([object] $Module)
-    try {
-        $null = & $Module { Find-StrongboxTool -Tool age; Find-StrongboxTool -Tool age-keygen }
+    if (Test-Age $Module $env:PATH) { return }
+    if (Test-Age $Module (Get-NewShellPath)) {
+        Write-Host 'age is there, but this shell was started before it was. Start a new shell to use it.'
         return
-    } catch { }
+    }
     $problem = $null
     if (Get-Command winget -CommandType Application -ErrorAction Ignore) {
         Write-Host 'Installing age...'
@@ -145,9 +162,18 @@ function Install-Pode {
     } else { Write-Host "Installed Pode $podeVersion." }
 }
 
+function Open-Profile {
+    # For reading and writing. Until it is closed, no other program can write it.
+    param([IO.FileMode] $Mode)
+    [IO.File]::Open($ProfilePath, $Mode, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)
+}
+
 function Read-Profile {
+    param([IO.Stream] $File)
+    $memory = [IO.MemoryStream]::new()
+    if ($File) { $File.CopyTo($memory) } elseif ([IO.File]::Exists($ProfilePath)) { $memory.Write([IO.File]::ReadAllBytes($ProfilePath)) }
+    $bytes = $memory.ToArray()
     # One character for each byte, so that text in any encoding goes back as it was. UTF-16 is known by its mark.
-    $bytes = [IO.File]::Exists($ProfilePath) ? [IO.File]::ReadAllBytes($ProfilePath) : [byte[]]@()
     $mark = $bytes.Count -ge 2 ? ($bytes[0] * 256 + $bytes[1]) : 0
     $encoding = $mark -eq 0xFFFE ? [Text.Encoding]::Unicode : ($mark -eq 0xFEFF ? [Text.Encoding]::BigEndianUnicode : [Text.Encoding]::Latin1)
     @{ Text = $encoding.GetString($bytes); Encoding = $encoding }
@@ -173,11 +199,33 @@ function Get-ProfileWithBlock {
     $rest = $text
     for ($i = $found.Count - 1; $i -ge 0; $i--) { $rest = $rest.Remove($found[$i].Index, $found[$i].Length) }
     if ($rest.Contains($blockStart) -or $rest.Contains($blockEnd)) {
-        throw "Nothing was installed: the profile '$ProfilePath' has only one end of a Strongbox block. Delete what is left of the block, which starts with '$blockStart' and ends with '$blockEnd', and run this again."
+        throw "the profile '$ProfilePath' has only one end of a Strongbox block. Delete what is left of the block, which starts with '$blockStart' and ends with '$blockEnd', and run this again."
     }
     if ($found.Count) { return $rest.Insert($found[0].Index, $block + $found[0].Groups[1].Value) }
     $gap = $text.Trim([char]0xFEFF) ? ($text.EndsWith("`n") ? $line : "$line$line") : ''
     "$text$gap$block$line"
+}
+
+function Test-ProfileChange {
+    param([string] $CliPath)
+    $current = Read-Profile
+    -not (Get-ProfileWithBlock $current $CliPath).Equals($current.Text)
+}
+
+function Set-ProfileBlock {
+    param([string] $CliPath)
+    if (-not (Test-ProfileChange $CliPath)) { return }
+    $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($ProfilePath))
+    $file = Open-Profile OpenOrCreate
+    try {
+        $current = Read-Profile $file
+        $bytes = $current.Encoding.GetBytes((Get-ProfileWithBlock $current $CliPath))
+        # Written over the old text and only then cut to length, so the file is never empty in between.
+        $file.Position = 0
+        $file.Write($bytes, 0, $bytes.Length)
+        $file.SetLength($bytes.Length)
+    } finally { $file.Dispose() }
+    Write-Host "Put the command 'strongbox' in $ProfilePath."
 }
 
 function Add-UserFolder {
@@ -245,9 +293,10 @@ $version = (Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'Str
 $folder = Join-Path $ModulesPath "Strongbox\$version"
 $cli = Join-Path $folder 'bin\strongbox.ps1'
 $files = Get-SourceFile
-$current = Read-Profile
-# Worked out before anything is changed, because it can refuse.
-$profileText = Get-ProfileWithBlock $current $cli
+# Tried before anything is changed, because it can fail.
+try {
+    if ((Test-ProfileChange $cli) -and ([IO.File]::Exists($ProfilePath) -or [IO.Directory]::Exists($ProfilePath))) { (Open-Profile Open).Dispose() }
+} catch { throw "Nothing was installed: $($_.Exception.GetBaseException().Message)" }
 
 if (Test-SameCopy $files $folder) { Write-Host "Strongbox $version is there already, in $folder." } else {
     Install-Copy $files $folder
@@ -264,13 +313,12 @@ try {
 } finally { $env:STRONGBOX_HOME = $homeBefore }
 Install-Pode
 
-if ($profileText -cne $current.Text) {
-    $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($ProfilePath))
-    [IO.File]::WriteAllBytes($ProfilePath, $current.Encoding.GetBytes($profileText))
-    Write-Host "Put the command 'strongbox' in $ProfilePath."
-}
+# The profile is read again here: the steps above can take minutes, and someone can have changed it meanwhile.
+$profileProblem = $null
+try { Set-ProfileBlock $cli } catch { $profileProblem = $_.Exception.GetBaseException().Message }
 Add-UserFolder 'Path' (Join-Path $folder 'bin')
 # PowerShell looks in this one folder without being told.
 if ($ModulesPath.TrimEnd('\') -ne (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'PowerShell\Modules')) { Add-UserFolder 'PSModulePath' $ModulesPath }
 Install-DailyTask $cli
+if ($profileProblem) { throw "Strongbox $version is installed, but the command 'strongbox' could not be put in the profile. Run this again once that is solved: $profileProblem" }
 Write-Host "Done. Open a new shell to use the command 'strongbox'."

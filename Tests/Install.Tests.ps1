@@ -48,7 +48,30 @@ BeforeAll {
     function Set-Winget([hashtable] $Place, [int] $Code) {
         Set-Content -LiteralPath "$($Place.Tools)\winget.cmd" -Value "@echo winget %*>>`"$($Place.Log)`"`r`n@exit /b $Code"
     }
-    function Add-Age([hashtable] $Place) { foreach ($name in 'age', 'age-keygen') { Set-Content -LiteralPath "$($Place.Tools)\$name.cmd" -Value '@exit /b 0' } }
+    function Add-Age([hashtable] $Place, [string] $Folder = $Place.Tools) { foreach ($name in 'age', 'age-keygen') { Set-Content -LiteralPath "$Folder\$name.cmd" -Value '@exit /b 0' } }
+    function Add-WingetStep([hashtable] $Place, [string] $Command) {
+        # Something that happens while the install runs.
+        Set-Content -LiteralPath "$($Place.Tools)\winget.cmd" -Value "$Command`r`n@exit /b 0"
+    }
+    function Set-Break([string] $Source, [switch] $NoWayBack) {
+        # The install in this source ends between its two moves. With -NoWayBack the old copy cannot be moved back either.
+        $path = Join-Path $Source 'Install-Strongbox.ps1'
+        $text = [IO.File]::ReadAllText($path)
+        $move = '(?m)^.*\[IO\.Directory\]::Move\(\$new, \$Folder\)'
+        [regex]::Matches($text, $move) | Should -HaveCount 1
+        $text = [regex]::Replace($text, $move, { "throw 'made-up break'`n$($args[0].Value)" })
+        if ($NoWayBack) {
+            $back = '[IO.Directory]::Move($old, $Folder)'
+            $text.Contains($back) | Should -BeTrue
+            $text = $text.Replace($back, "throw 'made-up trouble'")
+        }
+        [IO.File]::WriteAllText($path, $text)
+    }
+    function Block-Profile([hashtable] $Place, [string] $Case) {
+        # Makes the profile one that can be read and not written. Returns what to dispose of afterwards.
+        if ($Case -eq 'is read-only') { (Get-Item -LiteralPath $Place.Profile).IsReadOnly = $true }
+        else { [IO.File]::Open($Place.Profile, 'Open', 'Read', 'Read') }
+    }
     function Get-Quoted([string] $Text) { "'$([Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Text))'" }
 
     function Start-Program([string] $File, [string[]] $Arguments, [hashtable] $Variables = @{}, [byte[]] $InputBytes = @()) {
@@ -271,6 +294,97 @@ Describe 'Install-Strongbox.ps1' {
         @(Get-ChildItem -LiteralPath (Split-Path $place.Copy) -Force).Name | Should -Be '2.0.0'
     }
 
+    It 'refuses a profile that <Case>, before it changes anything' -ForEach @(@{ Case = 'is read-only' }, @{ Case = 'another program holds open' }) {
+        $place = New-Place
+        Set-Profile $place "`$a = 1`r`n"
+        $held = Block-Profile $place $Case
+        try { $result = Install $place } finally { if ($held) { $held.Dispose() } }
+        $result.Code | Should -Be 1
+        $result.Err | Should -Match 'Nothing was installed'
+        [IO.File]::ReadAllText($place.Profile) | Should -BeExactly "`$a = 1`r`n"
+        foreach ($path in $place.Modules, $place.Home, $place.Log) { Test-Path -LiteralPath $path | Should -BeFalse }
+    }
+
+    It 'refuses a folder in the place of the profile, before it changes anything' {
+        $place = New-Place
+        $null = New-Item -ItemType Directory -Path $place.Profile
+        $result = Install $place
+        $result.Code | Should -Be 1
+        $result.Err | Should -Match 'Nothing was installed'
+        foreach ($path in $place.Modules, $place.Home, $place.Log) { Test-Path -LiteralPath $path | Should -BeFalse }
+    }
+
+    It 'accepts a read-only profile that needs no change' {
+        $place = New-Place
+        Set-Profile $place "$(Get-Block $place.Cli)`r`n"
+        $null = Block-Profile $place 'is read-only'
+        $result = Install $place
+        $result.Code | Should -Be 0 -Because $result.Err
+        $result.Out | Should -Match 'Done\.'
+    }
+
+    It 'keeps what was put in the profile while it ran, when the profile <Case> before' -ForEach @(
+        @{ Case = 'was there'; Before = "`$a = 1`r`n" }
+        @{ Case = 'was not there'; Before = '' }
+    ) {
+        $place = New-Place
+        if ($Before) { Set-Profile $place $Before }
+        Add-WingetStep $place "@if not exist `"$(Split-Path $place.Profile)`" mkdir `"$(Split-Path $place.Profile)`"`r`n@>>`"$($place.Profile)`" echo `$late = 1"
+        $result = Install $place
+        $result.Code | Should -Be 0 -Because $result.Err
+        [IO.File]::ReadAllText($place.Profile) | Should -BeExactly "$Before`$late = 1`r`n`r`n$(Get-Block $place.Cli)`r`n"
+    }
+
+    It 'does the rest and says what is missing when the profile became unusable while it ran' {
+        $place = New-Place
+        Set-Profile $place "`$a = 1`r`n"
+        Add-WingetStep $place "@>>`"$($place.Profile)`" echo # ^>^>^> Strongbox CLI ^>^>^>"
+        $result = Install $place
+        $result.Code | Should -Be 1
+        $result.Err | Should -Match 'is installed, but'
+        $result.Err | Should -Not -Match 'Nothing was installed'
+        $result.Out | Should -Not -Match 'Done\.'
+        [IO.File]::ReadAllText($place.Profile) | Should -BeExactly "`$a = 1`r`n$blockStart`r`n"
+        Test-Path -LiteralPath $place.Cli | Should -BeTrue
+        Get-UserValue $place 'Path' | Should -BeExactly "$($place.Copy)\bin"
+        Test-Path -LiteralPath $place.Task | Should -BeTrue
+    }
+
+    It 'still has the old copy after a break between the two moves' {
+        $here = New-Source
+        $place = New-Place $here
+        (Install $place).Code | Should -Be 0
+        Add-Content -LiteralPath $place.Cli -Value '# changed'
+        $before = Get-Tree $place.Copy
+        Set-Break $here
+        $result = Install $place
+        $result.Code | Should -Be 1
+        $result.Err | Should -Match 'made-up break'
+        Get-Tree $place.Copy | Should -Be $before
+        @(Get-ChildItem -LiteralPath (Split-Path $place.Copy) -Force).Name | Should -Be '2.0.0'
+    }
+
+    It 'keeps the old copy beside its place when it cannot be moved back, until an install succeeds' {
+        $here = New-Source
+        $place = New-Place $here
+        (Install $place).Code | Should -Be 0
+        Add-Content -LiteralPath $place.Cli -Value '# changed'
+        $before = Get-Tree $place.Copy
+        $parent = Split-Path $place.Copy
+        Set-Break $here -NoWayBack
+        # The second run finds what the first one left, as after a killed one.
+        foreach ($run in 1, 2) {
+            (Install $place).Code | Should -Be 1
+            $left = @(Get-ChildItem -LiteralPath $parent -Force)
+            $left.Name | Should -Match '\A\.old-[0-9a-f]{32}\z'
+            $left | Should -HaveCount 1
+            Get-Tree $left[0].FullName | Should -Be $before
+        }
+        $place.Source = $source
+        (Install $place).Code | Should -Be 0
+        @(Get-ChildItem -LiteralPath $parent -Force).Name | Should -Be '2.0.0'
+    }
+
     It 'is what a new process loads by name, also with 1.0.0 beside it' {
         $place = New-Place
         $old = Add-OldVersion $place
@@ -432,6 +546,18 @@ Describe 'Install-Strongbox.ps1' {
             @(Get-Calls $place) | Should -Be 'register \Strongbox test'
         }
 
+        It 'asks for a new shell when age came on the user''s PATH after this one was started' {
+            $place = New-Place
+            Set-Winget $place 5
+            Add-Age $place (New-Item -ItemType Directory -Path "$($place.User)\new tools").FullName
+            Set-UserValue $place 'Path' '%USERPROFILE%\new tools' 'ExpandString'
+            $result = Install $place
+            $result.Code | Should -Be 0 -Because $result.Err
+            $result.Out | Should -Match 'age is there.*Start a new shell'
+            $result.Out | Should -Not -Match 'Backups are off'
+            @(Get-Calls $place) -match '\Awinget' | Should -BeNullOrEmpty
+        }
+
         It 'finishes and says that backups are off when winget <Case>' -ForEach @(@{ Case = 'is missing' }, @{ Case = 'is refused' }) {
             $place = New-Place
             if ($Case -eq 'is missing') { Remove-Item -LiteralPath "$($place.Tools)\winget.cmd" } else { Set-Winget $place 5 }
@@ -516,6 +642,33 @@ Describe 'Uninstall-Strongbox.ps1' {
         $result.Err | Should -Match 'Nothing was removed'
         Get-Tree $place.Modules | Should -Be $before
         Test-Path -LiteralPath $place.Task | Should -BeTrue
+    }
+
+    It 'removes nothing when the profile <Case>' -ForEach @(@{ Case = 'is read-only' }, @{ Case = 'another program holds open' }) {
+        $place = New-Place
+        (Install $place).Code | Should -Be 0
+        $before = @(Get-Tree $place.Modules) + @(Get-UserValue $place 'Path') + [IO.File]::ReadAllText($place.Profile)
+        $held = Block-Profile $place $Case
+        try { $result = Uninstall $place (Get-FreePort) } finally { if ($held) { $held.Dispose() } }
+        $result.Code | Should -Be 1
+        $result.Err | Should -Match 'Nothing was removed'
+        $result.Out | Should -BeExactly ''
+        @(Get-Tree $place.Modules) + @(Get-UserValue $place 'Path') + [IO.File]::ReadAllText($place.Profile) | Should -Be $before
+        Test-Path -LiteralPath $place.Task | Should -BeTrue
+    }
+
+    It 'leaves the daily task of another copy, and says so' {
+        $place = New-Place
+        (Install $place).Code | Should -Be 0
+        $task = Import-Clixml -LiteralPath $place.Task
+        $task.Actions[0].Arguments = $task.Actions[0].Arguments.Replace($place.Copy, 'C:\made up\Strongbox\2.0.0')
+        $task | Export-Clixml -LiteralPath $place.Task -Depth 5
+        $result = Uninstall $place (Get-FreePort)
+        $result.Code | Should -Be 0 -Because $result.Err
+        $result.Out | Should -Match "Left the daily task 'Strongbox test'"
+        Test-Path -LiteralPath $place.Task | Should -BeTrue
+        @(Get-Calls $place) -match '\Aunregister' | Should -BeNullOrEmpty
+        Test-Path -LiteralPath $place.Copy | Should -BeFalse
     }
 
     It 'removes a link in the place of the copy, and not what it leads to' {

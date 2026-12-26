@@ -4,7 +4,7 @@
     Takes away what Install-Strongbox.ps1 installed, for the version this script comes with. Can be run again.
 .DESCRIPTION
     Stops the web page, and removes the daily task, the PATH entry, the command in the PowerShell profile and the installed
-    copy.
+    copy. A task, entry or command that belongs to another copy stays.
 
     What stays: every secret and backup in the home folder, other versions of Strongbox, every vault registration, age,
     Pode, the folder in the user's PSModulePath, the web page's certificate and its line in the hosts file.
@@ -39,12 +39,18 @@ function Remove-UserFolder {
     Write-Host "Removed $Folder from the user's $Name."
 }
 
-function Remove-ProfileBlock {
-    # Only a block that calls the copy that goes. The block of another version stays.
-    param([string] $CliPath)
-    if (-not [IO.File]::Exists($ProfilePath)) { return }
+function Open-Profile {
+    # For reading and writing. Until it is closed, no other program can write it.
+    [IO.File]::Open($ProfilePath, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::Read)
+}
+
+function Get-ProfileChange {
+    # The profile's text without the blocks that call the copy that goes. The block of another version stays.
+    param([string] $CliPath, [IO.Stream] $File)
+    $memory = [IO.MemoryStream]::new()
+    if ($File) { $File.CopyTo($memory) } elseif ([IO.File]::Exists($ProfilePath)) { $memory.Write([IO.File]::ReadAllBytes($ProfilePath)) }
+    $bytes = $memory.ToArray()
     # One character for each byte, so that text in any encoding goes back as it was. UTF-16 is known by its mark.
-    $bytes = [IO.File]::ReadAllBytes($ProfilePath)
     $mark = $bytes.Count -ge 2 ? ($bytes[0] * 256 + $bytes[1]) : 0
     $encoding = $mark -eq 0xFFFE ? [Text.Encoding]::Unicode : ($mark -eq 0xFEFF ? [Text.Encoding]::BigEndianUnicode : [Text.Encoding]::Latin1)
     $text = $encoding.GetString($bytes)
@@ -58,11 +64,24 @@ function Remove-ProfileBlock {
     for ($i = $found.Count - 1; $i -ge 0; $i--) {
         if ($found[$i].Value.Contains($path, [StringComparison]::OrdinalIgnoreCase)) { $rest = $rest.Remove($found[$i].Index, $found[$i].Length) }
     }
-    if ($rest -cne $text) {
-        [IO.File]::WriteAllBytes($ProfilePath, $encoding.GetBytes($rest))
+    @{ Changes = -not $rest.Equals($text); Bytes = $encoding.GetBytes($rest); StillNamed = $rest.Contains($path, [StringComparison]::OrdinalIgnoreCase) }
+}
+
+function Remove-ProfileBlock {
+    param([string] $CliPath)
+    $change = Get-ProfileChange $CliPath
+    if ($change.Changes) {
+        $file = Open-Profile
+        try {
+            $change = Get-ProfileChange $CliPath $file
+            # Written over the old text and only then cut to length, so the file is never empty in between.
+            $file.Position = 0
+            $file.Write($change.Bytes, 0, $change.Bytes.Length)
+            $file.SetLength($change.Bytes.Length)
+        } finally { $file.Dispose() }
         Write-Host "Removed the command 'strongbox' from $ProfilePath."
     }
-    if ($rest.Contains($path, [StringComparison]::OrdinalIgnoreCase)) {
+    if ($change.StillNamed) {
         Write-Host "The profile '$ProfilePath' still names the removed copy, outside a whole Strongbox block. Delete that line by hand." -ForegroundColor Yellow
     }
 }
@@ -71,18 +90,22 @@ $ModulesPath, $ProfilePath = $ModulesPath, $ProfilePath | ForEach-Object { $Exec
 $version = (Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'Strongbox\Strongbox.psd1')).ModuleVersion
 $parent = Join-Path $ModulesPath 'Strongbox'
 $folder = Join-Path $parent $version
+$cli = Join-Path $folder 'bin\strongbox.ps1'
 
+# Tried before anything is changed, because it can fail.
+try { if ((Get-ProfileChange $cli).Changes) { (Open-Profile).Dispose() } } catch { throw "Nothing was removed: $($_.Exception.GetBaseException().Message)" }
 foreach ($each in $Port) {
     & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -File (Join-Path $PSScriptRoot 'bin\strongbox.ps1') serve stop --port $each | Out-Host
     if ($LASTEXITCODE) { throw "Nothing was removed: the web page on port $each could not be stopped." }
 }
 
-if (Get-ScheduledTask -TaskPath '\' -TaskName $TaskName -ErrorAction SilentlyContinue) {
+$task = Get-ScheduledTask -TaskPath '\' -TaskName $TaskName -ErrorAction SilentlyContinue
+if ($task -and "$($task.Actions.Arguments)".Contains("`"$cli`"", [StringComparison]::OrdinalIgnoreCase)) {
     Unregister-ScheduledTask -TaskPath '\' -TaskName $TaskName -Confirm:$false -ErrorAction Stop
     Write-Host "Removed the daily task '$TaskName'."
-}
+} elseif ($task) { Write-Host "Left the daily task '$TaskName', because it does not run the copy in $folder." }
 Remove-UserFolder 'Path' (Join-Path $folder 'bin')
-Remove-ProfileBlock (Join-Path $folder 'bin\strongbox.ps1')
+Remove-ProfileBlock $cli
 if ([IO.Directory]::Exists($folder)) {
     # Of a link, this deletes the link and not what it leads to.
     [IO.Directory]::Delete($folder, $true)
