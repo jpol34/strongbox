@@ -16,6 +16,7 @@ $usage = [ordered]@{
     send     = 'strongbox send <target>'
     sent     = 'strongbox sent [--json]'
     backup   = 'strongbox backup now|daily|status|fetch, host <host> [<folder>], restore <file> [--into <folder>] [--force], or key [--replace]'
+    serve    = 'strongbox serve start|stop|status [--port N], or token'
 }
 
 function Show-Usage {
@@ -68,6 +69,14 @@ Backups
   backup restore <file> [--into <folder>] [--force]
                                    Restore a backup. --into restores into another folder; --force also replaces
                                    secrets that can still be read
+
+The web page
+  serve start [--port N]           Start the web page in the background, and show its address
+  serve stop [--port N]            Stop it
+  serve status [--port N]          Show whether it is running, and its address
+                                   Without --port, these three look at ports 443 and 80
+  serve token                      Make a new token for the page and copy it for 60 seconds. The old one stops working.
+                                   Works only for a person at a terminal
 
   help                             Show this text. So does --help or -h after any command but run
 
@@ -417,6 +426,182 @@ function Invoke-Backup {
     }
 }
 
+$pageHost = 'strongbox.local'
+$pageStartSeconds = 30
+# An ordinary stop can wait for the clipboard to be cleared.
+$pageStopSeconds = 30
+
+function Get-HostAddress {
+    param([string] $Name)
+    [Net.Dns]::GetHostAddresses($Name)
+}
+
+function Get-PageScheme {
+    # 'http' or 'https', whichever the server on this port of 127.0.0.1 answers. Nothing when it does not answer.
+    param([int] $Port)
+    $handler = [Net.Http.HttpClientHandler]::new()
+    $handler.UseProxy = $false
+    $handler.AllowAutoRedirect = $false
+    # The certificate is made for the host name, not for 127.0.0.1, and this request holds nothing to protect.
+    $handler.ServerCertificateCustomValidationCallback = [Net.Http.HttpClientHandler]::DangerousAcceptAnyServerCertificateValidator
+    $client = [Net.Http.HttpClient]::new($handler)
+    # A request sent while the server starts can wait until it is up, so each try is short.
+    $client.Timeout = [timespan]::FromSeconds(2)
+    try {
+        foreach ($scheme in 'http', 'https') {
+            try {
+                $client.GetAsync("${scheme}://127.0.0.1:$Port/", [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult().Dispose()
+                return $scheme
+            } catch {
+                # An HTTPS server turns http away at once. One that is silent is not up yet.
+                if ($_.Exception.InnerException -is [OperationCanceledException]) { return }
+            }
+        }
+    } finally { $client.Dispose() }
+}
+
+function Format-PageAddress {
+    param([string] $Scheme, [int] $Port)
+    # The server listens on 127.0.0.1 alone, so the name is of use only when it leads there.
+    $found = @(try { Get-HostAddress $pageHost } catch { })
+    $isHere = $found -contains [Net.IPAddress]::Loopback -and -not ($found | Where-Object { -not [Net.IPAddress]::IsLoopback($_) })
+    $suffix = $Port -eq ($Scheme -eq 'https' ? 443 : 80) ? '' : ":$Port"
+    "${Scheme}://$($isHere ? $pageHost : '127.0.0.1')$suffix"
+}
+
+function Show-PageServer {
+    param([object] $Server, [string] $State)
+    $scheme = $null
+    for ($i = 0; $i -lt 5 -and -not $scheme; $i++) {
+        if ($i) { Start-Sleep -Milliseconds 500 }
+        $scheme = Get-PageScheme $Server.Port
+    }
+    if (-not $scheme) { throw "The web page's server (PID $($Server.Process.Id)) is there on port $($Server.Port), and does not answer. Run 'strongbox serve stop' and 'strongbox serve start', with --port if you gave one before." }
+    "The web page $State on $(Format-PageAddress $scheme $Server.Port) (PID $($Server.Process.Id))."
+}
+
+function Write-PortHolder {
+    # Names each other program that holds one of the ports.
+    param([int[]] $Ports, [object[]] $Servers)
+    foreach ($port in $Ports) {
+        $held = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue |
+            Where-Object { $_.LocalAddress -in '127.0.0.1', '0.0.0.0', '::' -and $_.OwningProcess -notin $Servers.Process.Id } | Select-Object -First 1
+        if (-not $held) { continue }
+        $name = (Get-Process -Id $held.OwningProcess -ErrorAction SilentlyContinue).ProcessName ?? 'an unknown program'
+        Write-Line "port $port is held by $name (PID $($held.OwningProcess)), which is not the web page. It was left alone."
+    }
+}
+
+function Write-PageTokenProblem {
+    # An empty header is never right. The check throws when no token could be.
+    try { $null = & $module { Test-StrongboxPageToken -Header '' } } catch { Write-Line $_.Exception.Message }
+}
+
+function Start-PageServer {
+    # Returns the page server that runs on one of the ports afterwards, and throws when there is none.
+    param([int[]] $Ports, [string] $PortOption)
+    $storeHome = & $module {
+        $path = Get-StrongboxHome
+        if (-not [IO.Directory]::Exists($path)) { throw (New-StrongboxStoreAbsentError -StoreHome $path) }
+        $path
+    }
+    $log = [IO.Path]::Combine([IO.Path]::GetTempPath(), "strongbox-serve-$([guid]::NewGuid().ToString('N')).log")
+    $server, $logText = [IO.Path]::GetFullPath('..\ui\Start-StrongboxUi.ps1', $PSScriptRoot), $log | ForEach-Object { "'$([Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($_))'" }
+    # The server writes to the file itself. With Start-Process's own redirection it would also inherit the output of this
+    # command, and a caller that captures that would wait until the server ends.
+    $code = "`$log = [IO.StreamWriter]::new([IO.FileStream]::new($logText, 'Create', 'Write', 'ReadWrite, Delete')); `$log.AutoFlush = `$true; `$log = [IO.TextWriter]::Synchronized(`$log); [Console]::SetError(`$log); " +
+        "try { & $server $PortOption *>&1 | ForEach-Object { `$log.WriteLine([string]`$_) } } catch { `$log.WriteLine([string]`$_); exit 1 }; exit `$LASTEXITCODE"
+    $process = Start-Process -FilePath (Join-Path $PSHOME 'pwsh.exe') -ArgumentList "-NoProfile -Command `"$code`"" -WorkingDirectory $storeHome -WindowStyle Hidden -PassThru
+    $isUp = $false
+    try {
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        while (-not $process.HasExited -and $clock.Elapsed.TotalSeconds -lt $pageStartSeconds) {
+            Start-Sleep -Milliseconds 250
+            $own = Get-StrongboxPageServer -Port $Ports | Where-Object { $_.Process.Id -eq $process.Id }
+            if ($own -and (Get-PageScheme $own.Port)) {
+                $isUp = $true
+                return $own
+            }
+        }
+        $hasEnded = $process.HasExited
+        if ($hasEnded) {
+            # Another start can have been faster.
+            $other = Get-StrongboxPageServer -Port $Ports | Select-Object -First 1
+            if ($other) { return $other }
+        }
+        $said = if ([IO.File]::Exists($log)) {
+            $reader = [IO.StreamReader]::new([IO.FileStream]::new($log, 'Open', 'Read', 'ReadWrite, Delete'))
+            try { $reader.ReadToEnd().Trim() } finally { $reader.Dispose() }
+        }
+        $what = $hasEnded ? 'its server ended while it was starting' : "its server did not answer within $pageStartSeconds seconds, and was ended"
+        throw "The web page was not started: $what. $($said ? "The server said:`n$said" : 'The server said nothing.')"
+    } finally {
+        # Also after Ctrl+C.
+        if (-not $isUp -and -not $process.HasExited) {
+            $process.Kill()
+            $null = $process.WaitForExit(10000)
+        }
+        # The server still has the file open, and what it writes from now on goes nowhere.
+        try { [IO.File]::Delete($log) } catch { }
+    }
+}
+
+function Stop-PageServer {
+    param([object] $Server)
+    $process = $Server.Process
+    $isAsked = $false
+    try {
+        $signal = [Threading.EventWaitHandle]::OpenExisting("Local\StrongboxPage-$($process.Id)")
+        try { $isAsked = $signal.Set() } finally { $signal.Dispose() }
+    } catch [Threading.WaitHandleCannotBeOpenedException] {
+        # The server of version 1 has no such event.
+    }
+    if ($isAsked -and $process.WaitForExit($pageStopSeconds * 1000)) { return }
+    if (-not $process.HasExited) { $process.Kill() }
+    if (-not $process.WaitForExit(10000)) { throw "The web page's server (PID $($process.Id)) could not be stopped." }
+    if ($isAsked) { Write-Line 'the server did not stop when asked, so it was ended. If you just copied a secret from the page, it may still be on the clipboard: copy something else now.' }
+}
+
+function Invoke-Serve {
+    param([string[]] $Words)
+    $action = @($Words)[0]
+    $read = @{ Usage = $usage.serve; From = [string[]]@($Words | Select-Object -Skip 1) }
+    if ($action -eq 'token') {
+        $null = Read-Option @read
+        New-StrongboxPageToken
+        return
+    }
+    if ($action -notin 'start', 'stop', 'status') { throw "Usage: $($usage.serve)" }
+    $given = (Read-Option @read -Valued '--port').Options
+    $ports = 443, 80
+    $portOption = ''
+    if ($given.ContainsKey('--port')) {
+        $port = 0
+        if (-not [int]::TryParse($given['--port'], [ref] $port) -or $port -lt 1 -or $port -gt 65535) { throw 'Nothing was done: --port needs a whole number, from 1 to 65535.' }
+        $ports = @($port)
+        $portOption = "-Port $port"
+    }
+    . ([IO.Path]::GetFullPath('..\ui\Get-StrongboxPageServer.ps1', $PSScriptRoot))
+    $servers = @(Get-StrongboxPageServer -Port $ports)
+    switch ($action) {
+        'start' {
+            $state = $servers ? 'is already running' : 'is running'
+            if (-not $servers) { $servers = @(Start-PageServer -Ports $ports -PortOption $portOption) }
+            foreach ($server in $servers) { Show-PageServer $server $state }
+            Write-PageTokenProblem
+        }
+        'stop' {
+            foreach ($server in $servers) {
+                Stop-PageServer $server
+                "The web page on port $($server.Port) was stopped (PID $($server.Process.Id))."
+            }
+        }
+        'status' { foreach ($server in $servers) { Show-PageServer $server 'is running' } }
+    }
+    if (-not $servers) { "The web page is not running on port $($ports -join ' or ')." }
+    Write-PortHolder $ports $servers
+}
+
 function Invoke-Program {
     # Returns the exit code of the program.
     param([string[]] $Words)
@@ -528,6 +713,7 @@ function Invoke-StoreCommand {
             if ($given.Options['--json']) { ConvertTo-Json -InputObject $rows -Depth 5 } else { Show-SentList $rows }
         }
         'backup' { Invoke-Backup $Words }
+        'serve' { Invoke-Serve $Words }
     }
 }
 

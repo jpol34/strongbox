@@ -1013,17 +1013,313 @@ foreach (`$word in Get-Content -LiteralPath '$path' -Raw | ConvertFrom-Json) {
         }
     }
 
+    Context 'serve' {
+        BeforeAll {
+            # Nothing here may reach a page server on ports 443 and 80, or the certificate of the real page. So a page
+            # server runs only on a free port, from a copy of the program with a host name that has no certificate.
+            . (Join-Path $root 'ui' 'Get-StrongboxPageServer.ps1')
+            function Get-HostAddress { param($Name) }
+            function Get-PageScheme { param($Port) }
+            $script:mine = [Collections.Generic.List[Diagnostics.Process]]::new()
+            $script:trees = [Collections.Generic.List[string]]::new()
+
+            function Edit-Text([string] $Path, [string] $Old, [string] $New) {
+                $text = [IO.File]::ReadAllText($Path)
+                [regex]::Matches($text, [regex]::Escape($Old)) | Should -HaveCount 1 -Because "the test changes '$Old'"
+                [IO.File]::WriteAllText($Path, $text.Replace($Old, $New))
+            }
+            function New-Tree([string] $Server) {
+                # Returns the path of the copy's command line. With $Server, that is the text of its server script.
+                $tree = New-Folder
+                $script:trees.Add($tree)
+                foreach ($name in 'bin', 'ui', 'Strongbox') { Copy-Item -LiteralPath (Join-Path $root $name) -Destination $tree -Recurse }
+                $path = Join-Path $tree 'ui' 'Start-StrongboxUi.ps1'
+                Edit-Text $path "'strongbox.local'" "'page.invalid'"
+                if ($Server) { [IO.File]::WriteAllText($path, $Server) }
+                Edit-Text (Join-Path $tree 'bin' 'strongbox.ps1') "'strongbox.local'" "'page.invalid'"
+                Join-Path $tree 'bin' 'strongbox.ps1'
+            }
+            function Get-FreePort {
+                $probe = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+                $probe.Start()
+                try { $probe.LocalEndpoint.Port } finally { $probe.Stop() }
+            }
+            function Start-Other([string] $Code) {
+                # Another pwsh, which is no page server. It writes 'ready' to a file when its code has run.
+                $ready = Join-Path (New-Folder) 'ready'
+                $process = Start-Process -FilePath (Join-Path $PSHOME 'pwsh.exe') -ArgumentList '-NoProfile', '-Command', "$Code; [IO.File]::WriteAllText('$ready', ''); [Threading.Thread]::Sleep(-1)" -WindowStyle Hidden -PassThru
+                $script:mine.Add($process)
+                $clock = [Diagnostics.Stopwatch]::StartNew()
+                while (-not [IO.File]::Exists($ready)) {
+                    if ($process.HasExited -or $clock.Elapsed.TotalSeconds -gt 60) { throw 'The other program did not start.' }
+                    Start-Sleep -Milliseconds 100
+                }
+                $process
+            }
+            function Start-Listener([int] $Port) { Start-Other "`$l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $Port); `$l.Start()" }
+            function Get-ServeLog { Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Filter 'strongbox-serve-*.log' | Where-Object LastWriteTime -GT $script:began }
+        }
+        BeforeEach { $script:began = Get-Date }
+        AfterAll {
+            foreach ($process in $script:mine) {
+                if (-not $process.HasExited) { $process.Kill(); $null = $process.WaitForExit(10000) }
+                $process.Dispose()
+            }
+            # The servers that a copy of this file started, known by their folder.
+            foreach ($row in Get-CimInstance -ClassName Win32_Process -Filter "Name = 'pwsh.exe'") {
+                if ($script:trees | Where-Object { "$($row.CommandLine)".Contains($_) }) { Stop-Process -Id $row.ProcessId -Force -ErrorAction SilentlyContinue }
+            }
+        }
+
+        It 'starts one server, gives its address, and stops it and no other' {
+            $script:cli = New-Tree
+            try {
+                $port, $second = (Get-FreePort), (Get-FreePort)
+                $none = Invoke-Cli 'serve', 'status', '--port', $port
+                $none.Out | Should -BeExactly "The web page is not running on port $port.`n"
+                $none.Err | Should -BeExactly ''
+                $none.Code | Should -Be 0
+
+                $first = Invoke-Cli 'serve', 'start', '--port', $port
+                $first.Code | Should -Be 0 -Because $first.Err
+                $first.Out | Should -Match "\AThe web page is running on http://127\.0\.0\.1:$port \(PID (\d+)\)\.\n\z"
+                $id = [int][regex]::Match($first.Out, 'PID (\d+)').Groups[1].Value
+                $first.Err | Should -Match "\AStrongbox: [^\n]*no token yet[^\n]*strongbox serve token[^\n]*\n\z"
+                Get-ServeLog | Should -BeNullOrEmpty
+
+                # With a token in place, no output holds it or its hash.
+                $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes('made-up-token')))
+                [IO.File]::WriteAllText((Join-Path $env:STRONGBOX_HOME 'page-token.json'), (@{ hash = $hash; made = '2026-01-01T00:00:00Z' } | ConvertTo-Json))
+                $again = Invoke-Cli 'serve', 'start', "--port=$port"
+                $again.Out | Should -BeExactly "The web page is already running on http://127.0.0.1:$port (PID $id).`n"
+                $again.Code | Should -Be 0
+                $other = Invoke-Cli 'serve', 'start', '--port', $second
+                $other.Code | Should -Be 0 -Because $other.Err
+                $status = Invoke-Cli 'serve', 'status', '--port', $port
+                $status.Out | Should -BeExactly "The web page is running on http://127.0.0.1:$port (PID $id).`n"
+                @(Get-StrongboxPageServer -Port $port).Process.Id | Should -Be $id
+                @(Get-NetTCPConnection -State Listen -OwningProcess $id).LocalAddress | Should -Be '127.0.0.1'
+
+                $stop = Invoke-Cli 'serve', 'stop', '--port', $port
+                $stop.Out | Should -BeExactly "The web page on port $port was stopped (PID $id).`n"
+                $stop.Code | Should -Be 0
+                Get-Process -Id $id -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
+                (Invoke-Cli 'serve', 'status', '--port', $second).Out | Should -Match "is running on http://127\.0\.0\.1:$second "
+                $last = Invoke-Cli 'serve', 'stop', '--port', $second
+                $last.Out | Should -Match 'was stopped'
+                foreach ($result in $again, $other, $status, $stop, $last) {
+                    $result.Err | Should -BeExactly ''
+                    $result.Out | Should -Not -Match "made-up-token|$hash"
+                }
+            } finally { $script:cli = Join-Path $root 'bin' 'strongbox.ps1' }
+        }
+
+        It 'names another program that holds the port, and leaves it alone' {
+            $script:cli = New-Tree
+            try {
+                $port = Get-FreePort
+                $other = Start-Listener $port
+                $start = Invoke-Cli 'serve', 'start', '--port', $port
+                $start.Code | Should -Be 1
+                $start.Out | Should -BeExactly ''
+                $start.Err | Should -Match "port $port is held by pwsh \(PID $($other.Id)\)"
+                foreach ($action in 'stop', 'status') {
+                    $result = Invoke-Cli 'serve', $action, '--port', $port
+                    $result.Code | Should -Be 0
+                    $result.Out | Should -BeExactly "The web page is not running on port $port.`n"
+                    $result.Err | Should -BeExactly "Strongbox: port $port is held by pwsh (PID $($other.Id)), which is not the web page. It was left alone.`n"
+                }
+                $other.HasExited | Should -BeFalse
+            } finally { $script:cli = Join-Path $root 'bin' 'strongbox.ps1' }
+        }
+
+        It 'shows the error text of a server that ends at once, long before the time is up' {
+            $script:cli = New-Tree 'param([int] $Port) Write-Host "made-up line"; [Console]::Error.WriteLine("made-up trouble on $Port"); throw "made-up end in $PWD"'
+            try {
+                $port = Get-FreePort
+                $clock = [Diagnostics.Stopwatch]::StartNew()
+                $result = Invoke-Cli 'serve', 'start', '--port', $port
+                $clock.Elapsed.TotalSeconds | Should -BeLessThan 20
+                $result.Code | Should -Be 1
+                $result.Out | Should -BeExactly ''
+                $result.Err | Should -Match 'was not started: its server ended'
+                $result.Err | Should -Match "made-up line\nmade-up trouble on $port\nmade-up end in $([regex]::Escape($env:STRONGBOX_HOME))"
+                Get-ServeLog | Should -BeNullOrEmpty
+            } finally { $script:cli = Join-Path $root 'bin' 'strongbox.ps1' }
+        }
+
+        It 'ends a server that does not answer in time, and shows its error text' {
+            # This one listens, and never answers.
+            $script:cli = New-Tree 'param([int] $Port) [IO.File]::WriteAllText("$PWD\id", $PID); $l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $Port); $l.Start(); Write-Host "made-up line"; [Threading.Thread]::Sleep(-1)'
+            Edit-Text $cli '$pageStartSeconds = 30' '$pageStartSeconds = 6'
+            try {
+                $result = Invoke-Cli 'serve', 'start', '--port', (Get-FreePort)
+                $result.Code | Should -Be 1
+                $result.Out | Should -BeExactly ''
+                $result.Err | Should -Match 'did not answer within 6 seconds'
+                $result.Err | Should -Match 'made-up line'
+                $id = [int][IO.File]::ReadAllText((Join-Path $env:STRONGBOX_HOME 'id'))
+                Get-Process -Id $id -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
+                Get-ServeLog | Should -BeNullOrEmpty
+            } finally { $script:cli = Join-Path $root 'bin' 'strongbox.ps1' }
+        }
+
+        It 'refuses to make a token without a terminal: <Words>' -ForEach @(@{ Words = 'serve', 'token' }, @{ Words = 'serve', 'token', '--real' }) {
+            $before = @(Get-ChildItem -LiteralPath $env:STRONGBOX_HOME -Recurse).FullName
+            $result = Invoke-Cli $Words
+            $result.Code | Should -Be 1
+            $result.Out | Should -BeExactly ''
+            $result.Err | Should -Match 'No token was made|an option this command does not have'
+            $result.Err | Should -Not -Match '[0-9a-fA-F]{32}'
+            @(Get-ChildItem -LiteralPath $env:STRONGBOX_HOME -Recurse).FullName | Should -Be $before
+        }
+
+        It 'has the module make the token' {
+            Mock New-StrongboxPageToken { }
+            (Invoke-Here serve token).Thrown | Should -BeNullOrEmpty
+            Should -Invoke New-StrongboxPageToken -Times 1 -Exactly
+        }
+
+        It 'does nothing for "serve <Words>"' -ForEach @(
+            @{ Words = @() }, @{ Words = @('restart') }, @{ Words = 'start', 'x' }, @{ Words = 'stop', '--port' }, @{ Words = 'start', '--port', 'x' }
+            @{ Words = 'stop', '--port', '0' }, @{ Words = 'stop', '--port', '65536' }, @{ Words = 'token', '--port', '1' }
+        ) {
+            Mock Get-StrongboxPageServer { throw 'called' }
+            Mock New-StrongboxPageToken { throw 'called' }
+            Mock Start-Process { throw 'called' }
+            (Invoke-Here serve @Words).Thrown | Should -Match 'Usage: strongbox serve|a whole number, from 1 to 65535'
+        }
+
+        It 'looks at ports 443 and 80 without --port, for <Action>' -ForEach @(@{ Action = 'start' }, @{ Action = 'stop' }, @{ Action = 'status' }) {
+            Mock Get-StrongboxPageServer { $global:StrongboxCliTest.Ports += , @($Port) }
+            Mock Get-NetTCPConnection { }
+            Mock Start-Process { $global:StrongboxCliTest.Started = "$ArgumentList"; [pscustomobject]@{ HasExited = $true } }
+            $StrongboxCliTest.Ports = @()
+            $StrongboxCliTest.Started = $null
+            $result = Invoke-Here serve $Action
+            foreach ($ports in $StrongboxCliTest.Ports) { $ports | Should -Be 443, 80 }
+            $StrongboxCliTest.Ports.Count | Should -BeGreaterThan 0
+            if ($Action -eq 'start') {
+                # The server script chooses between the two itself.
+                $StrongboxCliTest.Started | Should -Match 'Start-StrongboxUi\.ps1'
+                $StrongboxCliTest.Started | Should -Not -Match '-Port'
+                $result.Thrown | Should -Match 'was not started'
+            } else {
+                $StrongboxCliTest.Started | Should -BeNullOrEmpty
+                $result.Out | Should -BeExactly 'The web page is not running on port 443 or 80.'
+            }
+        }
+
+        It 'gives the server of another start that was faster' {
+            $StrongboxCliTest.Calls = 0
+            Mock Get-StrongboxPageServer { if ($global:StrongboxCliTest.Calls++) { [pscustomobject]@{ Process = [pscustomobject]@{ Id = 7 }; Port = 4711 } } }
+            Mock Get-NetTCPConnection { }
+            Mock Get-HostAddress { }
+            Mock Get-PageScheme { 'http' }
+            Mock Start-Process { [pscustomobject]@{ HasExited = $true } }
+            $result = Invoke-Here serve start --port 4711
+            $result.Thrown | Should -BeNullOrEmpty
+            $result.Out | Should -BeExactly 'The web page is running on http://127.0.0.1:4711 (PID 7).'
+        }
+
+        It 'prints <Shown> when the name <Case>' -ForEach @(
+            @{ Case = 'leads to this PC'; Found = , '127.0.0.1'; Scheme = 'https'; Port = 443; Shown = 'https://strongbox.local' }
+            @{ Case = 'leads to this PC in both ways'; Found = '::1', '127.0.0.1'; Scheme = 'http'; Port = 80; Shown = 'http://strongbox.local' }
+            @{ Case = 'leads to this PC, on another port'; Found = , '127.0.0.1'; Scheme = 'https'; Port = 4711; Shown = 'https://strongbox.local:4711' }
+            @{ Case = 'leads to another PC'; Found = , '192.0.2.1'; Scheme = 'https'; Port = 443; Shown = 'https://127.0.0.1' }
+            @{ Case = 'leads to another PC too'; Found = '127.0.0.1', '192.0.2.1'; Scheme = 'https'; Port = 443; Shown = 'https://127.0.0.1' }
+            @{ Case = 'leads to ::1 only, where the page does not listen'; Found = , '::1'; Scheme = 'http'; Port = 80; Shown = 'http://127.0.0.1' }
+            @{ Case = 'is not known'; Found = $null; Scheme = 'https'; Port = 443; Shown = 'https://127.0.0.1' }
+        ) {
+            $StrongboxCliTest.Case = $_
+            Mock Get-StrongboxPageServer { [pscustomobject]@{ Process = [pscustomobject]@{ Id = 7 }; Port = $global:StrongboxCliTest.Case.Port } }
+            Mock Get-NetTCPConnection { }
+            Mock Get-PageScheme { $global:StrongboxCliTest.Case.Scheme }
+            Mock Get-HostAddress {
+                if ($Name -ne 'strongbox.local' -or -not $global:StrongboxCliTest.Case.Found) { throw 'No such host is known.' }
+                $global:StrongboxCliTest.Case.Found | ForEach-Object { [Net.IPAddress]::Parse($_) }
+            }
+            foreach ($action in 'status', 'start') {
+                $result = Invoke-Here serve $action
+                $result.Thrown | Should -BeNullOrEmpty
+                $result.Out | Should -Match " running on $([regex]::Escape($Shown)) \(PID 7\)\.\z"
+            }
+        }
+
+        It 'sees a server that answers over HTTPS only, whatever name its certificate has' {
+            # The certificate is made in memory and never enters a certificate store.
+            $port = Get-FreePort
+            $other = Start-Other @"
+`$key = [Security.Cryptography.RSA]::Create(2048)
+`$request = [Security.Cryptography.X509Certificates.CertificateRequest]::new('CN=page.invalid', `$key, 'SHA256', [Security.Cryptography.RSASignaturePadding]::Pkcs1)
+`$made = `$request.CreateSelfSigned([DateTimeOffset]::UtcNow.AddDays(-1), [DateTimeOffset]::UtcNow.AddDays(1))
+`$cert = [Security.Cryptography.X509Certificates.X509CertificateLoader]::LoadPkcs12(`$made.Export('Pfx'), '')
+`$l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $port); `$l.Start()
+`$work = [powershell]::Create().AddScript({ param(`$l, `$cert)
+    while (`$true) {
+        `$client = `$l.AcceptTcpClient()
+        try {
+            `$tls = [Net.Security.SslStream]::new(`$client.GetStream())
+            `$tls.AuthenticateAsServer(`$cert)
+            `$null = `$tls.Read([byte[]]::new(4096), 0, 4096)
+            `$tls.Write([Text.Encoding]::ASCII.GetBytes(('HTTP/1.1 200 OK', 'Content-Length: 0', 'Connection: close', '', '' -join [char]13 + [char]10)))
+        } catch { } finally { `$client.Dispose() }
+    } }).AddArgument(`$l).AddArgument(`$cert)
+`$null = `$work.BeginInvoke()
+"@.Replace('"', '\"')
+            $StrongboxCliTest.Server = [pscustomobject]@{ Process = $other; Port = $port }
+            Mock Get-StrongboxPageServer { $global:StrongboxCliTest.Server }
+            Mock Get-HostAddress { }
+            $result = Invoke-Here serve status --port $port
+            $result.Thrown | Should -BeNullOrEmpty
+            $result.Out | Should -BeExactly "The web page is running on https://127.0.0.1:$port (PID $($other.Id))."
+        }
+
+        It 'says so when a page server does not answer' {
+            $StrongboxCliTest.Server = [pscustomobject]@{ Process = [pscustomobject]@{ Id = 7 }; Port = 4711 }
+            Mock Get-StrongboxPageServer { $global:StrongboxCliTest.Server }
+            Mock Get-PageScheme { }
+            Mock Start-Process { throw 'called' }
+            foreach ($action in 'status', 'start') { (Invoke-Here serve $action --port 4711).Thrown | Should -Match 'PID 7\).*does not answer.*serve stop' }
+        }
+
+        It 'ends a page server that <Case>' -ForEach @(
+            @{ Case = 'has no event to stop it, as in version 1'; Code = '$null = 1'; Says = '\A\z' }
+            @{ Case = 'does not stop when asked'; Code = '$e = [Threading.EventWaitHandle]::new($false, ''ManualReset'', ''Local\StrongboxPage-'' + $PID)'; Says = 'did not stop when asked.*clipboard' }
+        ) {
+            $script:cli = New-Tree
+            Edit-Text $cli '$pageStopSeconds = 30' '$pageStopSeconds = 1'
+            try {
+                $server = Start-Other $Code
+                $StrongboxCliTest.Server = [pscustomobject]@{ Process = $server; Port = 4711 }
+                Mock Get-StrongboxPageServer { $global:StrongboxCliTest.Server }
+                Mock Get-NetTCPConnection { }
+                $result = Invoke-Here serve stop --port 4711
+                $result.Thrown | Should -BeNullOrEmpty
+                $result.Out | Should -BeExactly "The web page on port 4711 was stopped (PID $($server.Id))."
+                $result.Err | Should -Match $Says
+                $server.HasExited | Should -BeTrue
+            } finally {
+                $script:cli = Join-Path $root 'bin' 'strongbox.ps1'
+                # The copy ran in this process, and Pester refuses to work with two modules of one name.
+                Get-Module Strongbox -All | Where-Object ModuleBase -NE (Join-Path $root 'Strongbox') | Remove-Module -Force
+            }
+        }
+    }
+
     Context 'usage' {
         It 'shows every command for "<Words>"' -ForEach @(@{ Words = @() }, @{ Words = @('help') }, @{ Words = @('--help') }) {
             $result = Invoke-Cli $Words
             $result.Code | Should -Be 0
             foreach ($command in 'list', 'check', 'get', 'set', 'note', 'generate', 'remove', 'reveal', 'run', 'send', 'sent') { $result.Out | Should -Match "(?m)^  $command " }
             foreach ($command in 'now', 'daily', 'status', 'host', 'fetch', 'restore', 'key') { $result.Out | Should -Match "(?m)^  backup $command " }
+            foreach ($command in 'start', 'stop', 'status', 'token') { $result.Out | Should -Match "(?m)^  serve $command " }
         }
 
         It 'shows the usage for "<Words>", and changes nothing' -ForEach @(
             foreach ($help in '--help', '-h') {
-                foreach ($command in 'list', 'check', 'send', 'sent', 'backup') { @{ Words = $command, $help } }
+                foreach ($command in 'list', 'check', 'send', 'sent', 'backup', 'serve') { @{ Words = $command, $help } }
+                foreach ($command in 'start', 'stop', 'token') { @{ Words = 'serve', $command, $help } }
                 foreach ($command in 'get', 'set', 'note', 'generate', 'remove', 'reveal') { @{ Words = $command, 'made.key', $help } }
                 @{ Words = 'set', 'made.key', 'made-up-value-2', $help }
                 @{ Words = 'set', 'made.key', '--purpose', $help }
@@ -1032,6 +1328,8 @@ foreach (`$word in Get-Content -LiteralPath '$path' -Raw | ConvertFrom-Json) {
         ) {
             Save 'made.key' 'made-up-value-1' 'a purpose'
             Mock Invoke-StrongboxBackup { throw 'called' }
+            Mock New-StrongboxPageToken { throw 'called' }
+            Mock Start-Process { throw 'called' }
             $result = Invoke-Here @Words
             $result.Thrown | Should -BeNullOrEmpty
             $result.Out | Should -Match '\Astrongbox <command>'
