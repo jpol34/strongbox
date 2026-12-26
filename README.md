@@ -291,8 +291,8 @@ Add-Content -Path "$env:WINDIR\System32\drivers\etc\hosts" -Value "127.0.0.1 str
 pwsh -NoProfile -File ui/New-StrongboxCert.ps1
 ```
 
-The script makes a certificate for that one name and makes Windows trust it for your account. Then stop the page and
-start it again. Port 80 then leads to the HTTPS address.
+The script makes a certificate for that one name and makes Windows trust it for your account. If Windows asks whether to
+install the certificate, answer Yes. Then stop the page and start it again. Port 80 then leads to the HTTPS address.
 
 HTTPS has not been tried with this version of the page, and no test covers it.
 
@@ -330,6 +330,9 @@ No backup is ever deleted, so old ones still hold secrets that you removed. The 
 A fire or theft at home could take the PC and the Pi together. Now and then, copy the newest `.age` file to a place
 outside your home. It is encrypted, and it opens with the recovery key.
 
+Keep the host's address, your login name and its password beside the recovery key. A new PC has no `ssh` key that the
+host knows, so without them you cannot fetch a backup from it.
+
 Try a restore without touching the store. It asks for the recovery key:
 
 ```powershell
@@ -344,8 +347,22 @@ It says how many secrets it restored.
 
 You need the recovery key from Google Password Manager, and a backup.
 
-1. Install PowerShell 7 and Git. Set up `ssh` for the backup host, and log in once by hand, so that it no longer asks
-   anything.
+1. Install PowerShell 7 and Git. Then let this PC log in to the backup host with a key, because Strongbox never answers a
+   password question. Make a key without a passphrase, and add the line that the second command shows to
+   `~/.ssh/authorized_keys` on the host. Log in there with its password, or use its own keyboard:
+
+   ```powershell
+   ssh-keygen -t ed25519
+   Get-Content "$HOME\.ssh\id_ed25519.pub"
+   ```
+
+   Log in once by hand and confirm the host's name. After that, this must end without a question or an error:
+
+   ```powershell
+   ssh -o BatchMode=yes my-pi exit
+   ```
+
+   `my-pi` is a name from your `ssh` configuration. `login@address` works in its place, here and in step 3.
 2. Clone this repository, open PowerShell in its folder, and install Strongbox:
 
    ```powershell
@@ -360,8 +377,12 @@ You need the recovery key from Google Password Manager, and a backup.
    strongbox backup restore $file
    ```
 
-   If the host is gone too, skip the first two lines, and give `restore` the path of a backup file that you kept elsewhere.
    Until step 4 is done, commands say that there are no backup keys.
+
+   If the host is gone too, leave out its part of step 1 and the first two lines here, and give `restore` the path of a
+   backup file that you kept elsewhere. Before step 4, name a new host with `strongbox backup host <host>`. Without one,
+   `backup now` keeps a backup on this PC only and ends with an error, and `strongbox check` does not say that backups
+   are not set up.
 
 4. Make a new recovery key for this PC, back up, and check:
 
@@ -423,8 +444,9 @@ In the folder you cloned:
 pwsh -NoProfile -File Uninstall-Strongbox.ps1
 ```
 
-This stops the web page and removes the program, the command and the daily task. Your secrets and backups stay where they
-are. So do `age`, Pode, the page's certificate and its line in the hosts file.
+This stops the web page on its usual ports and removes the program, the command and the daily task. If the page runs on
+another port, stop it first with `strongbox serve stop --port N`. Your secrets and backups stay where they are. So do
+`age`, Pode, the page's certificate and its line in the hosts file.
 
 ## Tests
 
