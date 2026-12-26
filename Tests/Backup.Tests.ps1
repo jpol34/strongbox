@@ -572,6 +572,43 @@ Describe 'Importing into a store that is there' {
         Get-States | Should -Be 'a=current', 'b=may hold'
     }
 
+    It 'says may hold for a value whose file was emptied later, in either order of import, when the target <Case>' -ForEach @(
+        @{ Case = 'had one place'; Place = $null; Rest = @() }
+        @{ Case = 'has a copy at another place too'; Place = 'other:path'; Rest = 'b=current', 'b=may hold' }
+    ) {
+        $to = @{ Project = 'owner/repo'; Target = 'api' }
+        InModuleScope Strongbox -Parameters @{ T = $to; P = $Place } {
+            Save-StrongboxSent @T -Place 'host:path' -Records (Get-StrongboxRecord -Name 'a') -State sent -Replace
+            if ($P) { Save-StrongboxSent @T -Place $P -Records (Get-StrongboxRecord -Name 'b') -State sent -Replace }
+        }
+        $full = Get-Payload
+        InModuleScope Strongbox -Parameters @{ T = $to } {
+            foreach ($state in 'may-hold', 'sent') { Save-StrongboxSent @T -Place 'host:path' -Records @() -State $state -Replace }
+        }
+        $emptied = Get-Payload
+        foreach ($order in @($full, $emptied), @($emptied, $full)) {
+            Use-NewHome
+            foreach ($payload in $order) { Restore-Payload $payload }
+            $states = @(Get-States)
+            $states | Should -Contain 'a=may hold'
+            $states | Should -Not -Contain 'a=current'
+            foreach ($state in $states -notlike 'a=*') { $state | Should -BeIn $Rest }
+            $states | Should -HaveCount ($Place ? 2 : 1)
+        }
+    }
+
+    It 'has a backup give a time that no send it lacks is older than' {
+        # A send that ends while the values are read is not in the backup.
+        Mock -ModuleName Strongbox Read-StrongboxValue {
+            if (-not $script:late) { $script:late = [datetime]::UtcNow }
+            'made-up'
+        }
+        $script:late = $null
+        $payload = Get-Payload
+        $made = InModuleScope Strongbox -Parameters @{ B = $payload } { (ConvertFrom-StrongboxBackupPayload -Bytes $B).Made }
+        $made | Should -BeLessThan $script:late
+    }
+
     It 'takes the later time of an entry that both have, so that no send in between hides it' {
         # The target got value 1, then value 2, then value 1 again.
         $one = Read-Record @{ Name = 'a' }
@@ -714,7 +751,7 @@ Describe 'Importing into a store that is there' {
 Describe 'Any order of sends, backups, damage and imports' {
     BeforeAll { $script:cases = [Collections.Generic.HashSet[string]]::new() }
 
-    It 'leaves out no value that a target may hold, and calls none current that a known send replaced (seed <_>)' -ForEach (1..24 + 100, 133) {
+    It 'leaves out no value that a target may hold, and calls none current that a known send replaced (seed <_>)' -ForEach (1..24 + 100, 133, 1136) {
         Use-NewStore
         InModuleScope Strongbox -Parameters @{ Seed = $_; Cases = $script:cases } {
             $random = [Random]::new($Seed)
@@ -735,6 +772,9 @@ Describe 'Any order of sends, backups, damage and imports' {
             $log = [Collections.Generic.List[string]]::new()
             for ($step = 0; $step -lt 40; $step++) {
                 $act = ('save', 'send', 'send', 'send', 'send', 'export', 'export', 'damage', 'delete', 'lose', 'import', 'import', 'import')[$random.Next(13)]
+                # Seeds from 1000 on empty places often, and lose the home instead of damaging it: the unknown sends that a
+                # repair leaves turn nearly every entry to may-hold, whatever else the merge does.
+                if ($Seed -ge 1000 -and $act -eq 'damage') { $act = 'lose' }
                 if ($act -in 'lose', 'import' -and -not $backups.Count) { continue }
                 if ($act -in 'send', 'export' -and $damaged) { continue }
                 if ($act -in 'damage', 'delete' -and -not [IO.File]::Exists($file)) { continue }
@@ -749,12 +789,15 @@ Describe 'Any order of sends, backups, damage and imports' {
                         $replace = $random.Next(2) -eq 0
                         $ends = $random.Next(3) -gt 0
                         $records = @($names | Where-Object { $random.Next(2) } | ForEach-Object { Get-StrongboxRecord -Name $_ })
+                        if ($Seed -ge 1000 -and $random.Next(2)) { $records = @() }
                         Save-StrongboxSent @to -Place $place -Records $records -State may-hold -Replace:$replace
                         if ($ends) {
                             Save-StrongboxSent @to -Place $place -Records $records -State sent -Replace:$replace
                             $gone, $held = $held.Where({ $_.Place -eq $place -and ($replace -or $_.Name -in $records.Name) }, 'Split')
-                            # The first number of the send that replaced it. A send of no secret leaves no trace, so it has none.
-                            foreach ($item in $gone) { $item.ReplacedBy = $records ? $number + 1 : $null }
+                            # The first number of the send that replaced it.
+                            foreach ($item in $gone) { $item.ReplacedBy = $number + 1 }
+                            # A send of no secret has a number too, so that a backup can know of it.
+                            if ($replace -and -not $records) { $null = $known.Add(++$number) }
                         }
                         foreach ($record in $records) {
                             $null = $known.Add(++$number)
@@ -799,7 +842,7 @@ Describe 'Any order of sends, backups, damage and imports' {
                 }
                 foreach ($row in $rows | Where-Object State -EQ 'current') {
                     $id = (Get-StrongboxRecord -Name $row.Name).ValueId
-                    $there = $sends | Where-Object { $_.Name -eq $row.Name -and $_.Place -ceq $row.Place -and $_.ValueId -ceq $id -and -not ($_.ReplacedBy -and $known.Contains($_.ReplacedBy)) }
+                    $there = $sends | Where-Object { $known.Contains($_.Number) -and $_.Name -eq $row.Name -and $_.Place -ceq $row.Place -and $_.ValueId -ceq $id -and -not ($_.ReplacedBy -and $known.Contains($_.ReplacedBy)) }
                     if (-not $there) { throw "$($row.Name) at $($row.Place) is called current after:`n$($log -join "`n")" }
                 }
             }

@@ -864,6 +864,27 @@ foreach (`$word in Get-Content -LiteralPath '$path' -Raw | ConvertFrom-Json) {
             Assert-NoValue $json
         }
 
+        It 'shows the note of a row for unknown sends below the table, and leaves the other rows as they are' {
+            $before = (Invoke-Here sent).Out
+            InModuleScope Strongbox {
+                $since = [datetime]::new(2026, 12, 1, 12, 0, 0, [DateTimeKind]::Utc)
+                $path = Get-StrongboxSentPath -Project 'owner/repo' -Target 'pi' -StoreHome (Get-StrongboxHome)
+                Write-StrongboxSentFile -Path $path -Project 'owner/repo' -Target 'pi' -Entries @() -Unknown ([pscustomobject]@{ Since = $since; Until = $since.AddDays(1); Settled = @() })
+            }
+            $note = (Get-StrongboxSentList | Where-Object Target -EQ 'pi').Note
+            $note | Should -Not -BeNullOrEmpty
+            $time = [datetime]::new(2026, 12, 1, 12, 0, 0, [DateTimeKind]::Utc).ToLocalTime().ToString('yyyy-MM-dd HH:mm', [cultureinfo]::InvariantCulture)
+            $result = Invoke-Cli 'sent'
+            $lines = $result.Out.Trim("`n").Split("`n")
+            $lines[-1] | Should -BeExactly "Target 'pi' of 'owner/repo', at $($time): $note"
+            $squeeze = { param($Text) $Text -replace ' +', ' ' -replace ' $' }
+            $row = @($before -split '\r?\n' | Where-Object { $_ -match 'made\.key' })[0]
+            @($lines | ForEach-Object { & $squeeze $_ }) | Should -Contain (& $squeeze $row)
+            $result.Out | Should -Match 'pi +\(may hold any\) +unknown '
+            $before | Should -Not -Match 'unknown'
+            Assert-NoValue $result
+        }
+
         It 'gives an empty JSON list for an empty store' {
             $env:STRONGBOX_HOME = New-Folder
             InModuleScope Strongbox { Initialize-StrongboxStore }

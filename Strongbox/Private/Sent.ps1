@@ -216,12 +216,15 @@ function Merge-StrongboxSentEntry {
         One that both have takes the later time, because that comparison relies on it. When the backup's is the later
         and says may-hold, so does the result.
         A sent entry of this home becomes may-hold when a send that only the backup knows of may have replaced it. That is
-        so when the backup says may-hold for the same send, when it has a later entry at that place and does not list this
-        one as sent, and when it has unknown sends, the last of them at -UnknownUntil, no earlier than this entry.
+        so when the backup says may-hold for the same send, and when it has unknown sends, the last of them at
+        -UnknownUntil, no earlier than this entry. It is also so when the backup does not list this entry as sent and was
+        -Made no earlier than it, or has a later entry at that place. A send that emptied a place leaves no entry there, so
+        only -Made can show it. A clock set back can make -Made too early, and then only the later entry shows the send.
     #>
     param(
         [Parameter(Mandatory)][AllowEmptyCollection()][object[]] $Mine,
         [Parameter(Mandatory)][AllowEmptyCollection()][object[]] $Theirs,
+        [Parameter(Mandatory)][datetime] $Made,
         [AllowNull()][object] $UnknownUntil
     )
     $entries = [Collections.Generic.List[object]]::new()
@@ -257,7 +260,8 @@ function Merge-StrongboxSentEntry {
     }
     foreach ($key in $byKey.Keys) {
         $entry = $byKey[$key]
-        $isReplaced = -not $confirmed.Contains($key) -and $lastAt.ContainsKey($entry.Place) -and $lastAt[$entry.Place] -gt $entry.Time
+        $hasLater = $lastAt.ContainsKey($entry.Place) -and $lastAt[$entry.Place] -gt $entry.Time
+        $isReplaced = -not $confirmed.Contains($key) -and ($Made -ge $entry.Time -or $hasLater)
         if ($isReplaced -or ($UnknownUntil -and $UnknownUntil -ge $entry.Time)) { $entry.State = 'may-hold' }
     }
     $entries
@@ -296,13 +300,14 @@ function Restore-StrongboxSent {
         backup's record is written as it is. A healthy one is merged with it, and written only when that changes it.
         A damaged one is set aside as .damaged. It may have known of sends that the backup does not, so the backup's
         entries then say may-hold, and the record says that sends after -KnownUntil, where the backup's knowledge ends,
-        are unknown.
+        are unknown. -Made is when the backup was made.
     #>
     param(
         [Parameter(Mandatory)][object] $Sent,
         [Parameter(Mandatory)][AllowNull()][object] $Current,
         [Parameter(Mandatory)][datetime] $KnownUntil,
-        [Parameter(Mandatory)][string] $StoreHome
+        [Parameter(Mandatory)][string] $StoreHome,
+        [Parameter(Mandatory)][datetime] $Made
     )
     $ErrorActionPreference = 'Stop'
     $path = Get-StrongboxSentPath -Project $Sent.Project -Target $Sent.Target -StoreHome $StoreHome
@@ -316,7 +321,7 @@ function Restore-StrongboxSent {
         $new = @{
             Project = $Current.Project
             Target  = $Current.Target
-            Entries = @(Merge-StrongboxSentEntry -Mine $Current.Entries -Theirs $Sent.Entries -UnknownUntil $Sent.Unknown.Until)
+            Entries = @(Merge-StrongboxSentEntry -Mine $Current.Entries -Theirs $Sent.Entries -Made $Made -UnknownUntil $Sent.Unknown.Until)
             Unknown = Merge-StrongboxSentUnknown -Mine $Current.Unknown -Theirs $Sent.Unknown
         }
         $before, $after = foreach ($item in $old, $new) { ConvertTo-StrongboxSentItem @item | ConvertTo-Json -Depth 6 }

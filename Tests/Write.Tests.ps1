@@ -621,7 +621,7 @@ Describe 'Sent copies that a write puts out of date' {
                     $backup = Get-StrongboxSentRecord | Where-Object Target -EQ $T
                     [IO.File]::WriteAllText((Get-StrongboxSentPath -Project 'owner/repo' -Target $T -StoreHome (Get-StrongboxHome)), '{')
                     $current = Get-StrongboxSentRecord | Where-Object Target -EQ $T
-                    Restore-StrongboxSent $backup $current $made (Get-StrongboxHome)
+                    Restore-StrongboxSent $backup $current $made (Get-StrongboxHome) $made
                 }
             }
             function Send-Whole([string] $Name, [string] $Target, [string] $Place) {
