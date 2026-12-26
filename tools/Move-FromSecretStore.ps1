@@ -15,7 +15,8 @@
     vault without that secret, and would write it at its next save.
 .PARAMETER Reverse
     Writes every secret that is new or changed in the store back into the frozen vault, and makes it writable again.
-    Under the same restart rule. Removes nothing from the vault.
+    Under the same restart rule, and only when the file is still read-only or an earlier -Reverse was cut off. Removes
+    nothing from the vault, and first copies its file into the Strongbox home folder.
 .PARAMETER ManifestPath
     The 1.0.0 manifest, which holds the purposes. The move and -Reverse need it.
 .PARAMETER StoreFile
@@ -166,6 +167,7 @@ function Compare-Store([object[]] $Old, $New) {
 
     $wrong = $result.Different.Count + $result.OnlyOld.Count + $result.OnlyNew.Count + $result.Unusable.Count
     Write-Host "Old vault: $($Old.Count) secrets. New store: $($New.Records.Count + $New.Unusable.Count) secrets. Matches: $matching. Mismatches: $wrong."
+    if ($Old.Count -eq 0) { Write-Host "The vault '$VaultName' lists no secret." }
     foreach ($entry in $Old) { if ($entry.Problem) { Write-Host "In the old vault, '$($entry.Name)' cannot be used: $($entry.Problem)." } }
     foreach ($name in $result.Different) { Write-Host "Value differs: $name" }
     foreach ($name in $result.OnlyOld) { Write-Host "Only in the old vault: $name" }
@@ -175,7 +177,7 @@ function Compare-Store([object[]] $Old, $New) {
     $ending = New-NameMap
     foreach ($item in @($New.Records.Values) + $Old) { if ("$($item.Value)" -match '[\r\n]\z') { $ending[$item.Name.ToLowerInvariant()] = $item.Name } }
     foreach ($name in $ending.Values) { Write-Host "Note: the value ends in a line break: $name" }
-    $result | Add-Member -PassThru IsEqual ($wrong -eq 0)
+    $result | Add-Member -PassThru IsEqual ($wrong -eq 0 -and $Old.Count -gt 0)
 }
 
 function Invoke-Move {
@@ -187,6 +189,8 @@ function Invoke-Move {
     $inVault = New-NameMap
     foreach ($entry in $old) { $inVault[$entry.Key] = $entry }
     $problems = @(
+        # SecretStore makes an empty vault, without an error, when its file is gone.
+        if ($old.Count -eq 0) { "The vault '$VaultName' lists no secret." }
         foreach ($entry in $old) { if ($entry.Problem) { "'$($entry.Name)': $($entry.Problem)." } }
         foreach ($key in $manifest.Kept.Keys) { if (-not $inVault.ContainsKey($key)) { "'$($manifest.Kept[$key].Name)': the manifest keeps it, and the vault has no value for it." } }
     )
@@ -214,24 +218,33 @@ function Invoke-Move {
     (Compare-Store $old (Read-NewStore)).IsEqual
 }
 
-function Read-FreezeTime {
-    # Returns nothing when freeze.json is absent or holds no time.
+function Read-FreezeNote {
+    # FrozenAt is null when freeze.json is absent or holds no time. ReverseBegun says that a -Reverse has made the file
+    # writable, or was about to, and did not end.
     $note = $null
-    try { $note = & $module { Read-StrongboxNoteFile -Path $args[0] -Fields 'frozenAt' } $freezePath }
+    try { $note = & $module { Read-StrongboxNoteFile -Path $args[0] -Fields 'frozenAt', 'reverseBegun' } $freezePath }
     catch { if ($_.FullyQualifiedErrorId -notlike 'StrongboxFileDamaged*') { throw } }
     $time = [datetime]::MinValue
-    if ([datetime]::TryParseExact("$($note.frozenAt)", 'o', [cultureinfo]::InvariantCulture, 'RoundtripKind', [ref] $time)) { $time.ToUniversalTime() }
+    $hasTime = [datetime]::TryParseExact("$($note.frozenAt)", 'o', [cultureinfo]::InvariantCulture, 'RoundtripKind', [ref] $time)
+    [pscustomobject]@{ FrozenAt = $hasTime ? $time.ToUniversalTime() : $null; ReverseBegun = [bool] $note.reverseBegun }
 }
 
-function Get-ThawRefusal {
-    # Returns why the file must stay frozen, or nothing.
-    $frozen = Read-FreezeTime
-    if (-not $frozen) { return "Refused: '$freezePath' does not say when the old vault was frozen." }
+function Write-FreezeNote([datetime] $FrozenAt, [switch] $ReverseBegun) {
+    $note = [ordered]@{ frozenAt = $FrozenAt.ToString('o', [cultureinfo]::InvariantCulture) }
+    if ($ReverseBegun) { $note.reverseBegun = [datetime]::UtcNow.ToString('o', [cultureinfo]::InvariantCulture) }
+    & $module { Write-StrongboxFile -Path $args[0] -Bytes $script:StrongboxUtf8.GetBytes($args[1]) } $freezePath ($note | ConvertTo-Json)
+}
+
+function Get-ThawRefusal($Note) {
+    # Returns why the file must stay as it is, or nothing.
+    if (-not $Note.FrozenAt) { return "Refused: '$freezePath' does not say when the old vault was frozen." }
     $started = $script:PSBoundParameters.ContainsKey('WindowsStarted') ? $WindowsStarted : (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
-    if ($started.ToUniversalTime() -le $frozen) {
-        "Refused: Windows has not restarted since the old vault was frozen at $($frozen.ToString('u')). Choose Restart in Windows, since Shut down may not count."
+    if ($started.ToUniversalTime() -le $Note.FrozenAt) {
+        "Refused: Windows has not restarted since the old vault was frozen at $($Note.FrozenAt.ToString('u')). Choose Restart in Windows, since Shut down may not count."
     }
 }
+
+function Test-StoreFileFrozen { [IO.File]::GetAttributes($StoreFile).HasFlag([IO.FileAttributes]::ReadOnly) }
 
 function Set-StoreFileFrozen([bool] $Frozen) {
     $attributes = [IO.File]::GetAttributes($StoreFile)
@@ -242,40 +255,57 @@ function Set-StoreFileFrozen([bool] $Frozen) {
 }
 
 function Invoke-Freeze {
-    $isFrozen = [IO.File]::GetAttributes($StoreFile).HasFlag([IO.FileAttributes]::ReadOnly)
-    if (-not $isFrozen -or -not (Read-FreezeTime)) {
+    if (-not (Test-StoreFileFrozen) -or -not (Read-FreezeNote).FrozenAt) {
         $null = [IO.Directory]::CreateDirectory($storeHome)
-        & $module {
-            $json = [ordered]@{ frozenAt = Get-StrongboxNow } | ConvertTo-Json
-            Write-StrongboxFile -Path $args[0] -Bytes $script:StrongboxUtf8.GetBytes($json)
-        } $freezePath
+        Write-FreezeNote ([datetime]::UtcNow)
     }
     Set-StoreFileFrozen $true
     $refused = $false
     try { [IO.File]::Open($StoreFile, 'Open', 'Write', 'ReadWrite').Dispose() }
     catch { $refused = $_.Exception.GetBaseException() -is [UnauthorizedAccessException] }
     if (-not $refused) { throw (New-MoveError "'$StoreFile' is not frozen: Windows does not refuse to open it for writing.") }
-    Write-Host "Frozen since $((Read-FreezeTime).ToString('u'))."
+    Write-Host "Frozen since $((Read-FreezeNote).FrozenAt.ToString('u'))."
     $true
 }
 
 function Invoke-Unfreeze {
-    $refusal = Get-ThawRefusal
+    $refusal = Get-ThawRefusal (Read-FreezeNote)
     if ($refusal) { throw (New-MoveError $refusal) }
-    Set-StoreFileFrozen $false
-    [IO.File]::Delete($freezePath)
+    $wasFrozen = Test-StoreFileFrozen
+    $done = $false
+    try {
+        Set-StoreFileFrozen $false
+        [IO.File]::Delete($freezePath)
+        $done = $true
+    } finally {
+        # A file that was writable already may hold newer values. Frozen, it would look untouched to -Reverse.
+        if (-not $done -and $wasFrozen) { Set-StoreFileFrozen $true }
+    }
     Write-Host 'The old vault can be written again.'
     $true
 }
 
-function Write-OldVault($Record, $Entry) {
-    # Notes that only 1.0.0 knows, such as rotation days, stay.
-    $metadata = $Entry ? $Entry.Metadata.Clone() : @{}
-    $metadata.Remove('Owner')
+function New-OldWrite($Record, $Entry) {
+    # Returns what to write for a record. Problems names the notes that SecretStore would refuse.
+    $metadata = @{ LastRotated = $Record.Changed.ToString('o', [cultureinfo]::InvariantCulture) }
     if ($Record.Owner) { $metadata.Owner = $Record.Owner }
-    $metadata.LastRotated = $Record.Changed.ToString('o', [cultureinfo]::InvariantCulture)
-    try { Set-Secret -Name $Record.Name -Secret $Record.Value -Vault $VaultName -Metadata $metadata -ErrorAction Stop }
-    catch { throw (New-MoveError "'$($Record.Name)' could not be written to the old vault ($($_.FullyQualifiedErrorId)). The vault is frozen again. Run this once more.") }
+    $problems = @(
+        # Notes that only 1.0.0 knows, such as rotation days, stay.
+        foreach ($key in $Entry ? @($Entry.Metadata.Keys) : @()) {
+            if ($key -in 'Owner', 'LastRotated') { continue }
+            $value = $Entry.Metadata[$key]
+            # SecretStore takes a whole number only as int, and hands it out as long.
+            if ($value -is [long] -and $value -ge [int]::MinValue -and $value -le [int]::MaxValue) { $value = [int] $value }
+            if ($value -is [string] -or $value -is [int] -or $value -is [datetime]) { $metadata[$key] = $value }
+            else { "'$($Record.Name)': the old vault would refuse its note '$key', which is not text, a date or a whole number that fits an int." }
+        }
+    )
+    [pscustomobject]@{ Name = $Record.Name; Value = $Record.Value; Metadata = $metadata; Problems = $problems }
+}
+
+function Write-OldVault($Write) {
+    try { Set-Secret -Name $Write.Name -Secret $Write.Value -Vault $VaultName -Metadata $Write.Metadata -ErrorAction Stop }
+    catch { throw (New-MoveError "'$($Write.Name)' could not be written to the old vault ($($_.FullyQualifiedErrorId)). The vault is frozen again. Run this once more.") }
 }
 
 function Invoke-Reverse {
@@ -285,8 +315,18 @@ function Invoke-Reverse {
         foreach ($name in $new.Unusable) { Write-Host "Cannot be read in the new store: $name" }
         throw (New-MoveError 'Nothing was written to the old vault. Restore these records from a backup, or remove them.')
     }
+    $note = Read-FreezeNote
+    # One copy for each freeze, so that a repeated run keeps the one from before the first write.
+    $copy = $note.FrozenAt ? [IO.Path]::Combine($storeHome, "storefile-$($note.FrozenAt.ToString('yyyyMMdd-HHmmssfffffff', [cultureinfo]::InvariantCulture))") : $null
+    $hasCopy = $copy -and [IO.File]::Exists($copy)
+    $copyLine = "The old vault's file as it was before the first write: $copy"
+    # Said before the vault is read, because a run that was cut off may have left a file that cannot be read.
+    if ($hasCopy) { Write-Host $copyLine }
     $old = @(Read-OldVault)
-    $refusal = Get-ThawRefusal
+    $refusal = Get-ThawRefusal $note
+    if (-not $refusal -and -not $note.ReverseBegun -and -not (Test-StoreFileFrozen)) {
+        $refusal = "Refused: '$StoreFile' is not read-only, so the old vault may hold values that are newer than the freeze."
+    }
     if ($refusal) {
         $null = Compare-Store $old $new
         throw (New-MoveError "$refusal Nothing was written to the old vault.")
@@ -294,24 +334,43 @@ function Invoke-Reverse {
 
     $inVault = New-NameMap
     foreach ($entry in $old) { $inVault[$entry.Key] = $entry }
-    $done = $false
-    try {
-        Set-StoreFileFrozen $false
-        $written = 0
+    $writes = @(
         foreach ($key in $new.Records.Keys) {
             $entry = $inVault[$key]
             if ($entry -and -not $entry.Problem -and (Test-SameText $entry.Value $new.Records[$key].Value)) { continue }
-            Write-OldVault $new.Records[$key] $entry
-            $written++
+            New-OldWrite $new.Records[$key] $entry
         }
-        Write-Host "Written to the old vault: $written."
+    )
+    $problems = @(foreach ($write in $writes) { $write.Problems })
+    if ($problems) {
+        foreach ($line in $problems) { Write-Host $line }
+        throw (New-MoveError "Nothing was written to the old vault, because of the $($problems.Count) listed above.")
+    }
+
+    if (-not $hasCopy) {
+        # SecretStore overwrites its file in place, so a write that is cut off can leave it unreadable.
+        & $module { Write-StrongboxFile -Path $args[1] -Bytes (Read-StrongboxFile -Path $args[0]) } $StoreFile $copy
+        Write-Host $copyLine
+    }
+    $done = $false
+    try {
+        Write-FreezeNote $note.FrozenAt -ReverseBegun
+        Set-StoreFileFrozen $false
+        foreach ($write in $writes) { Write-OldVault $write }
+        Write-Host "Written to the old vault: $($writes.Count)."
         $old = @(Read-OldVault)
         $result = Compare-Store $old $new
         if ($result.Different -or $result.OnlyNew) { throw (New-MoveError 'The old vault does not hold what the new store holds. It is frozen again.') }
         [IO.File]::Delete($freezePath)
         $done = $true
         foreach ($entry in $old) { $inVault[$entry.Key] = $entry }
-    } finally { if (-not $done) { Set-StoreFileFrozen $true } }
+    } finally {
+        if (-not $done) {
+            Set-StoreFileFrozen $true
+            # Without the mark, a file that is made writable from here on is refused. A failure here must not hide the first one.
+            try { Write-FreezeNote $note.FrozenAt } catch { }
+        }
+    }
 
     foreach ($record in $new.Records.Values) {
         $key = $record.Name.ToLowerInvariant()

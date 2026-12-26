@@ -11,7 +11,9 @@ BeforeAll {
     # Every run of the tool is a process of its own that starts with this. It takes away PowerShell's way to the real
     # vault modules before anything else happens, and then puts a vault in one JSON file in their place.
     # Each entry of that file is name, kind (text, secure, half, bytes), value and metadata.
-    # It refuses a write to a read-only file as SecretStore does: with an error that does not end the script.
+    # It refuses a write to a read-only file as SecretStore does: with an error that does not end the script. It refuses
+    # the same kinds of notes, and hands notes out as SecretStore does: whole numbers as long, texts that look like a date
+    # as a date.
     $script:driver = Join-Path $TestDrive 'driver.ps1'
     [IO.File]::WriteAllText($script:driver, @'
 param([string] $Tool, [string] $Settings)
@@ -30,7 +32,8 @@ function global:Get-SecretInfo {
     foreach ($entry in Read-StandIn $Vault) {
         if ($entry.name -notlike $Name) { continue }
         $metadata = [Collections.Generic.Dictionary[string, object]]::new()
-        foreach ($key in $entry.metadata.Keys) { $metadata[$key] = $entry.metadata[$key] }
+        $notes = ConvertTo-Json -InputObject $entry.metadata -Depth 5 | ConvertFrom-Json -AsHashtable
+        foreach ($key in $notes.Keys) { $metadata[$key] = $notes[$key] }
         [pscustomobject]@{ Name = $entry.name; VaultName = $Vault; Metadata = [Collections.ObjectModel.ReadOnlyDictionary[string, object]]::new($metadata) }
     }
 }
@@ -48,6 +51,12 @@ function global:Set-Secret {
     $entries = [Collections.Generic.List[object]]@(Read-StandIn $Vault)
     $old = $entries.Where({ $_.name -eq $Name })[0]
     if ($Name -eq $StandIn.failOn) { Write-Error "Set-Secret error in vault: $Secret" -ErrorId StandInFailed; return }
+    foreach ($note in $Metadata.Values) {
+        if ($note -isnot [string] -and $note -isnot [int] -and $note -isnot [datetime]) {
+            Write-Error 'Microsoft.PowerShell.SecretStore accepts secret metadata only of types: string, int, DateTime' -ErrorId SecretStoreSetSecretFailed
+            return
+        }
+    }
     if ($old) { $null = $entries.Remove($old) }
     $entries.Add([ordered]@{ name = $Name; kind = 'text'; value = $Secret; metadata = $Metadata })
     try { [IO.File]::WriteAllText($StandIn.file, (ConvertTo-Json -InputObject $entries -Depth 5)) }
@@ -135,6 +144,8 @@ exit $LASTEXITCODE
     function Get-WriteCount { [IO.File]::Exists("$script:vaultFile.writes") ? [IO.File]::ReadAllLines("$script:vaultFile.writes").Count : 0 }
     function Test-ReadOnly { [IO.File]::GetAttributes($script:vaultFile).HasFlag([IO.FileAttributes]::ReadOnly) }
     function Get-FreezeTime { ([IO.File]::ReadAllText($script:freeze) | ConvertFrom-Json -DateKind String).frozenAt }
+    function Get-Mark { ([IO.File]::ReadAllText($script:freeze) | ConvertFrom-Json -DateKind String).reverseBegun }
+    function Get-Copy { @(Get-ChildItem -LiteralPath $env:STRONGBOX_HOME -File -Filter 'storefile-*') }
     function Get-LaterStart { [datetime]::UtcNow.AddMinutes(1).ToString('o') }
     function Assert-NoNameLogged {
         if (-not [IO.File]::Exists($script:log)) { return }
@@ -291,6 +302,18 @@ Describe 'The move' {
         Get-Print $script:store | Should -Be ''
     }
 
+    It 'fails on a vault that lists nothing, and so does the comparison' {
+        Use-NewCase
+        Set-Vault @()
+        InModuleScope Strongbox { Initialize-StrongboxStore }
+        foreach ($mode in @{}, @{ CompareOnly = $true }) {
+            $result = Invoke-Tool $mode
+            Assert-Code $result 1
+            $result.Text | Should -Match "vault 'Strongbox' lists no secret"
+        }
+        Get-Print $script:store | Should -Be ''
+    }
+
     It 'stops when there is no such vault' {
         Use-NewCase
         Set-Vault @(New-Entry 'good' 'made-up-good')
@@ -415,6 +438,16 @@ Describe 'Freezing' {
         }
     }
 
+    It 'leaves the file <Case> when the note cannot be deleted' -ForEach @(@{ Case = 'frozen'; Frozen = $true }, @{ Case = 'writable'; Frozen = $false }) {
+        # A file that was writable already stays so: frozen, it would look untouched to -Reverse.
+        Assert-Code (Invoke-Tool @{ Freeze = $true }) 0
+        if (-not $Frozen) { [IO.File]::SetAttributes($script:vaultFile, 'Normal') }
+        $reader = [IO.File]::Open($script:freeze, 'Open', 'Read', 'Read')
+        try { Assert-Code (Invoke-Tool @{ Unfreeze = $true; WindowsStarted = Get-LaterStart }) 1 } finally { $reader.Dispose() }
+        Test-ReadOnly | Should -Be $Frozen
+        $script:freeze | Should -Exist
+    }
+
     It 'asks Windows when it started, when it is not told' {
         Assert-Code (Invoke-Tool @{ Freeze = $true }) 0
         [IO.File]::WriteAllText($script:freeze, '{"frozenAt":"2001-01-01T00:00:00.0000000Z"}')
@@ -453,6 +486,14 @@ Describe 'The way back' {
         Save @{ Name = 'tools.Added'; Value = 'made-up-added'; Owner = 'tools' }
         Remove 'removed'
         $script:back = @{ Reverse = $true; WindowsStarted = Get-LaterStart }
+        function Add-Note([string] $Name, [hashtable] $Notes) {
+            [IO.File]::SetAttributes($script:vaultFile, 'Normal')
+            $vault = Get-Vault
+            foreach ($key in $Notes.Keys) { $vault[$Name].metadata[$key] = $Notes[$key] }
+            Set-Vault @($vault.Values)
+            [IO.File]::SetAttributes($script:vaultFile, 'ReadOnly')
+            $script:print = (Get-FileHash $script:vaultFile).Hash
+        }
     }
 
     It 'brings new and changed secrets back, and names what is left to do' {
@@ -478,6 +519,61 @@ Describe 'The way back' {
         Test-ReadOnly | Should -BeFalse
         $script:freeze | Should -Not -Exist
         @([IO.File]::ReadAllLines($script:log)) | Should -HaveCount 2 -Because 'the move and the way back each leave one line'
+    }
+
+    It 'gives text, whole numbers and dates back, and leaves the notes of other secrets alone' {
+        Add-Note 'changed' @{ Contact = 'someone'; Blank = ''; Least = [int]::MinValue; Checked = '2026-03-04T05:06:07Z' }
+        Add-Note 'same' @{ Odd = 1.5 }
+        Assert-Code (Invoke-Tool $script:back) 0
+        $notes = (Get-Vault)['changed'].metadata
+        $notes.Contact | Should -BeExactly 'someone'
+        $notes.Blank | Should -BeExactly ''
+        $notes.Least | Should -Be ([int]::MinValue)
+        $notes.RotationDays | Should -Be 90
+        $notes.Checked | Should -BeExactly '2026-03-04T05:06:07Z'
+        (Get-Vault)['same'].metadata.Odd | Should -Be 1.5
+    }
+
+    It 'writes nothing when a note to give back is <Case>, and names it' -ForEach @(
+        @{ Case = 'a fraction'; Note = 1.5 }
+        @{ Case = 'a number too large'; Note = 3000000000 }
+        @{ Case = 'true'; Note = $true }
+        @{ Case = 'null'; Note = $null }
+        @{ Case = 'a list'; Note = @(1, 2) }
+    ) {
+        Add-Note 'changed' @{ Odd = $Note }
+        $result = Invoke-Tool $script:back
+        Assert-Code $result 1
+        $result.Text | Should -Match "'changed'.*'Odd'"
+        (Get-FileHash $script:vaultFile).Hash | Should -Be $script:print
+        Get-WriteCount | Should -Be 0
+        Test-ReadOnly | Should -BeTrue
+        Get-Mark | Should -BeNullOrEmpty
+    }
+
+    It 'writes nothing to a file that was opened for writing since the freeze, and names each difference' {
+        [IO.File]::SetAttributes($script:vaultFile, 'Normal')
+        $result = Invoke-Tool $script:back
+        Assert-Code $result 1
+        foreach ($said in 'Value differs: changed', 'Only in the new store: tools\.Added', 'Only in the old vault: removed', 'not read-only') { $result.Text | Should -Match $said }
+        (Get-FileHash $script:vaultFile).Hash | Should -Be $script:print
+        Get-WriteCount | Should -Be 0
+        $script:freeze | Should -Exist
+        Get-Mark | Should -BeNullOrEmpty
+    }
+
+    It 'names the first copy when a killed run left a file that cannot be read' {
+        (Invoke-Tool $script:back @{ killAfter = 1 }).Code | Should -Not -Be 0
+        [IO.File]::WriteAllText($script:vaultFile, '[{"na')
+        $result = Invoke-Tool $script:back
+        Assert-Code $result 1
+        $copy = Get-Copy
+        $copy | Should -HaveCount 1
+        (Get-FileHash $copy[0].FullName).Hash | Should -Be $script:print
+        $result.Text | Should -Match ([regex]::Escape($copy[0].FullName))
+
+        [IO.File]::Copy($copy[0].FullName, $script:vaultFile, $true)
+        Assert-Code (Invoke-Tool $script:back) 0
     }
 
     It 'counts a retired manifest row as none' {
@@ -508,7 +604,14 @@ Describe 'The way back' {
         (Invoke-Tool $script:back @{ killAfter = 5 }).Code | Should -Not -Be 0
         Get-WriteCount | Should -Be 5
         $script:freeze | Should -Exist
-        Assert-Code (Invoke-Tool $script:back) 0
+        Get-Mark | Should -Not -BeNullOrEmpty
+        Test-ReadOnly | Should -BeFalse
+        $second = Invoke-Tool $script:back
+        Assert-Code $second 0
+        $copy = Get-Copy
+        $copy | Should -HaveCount 1
+        (Get-FileHash $copy[0].FullName).Hash | Should -Be $script:print -Because 'the copy is from before the first write'
+        $second.Text | Should -Match ([regex]::Escape($copy[0].FullName))
         Get-WriteCount | Should -Be 10
         $vault = Get-Vault
         foreach ($name in (Get-NewRecord).Keys) { $vault[$name].value | Should -BeExactly (Get-NewValue $name) }
@@ -540,7 +643,21 @@ Describe 'The way back' {
         $result.Text | Should -Match 'tools\.Added.*StandInFailed'
         Test-ReadOnly | Should -BeTrue
         $script:freeze | Should -Exist
+        Get-Mark | Should -BeNullOrEmpty -Because 'a file made writable from here on is no longer known to be the older one'
+        $copy = Get-Copy
+        $result.Text | Should -Match ([regex]::Escape($copy[0].FullName))
         Assert-Code (Invoke-Tool $script:back) 0
+        Get-Copy | Should -HaveCount 1
+        (Get-FileHash $copy[0].FullName).Hash | Should -Be $script:print
+    }
+
+    It 'leaves the file as it is when it cannot be copied first' {
+        $time = [datetime]::ParseExact((Get-FreezeTime), 'o', [cultureinfo]::InvariantCulture, 'RoundtripKind')
+        $null = New-Item -ItemType Directory -Path (Join-Path $env:STRONGBOX_HOME "storefile-$($time.ToString('yyyyMMdd-HHmmssfffffff', [cultureinfo]::InvariantCulture))")
+        Assert-Code (Invoke-Tool $script:back) 1
+        (Get-FileHash $script:vaultFile).Hash | Should -Be $script:print
+        Test-ReadOnly | Should -BeTrue
+        Get-Mark | Should -BeNullOrEmpty
     }
 
     It 'leaves a store of the same content alone, and thaws the file' {
