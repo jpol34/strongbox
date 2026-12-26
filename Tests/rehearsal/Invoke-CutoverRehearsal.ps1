@@ -387,6 +387,13 @@ exit $LASTEXITCODE
     Assert ($run.Text -match 'Value differs: tools\.RehearsalPlain' -and $run.Text -match 'Mismatches: 1\.') 'The comparison did not name just the changed secret.'
     Stop-Started
     [IO.Directory]::Delete((Join-Path $storeHome 'store'), $true)
+    # A refused generate in 1.0.0 leaves its name in the manifest. The move names each, and moves nothing until they are gone.
+    $refused = 'tools.RehearsalRefused', 'tools.RehearsalGenerated'
+    $run = Invoke-Tool 'Move with the names of refused generates' '-ManifestPath $in.manifest' 1
+    foreach ($name in $refused) { Assert $run.Text.Contains("'$name': the manifest keeps it, and the vault has no value for it.") "The move did not name $name." }
+    Assert ($run.Text -match 'Nothing was moved, because of the 2 listed above') 'The move named something else too, or moved something.'
+    $rows = @(Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json | Where-Object newName -NotIn $refused)
+    ConvertTo-Json -InputObject $rows -Depth 4 | Set-Content -LiteralPath $manifest -Encoding utf8
     $null = Invoke-Tool 'Move once more' '-ManifestPath $in.manifest'
     $run = Invoke-Tool 'CompareOnly in a new process' '-CompareOnly'
     Assert ($run.Text -match 'Mismatches: 0\.') 'The last move does not match the old vault.'
