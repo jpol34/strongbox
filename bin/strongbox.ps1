@@ -1,504 +1,459 @@
 #Requires -Version 7.0
-<#
-.SYNOPSIS
-    Strongbox CLI - a subcommand wrapper over the Strongbox PowerShell module's functions.
-.DESCRIPTION
-    Pure presentation layer: every subcommand here is a thin call into an already-tested module
-    function (Strongbox\Public\*.ps1) - no new vault/manifest logic lives in this file.
-#>
-param(
-    [Parameter(Position = 0)] [string] $Command,
-    [Parameter(Position = 1, ValueFromRemainingArguments)] [string[]] $Rest = @()
-)
+# The command line of Strongbox. It holds no store logic: every command calls the module that lies beside it.
+# There is no param block, because PowerShell would then take '--' and words such as '-v' for itself.
 $ErrorActionPreference = 'Stop'
 
-function Test-InteractiveTerminal {
-    -not ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected)
+$usage = [ordered]@{
+    list     = 'strongbox list [--json]'
+    check    = 'strongbox check'
+    get      = 'strongbox get <name> [--real]'
+    set      = 'strongbox set <name> [<value>|-|--from-clipboard [--real]] [--purpose X] [--owner X] [--scope project [--project owner/repo]]'
+    note     = 'strongbox note <name> [--purpose X] [--owner X]'
+    generate = 'strongbox generate <name> [--length N] [--purpose X] [--owner X] [--force]'
+    remove   = 'strongbox remove <name> [--force]'
+    reveal   = 'strongbox reveal <name> [--stdout] [--real]'
+    run      = 'strongbox run [--target X] [--] <command> [<arguments>]'
+    send     = 'strongbox send <target>'
+    sent     = 'strongbox sent [--json]'
+    backup   = 'strongbox backup now|daily|status|fetch, host <host> [<folder>], restore <file> [--into <folder>] [--force], or key [--replace]'
 }
-
-# get/reveal --stdout are documented as piping-safe ("Print a secret's value to stdout, for
-# scripting/piping"), which only holds if stdout carries nothing but the secret. In a
-# non-interactive session (no real console - SSH, a shell script), PowerShell's warning stream
-# writes ANSI-colored text directly onto stdout instead of staying separate from it, so any
-# warning anywhere in this script's execution would corrupt a piped capture. A human at a real
-# interactive prompt still sees warnings normally.
-if (-not (Test-InteractiveTerminal)) {
-    $WarningPreference = 'SilentlyContinue'
-}
-
-try {
-    Import-Module Strongbox -ErrorAction Stop
-} catch {
-    Import-Module (Join-Path $PSScriptRoot '..' 'Strongbox' 'Strongbox.psd1') -ErrorAction Stop
-}
-. (Join-Path $PSScriptRoot '..' 'Get-StrongboxListeningProcess.ps1')
 
 function Show-Usage {
     @'
-strongbox <command> [args]
+strongbox <command> [<arguments>]
 
-  list [--json]                    List every tracked secret (name/owner/purpose/rotation)
-  check                            Drift check: manifest vs. vault
+Using secrets
+  run [--target X] [--] <command>  Run a program with the secrets of this repo's strongbox.json in its environment,
+                                   and mask them in its output. --target gives it those of one target only.
+                                   In PowerShell, a '--' that belongs to the program needs another one before it:
+                                   strongbox run -- npm test -- --watch
+  send <target>                    Send a target of strongbox.json the secrets it lists
+  sent [--json]                    List what each target received, and whether that is still current
 
-  get <name> [--real]               Print a secret's value to stdout (for scripting/piping)
-  set <name> [<value>|-|--from-clipboard] [--rotation-days N] [--owner X]
-             [--scope project [--project X]]
-                                    Write a secret. Omit <value> for a masked interactive prompt
-                                    (no echo); pass '-' to read the value from stdin, for
-                                    scripts; --from-clipboard reads it off the OS clipboard and
-                                    clears the clipboard afterward (gated the same way get/reveal
-                                    are below - clipboard content is ambient, not something an
-                                    automated caller should silently grab). --scope project
-                                    writes a project-scoped secret that shadows any global one of
-                                    the same name while inside that project; --project defaults
-                                    to the current repo when not given
-  generate <name> [--length N] [--rotation-days N] [--owner X] [--force]
-                                    Store a new random password without printing it (24
-                                    characters by default). Refuses to replace an existing
-                                    secret unless --force; use 'reveal' to copy it
-  remove <name> [--force]           Delete a secret (prompts for confirmation unless --force)
-  reveal <name> [--stdout] [--real] Copy a secret to the clipboard (auto-clears after 30s);
-                                    --stdout prints it instead, for cases where you truly need
-                                    that (accepts the same exposure tradeoff -reveal in the web
-                                    UI/browser copy button already accepts)
+The store
+  list [--json]                    List every secret with its notes. Shows no values
+  check                            Check that every secret opens, that this repo's are there, and that backups are made
+  set <name> [<value>|-]           Store a secret. Without a value it asks for one and hides what you type;
+                                   '-' reads the value from stdin
+      --from-clipboard             Take the value from the clipboard, and clear the clipboard afterwards
+      --purpose X, --owner X       Notes, kept beside the value. Empty text clears one
+      --scope project              Store it for one project, where it hides a global secret of the same name
+      --project owner/repo         That project. Without it, the current folder's repo
+  note <name> [--purpose X] [--owner X]
+                                   Change the notes, and leave the value alone
+  generate <name> [--length N] [--purpose X] [--owner X] [--force]
+                                   Store a new random password without showing it: 24 characters, or 12 to 128 with
+                                   --length. --force replaces an existing secret
+  remove <name> [--force]          Remove a secret. At a terminal it asks first, unless --force is given
 
-  'get'/'reveal'/'set --from-clipboard' refuse to touch anything but tools.StrongboxSelfTest (a
-  permanent, harmless sandbox value - always fine to touch) when run non-interactively (no real
-  terminal attached - e.g. from a script or an AI agent's tool calls) unless you pass --real. A
-  human typing at a real interactive prompt never sees this gate.
+Showing a secret
+  get <name> [--real]              Print a value
+  reveal <name> [--stdout] [--real]
+                                   Copy a value to the clipboard for 30 seconds, or print it with --stdout
+  When nobody is at a terminal, these two and 'set --from-clipboard' refuse any secret but tools.StrongboxSelfTest,
+  unless --real is given.
 
-  backup export <path>             Back up manifest + every secret value to an encrypted file
-                                    (prompts for a passphrase - never pass it as an argument,
-                                    that would land in shell history and process-list args)
-  backup import <path> [--force]   Restore from a backup file (prompts for the passphrase)
+Backups
+  backup key [--replace]           Make the recovery key, which opens the backups when this PC is gone
+  backup host <host> [<folder>]    Say which ssh host the backups are copied to
+  backup now                       Back up now. This also happens by itself after every change
+  backup daily                     Also check the newest copy on the host
+  backup status                    Show the last good backups
+  backup fetch                     Copy the newest backup on the host to this PC
+  backup restore <file> [--into <folder>] [--force]
+                                   Restore a backup. --into restores into another folder; --force also replaces
+                                   secrets that can still be read
 
-  serve start                      Start the web UI server (idempotent - safe if already running)
-  serve stop                       Stop it, if running
-  serve status                     Show whether it's running and its URL
+  help                             Show this text
 
-  help                              Show this text
-'@ | Write-Host
+A secret of another project is named NAME::owner/repo.
+'@
 }
 
-$script:SandboxSecretName = 'tools.StrongboxSelfTest'
-
-function Assert-StrongboxNonInteractiveGate {
-    <#
-    Shared gate: prevents a script or automated agent from grabbing/ingesting a real secret when
-    it's only trying to verify a command works. The sandbox secret is always safe to touch;
-    anything else requires either a real interactive terminal (a human consciously typing this)
-    or an explicit --real flag. $Verb is just the action name for the thrown message (e.g.
-    'reveal', 'read the clipboard for', 'prompt for').
-    #>
-    param([string] $Name, [string[]] $ArgList, [string] $Verb)
-    if ($Name -eq $script:SandboxSecretName) { return }
-    if (Test-InteractiveTerminal) { return }
-    if ($ArgList -contains '--real') { return }
-    throw "Refusing to $Verb '$Name' in a non-interactive session without --real. Use '$script:SandboxSecretName' to test commands safely, or pass --real if you genuinely mean this one."
+function ConvertTo-Text {
+    # PowerShell gives a typed 007 as a number, and as the text that was typed only to a parameter of type string.
+    param([string] $Text)
+    $Text
 }
 
-function Assert-RevealAllowed {
-    param([string] $Name, [string[]] $ArgList)
-    Assert-StrongboxNonInteractiveGate -Name $Name -ArgList $ArgList -Verb 'reveal'
-}
-
-function Assert-ClipboardReadAllowed {
-    # Clipboard content is ambient - whatever happens to be sitting there - so an automated
-    # caller shouldn't be able to silently ingest it any more than it should silently reveal a
-    # real secret.
-    param([string] $Name, [string[]] $ArgList)
-    Assert-StrongboxNonInteractiveGate -Name $Name -ArgList $ArgList -Verb 'read the clipboard for'
-}
-
-function Assert-InteractivePromptAllowed {
-    # Same gate, for the bare masked-prompt path: a non-interactive caller that omitted a value
-    # entirely should get a fast, clear error, not a Read-Host call that hangs (or silently reads
-    # garbage) against a non-terminal stdin.
-    param([string] $Name, [string[]] $ArgList)
-    Assert-StrongboxNonInteractiveGate -Name $Name -ArgList $ArgList -Verb 'prompt for'
-}
-
-$script:StrongboxSetFlagNames = '--rotation-days', '--owner', '--scope', '--project', '--from-clipboard'
-
-function Test-StrongboxPositionalValueGiven {
-    <#
-    True when $Rest[1] is an actual positional value (including the '-' stdin sentinel) rather
-    than the next recognized flag - i.e. the value was omitted and 'set' should fall through to
-    --from-clipboard/interactive-prompt handling. Matches known flag names exactly rather than a
-    '--*' wildcard, so a literal secret value that happens to start with '--' (e.g. a token) is
-    still treated as the given value, not misread as "no value given".
-    #>
-    param([string[]] $Rest)
-    $Rest.Count -gt 1 -and $Rest[1] -notin $script:StrongboxSetFlagNames
-}
-
-function ConvertFrom-StrongboxSecureString {
-    param([System.Security.SecureString] $SecureString)
-    $ptr = [System.Runtime.InteropServices.Marshal]::SecureStringToGlobalAllocUnicode($SecureString)
-    try {
-        [System.Runtime.InteropServices.Marshal]::PtrToStringUni($ptr)
-    } finally {
-        [System.Runtime.InteropServices.Marshal]::ZeroFreeGlobalAllocUnicode($ptr)
-    }
-}
-
-function Read-StrongboxStdinValue {
-    # Its own function purely so it's mockable in tests, rather than calling [Console]::In directly.
-    [Console]::In.ReadToEnd().TrimEnd("`r", "`n")
-}
-
-function Find-StrongboxServerProcess {
-    foreach ($port in 443, 80) {
-        $proc = Get-StrongboxListeningProcess -Port $port
-        if ($proc) {
-            return [pscustomobject]@{ Port = $port; Process = $proc }
+function ConvertTo-WordList {
+    # Turns $args back into the words that were typed.
+    param([object[]] $Items)
+    for ($i = 0; $i -lt $Items.Count; $i++) {
+        $word = $Items[$i] -is [array] ? (@($Items[$i] | ForEach-Object { ConvertTo-Text $_ }) -join ',') : (ConvertTo-Text $Items[$i])
+        # PowerShell splits a word such as -a:b after the colon.
+        if ($word -match '\A-[^-].*:\z' -and $i + 1 -lt $Items.Count) {
+            $i++
+            $word += ConvertTo-Text $Items[$i]
         }
+        $word
     }
-    return $null
 }
 
-function ConvertTo-DisplayTable {
-    param($InputObject)
-    $InputObject | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
-}
-
-function Install-StrongboxWin32ClipboardType {
-    # Compiled lazily (only when a real-value clipboard write actually happens - reveal or set
-    # --from-clipboard) rather than unconditionally at script startup, so 'strongbox list'/'get'/
-    # etc. on Windows don't pay the Add-Type compile cost for a type they never use.
-    if ('StrongboxWin32Clipboard' -as [type]) { return }
-    # Legacy Win32 clipboard API, used only so a real secret value written to the clipboard can
-    # also carry the two extra formats Windows documents for opting a write out of Clipboard
-    # History (Win+V) and cloud clipboard sync - Set-Clipboard has no way to set those. P/Invoke
-    # rather than the WinRT DataPackage API: user32/kernel32 are stable from any Win32 process
-    # (packaged or not), where WinRT type activation from an unpackaged pwsh.exe has known
-    # reliability gaps (confirmed empirically: Clipboard.IsHistoryEnabled() fails to load its
-    # WinRT type from this script's own pwsh process).
-    Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class StrongboxWin32Clipboard {
-    [DllImport("user32.dll", SetLastError = true)] public static extern bool OpenClipboard(IntPtr hWndNewOwner);
-    [DllImport("user32.dll", SetLastError = true)] public static extern bool CloseClipboard();
-    [DllImport("user32.dll", SetLastError = true)] public static extern bool EmptyClipboard();
-    [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr SetClipboardData(uint uFormat, IntPtr hMem);
-    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)] public static extern uint RegisterClipboardFormat(string lpszFormat);
-    [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr GlobalAlloc(uint uFlags, UIntPtr dwBytes);
-    [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr GlobalLock(IntPtr hMem);
-    [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GlobalUnlock(IntPtr hMem);
-    [DllImport("kernel32.dll", SetLastError = true)] public static extern IntPtr GlobalFree(IntPtr hMem);
-}
-'@ -ErrorAction Stop
-}
-
-function New-StrongboxClipboardBlock {
-    # Allocates a moveable global memory block, copies $Bytes into it, and returns the handle.
-    # Throws (rather than silently proceeding with a null pointer) if either GlobalAlloc or
-    # GlobalLock fails.
-    param([byte[]] $Bytes)
-    $GMEM_MOVEABLE = 0x0002
-    $hMem = [StrongboxWin32Clipboard]::GlobalAlloc($GMEM_MOVEABLE, [UIntPtr]::new([uint64]$Bytes.Length))
-    if ($hMem -eq [IntPtr]::Zero) { throw "GlobalAlloc failed while writing to the clipboard." }
-    $ptr = [StrongboxWin32Clipboard]::GlobalLock($hMem)
-    if ($ptr -eq [IntPtr]::Zero) {
-        [StrongboxWin32Clipboard]::GlobalFree($hMem) | Out-Null
-        throw "GlobalLock failed while writing to the clipboard."
+function Get-ProcessWordList {
+    # When this script is what its process runs, returns the words after it as Windows has them: for 'pwsh -File',
+    # PowerShell drops the colon of -a:b. Returns null otherwise.
+    param([string] $Script)
+    $all = [Environment]::GetCommandLineArgs()
+    for ($i = 1; $i -lt $all.Count; $i++) {
+        $path = try { [IO.Path]::GetFullPath($all[$i]) } catch { $null }
+        if ([string]::Equals($path, $Script, 'OrdinalIgnoreCase')) { return , [string[]]@($all | Select-Object -Skip ($i + 1)) }
     }
-    [System.Runtime.InteropServices.Marshal]::Copy($Bytes, 0, $ptr, $Bytes.Length)
-    [StrongboxWin32Clipboard]::GlobalUnlock($hMem) | Out-Null
-    return $hMem
 }
 
-function Set-StrongboxClipboardWindows {
+function Write-Line {
+    # On stderr itself, so that stdout holds nothing but the result.
+    param([string] $Text)
+    [Console]::Error.WriteLine("Strongbox: $Text")
+}
+
+function ConvertTo-CliText {
+    # The module names its own parameters. Here they are written with two dashes and in lower case.
+    param([string] $Text)
+    [regex]::Replace($Text, '(?<![\w-])-(Force|Into|Owner|Project|Purpose|Replace|Scope)\b', { param($Match) "--$($Match.Groups[1].Value.ToLowerInvariant())" })
+}
+
+function Read-Option {
     <#
-    Writes $Value to the clipboard as CF_UNICODETEXT, plus two extra clipboard formats Windows
-    documents for legacy (non-WinRT) apps to opt out of Clipboard History and cloud clipboard
-    sync: "CanIncludeInClipboardHistory" and "CanUploadToCloudClipboard", each a 4-byte DWORD of
-    0 (excluded). Only used for real secret values - clearing to an empty string has nothing to
-    protect, so that path stays on plain Set-Clipboard (see Set-StrongboxClipboard below).
+    Splits a command's words into Words and Options. -Valued options take the next word, or what follows a '='.
+    An error never repeats a word, because any of them can be a part of a value.
     #>
-    param([string] $Value)
-    Install-StrongboxWin32ClipboardType
-    $CF_UNICODETEXT = 13
-    $bytes = [System.Text.Encoding]::Unicode.GetBytes($Value + "`0")
-
-    # OpenClipboard can transiently fail while another app (a clipboard manager, a screenshot
-    # tool, Windows' own History service) briefly holds it - Set-Clipboard retries internally, so
-    # match that instead of throwing on the first failure.
-    $opened = $false
-    for ($i = 0; $i -lt 5 -and -not $opened; $i++) {
-        $opened = [StrongboxWin32Clipboard]::OpenClipboard([IntPtr]::Zero)
-        if (-not $opened) { Start-Sleep -Milliseconds 100 }
-    }
-    if (-not $opened) { throw "Could not open the clipboard after several attempts (another app may be holding it)." }
-
-    $allocated = [System.Collections.Generic.List[IntPtr]]::new()
-    try {
-        [StrongboxWin32Clipboard]::EmptyClipboard() | Out-Null
-
-        $hMem = New-StrongboxClipboardBlock -Bytes $bytes
-        $allocated.Add($hMem)
-        if ([StrongboxWin32Clipboard]::SetClipboardData($CF_UNICODETEXT, $hMem) -eq [IntPtr]::Zero) {
-            throw "SetClipboardData failed while writing the clipboard value."
-        }
-        $allocated.Remove($hMem) | Out-Null   # ownership transferred to the system on success
-
-        foreach ($formatName in 'CanIncludeInClipboardHistory', 'CanUploadToCloudClipboard') {
-            $fmt = [StrongboxWin32Clipboard]::RegisterClipboardFormat($formatName)
-            $flagMem = New-StrongboxClipboardBlock -Bytes ([System.BitConverter]::GetBytes([int32]0))
-            $allocated.Add($flagMem)
-            if ([StrongboxWin32Clipboard]::SetClipboardData($fmt, $flagMem) -eq [IntPtr]::Zero) {
-                # Best-effort: the real value is already on the clipboard, so don't fail the
-                # whole write over a missed history-exclusion flag - just warn and move on.
-                Write-Warning "Could not set the '$formatName' clipboard-history exclusion flag."
-                continue
+    param([string] $Usage, [string[]] $From, [string[]] $Valued = @(), [string[]] $Switches = @(), [int] $Least = 0, [int] $Most = 0, [switch] $AnyLast)
+    $words = [Collections.Generic.List[string]]::new()
+    $options = @{}
+    for ($i = 0; $i -lt $From.Count; $i++) {
+        $word = $From[$i]
+        $name, $rest = $word -split '=', 2
+        if ($name -eq '--rotation-days') { throw "Nothing was done: --rotation-days is retired, because Strongbox no longer keeps rotation days. Leave it out." }
+        if ($word -in $Switches) {
+            $options[$word] = $true
+        } elseif ($name -in $Valued) {
+            if ($null -eq $rest) {
+                $i++
+                if ($i -ge $From.Count -or $From[$i] -in $Valued + $Switches) { throw "Nothing was done: $name needs a value after it. Usage: $Usage" }
+                $rest = $From[$i]
             }
-            $allocated.Remove($flagMem) | Out-Null
-        }
-    } finally {
-        # Anything still in $allocated means its SetClipboardData call never succeeded - free it
-        # rather than leaking it, since ownership never actually transferred to the system.
-        foreach ($leftover in $allocated) { [StrongboxWin32Clipboard]::GlobalFree($leftover) | Out-Null }
-        [StrongboxWin32Clipboard]::CloseClipboard() | Out-Null
-    }
-}
-
-function Set-StrongboxClipboard {
-    param([string] $Value)
-    if ($IsWindows) {
-        if ($Value) {
-            Set-StrongboxClipboardWindows -Value $Value
+            $options[$name] = $rest
+        } elseif ($word.StartsWith('--') -and -not ($AnyLast -and $words.Count -eq $Most - 1)) {
+            throw "Nothing was done: there is an option this command does not have. Usage: $Usage"
         } else {
-            # Nothing to protect from history when clearing to empty - keep this on the plain
-            # cmdlet so Set-ClipboardWithAutoClear's ThreadJob (which only ever clears) doesn't
-            # need to re-declare the Add-Type'd P/Invoke class in its -InitializationScript.
-            Set-Clipboard -Value $Value
-        }
-        return
-    }
-    # No universal clipboard cmdlet on Linux - shell out to whichever tool is actually
-    # available (Wayland vs. X11, or neither on a headless box).
-    foreach ($tool in 'wl-copy', 'xclip', 'xsel') {
-        if (Get-Command $tool -ErrorAction SilentlyContinue) {
-            $args = switch ($tool) {
-                'xclip' { '-selection', 'clipboard' }
-                'xsel' { '--clipboard', '--input' }
-                default { @() }
-            }
-            $Value | & $tool @args
-            return
+            $words.Add($word)
         }
     }
-    throw "No clipboard tool found (tried wl-copy, xclip, xsel). Install one, or use --stdout instead."
+    if ($words.Count -gt $Most) { throw "Nothing was done: there are too many words. Put quotes around one that has spaces. Usage: $Usage" }
+    if ($words.Count -lt $Least -or ($Least -and -not $words[0])) { throw "Usage: $Usage" }
+    @{ Words = $words; Options = $options }
 }
 
-function Get-StrongboxClipboard {
-    if ($IsWindows) { return Get-Clipboard -Raw -ErrorAction SilentlyContinue }
-    # Same tool-preference order as Set-StrongboxClipboard - reading back with a different tool
-    # than what wrote it can hit a different clipboard backend (X11 vs. Wayland) and never see
-    # the value that was actually set.
-    foreach ($tool in 'wl-paste', 'xclip', 'xsel') {
-        if (Get-Command $tool -ErrorAction SilentlyContinue) {
-            $args = switch ($tool) {
-                'xclip' { '-selection', 'clipboard', '-o' }
-                'xsel' { '--clipboard' }
-                default { @() }
-            }
-            return (& $tool @args 2>$null) -join "`n"
-        }
-    }
-    return $null
+function Select-Note {
+    # The module's parameters for the options that were given. An empty note is passed on, because it clears one.
+    param([hashtable] $Options, [string[]] $Names)
+    $given = @{}
+    foreach ($name in $Names) { if ($Options.ContainsKey("--$name")) { $given[$name] = $Options["--$name"] } }
+    $given
 }
 
-function Resolve-StrongboxSetValue {
-    <#
-    Resolves the plaintext value for 'strongbox set' from whichever source was used: a literal
-    positional value, the '-' stdin sentinel, --from-clipboard, or - when none of those apply - a
-    masked interactive prompt.
-    #>
-    param(
-        [string] $Name,
-        [string] $PositionalValue,
-        [string[]] $ArgList,
-        [switch] $PositionalValueGiven
-    )
-    if ($ArgList -contains '--from-clipboard') {
-        Assert-ClipboardReadAllowed -Name $Name -ArgList $ArgList
-        $value = Get-StrongboxClipboard
-        if (-not $value) { throw "Clipboard is empty or unreadable." }
-        Set-StrongboxClipboard -Value ''
-        Write-Host "Note: the app you copied '$Name' from may already have left its own copy in Windows Clipboard History / cloud clipboard sync - Strongbox cannot retroactively scrub that." -ForegroundColor Yellow
+function Read-StandardInput {
+    # As UTF-8, whatever the console's code page. The line end that echo and most programs add is not part of the value.
+    if (-not [Console]::IsInputRedirected) { return [Console]::In.ReadToEnd().TrimEnd("`r", "`n") }
+    $memory = [IO.MemoryStream]::new()
+    [Console]::OpenStandardInput().CopyTo($memory)
+    $utf8 = [Text.UTF8Encoding]::new($false)
+    $text = $utf8.GetString($memory.ToArray())
+    if (-not [Linq.Enumerable]::SequenceEqual([byte[]]$utf8.GetBytes($text), [byte[]]$memory.ToArray())) {
+        throw 'Nothing was stored: what came in on stdin is not UTF-8 text.'
+    }
+    if ($text.StartsWith([char]0xFEFF)) { $text = $text.Substring(1) }
+    $text.TrimEnd("`r", "`n")
+}
+
+function Read-NewValue {
+    # The value for 'set', from the one place that was named.
+    param([string] $Name, [string[]] $Words, [hashtable] $Options)
+    $isPerson = & $module { Test-StrongboxInteractive }
+    if ($Options['--from-clipboard']) {
+        if ($Words.Count -gt 1) { throw 'Nothing was stored: give a value or --from-clipboard, not both.' }
+        # The clipboard holds whatever was copied last, so a script may not take it by accident.
+        if (-not $isPerson -and -not $Options['--real'] -and $Name -ne 'tools.StrongboxSelfTest') {
+            throw "Nothing was stored: reading the clipboard for '$Name' is refused, because nobody is at a terminal. Pipe the value in with 'strongbox set <name> -', or add --real if you mean the clipboard."
+        }
+        $value = & $module { Get-StrongboxClipboard }
+        if (-not $value) { throw 'Nothing was stored: the clipboard holds no text.' }
         return $value
     }
-    if ($PositionalValueGiven -and $PositionalValue -eq '-') {
-        return Read-StrongboxStdinValue
+    if ($Words.Count -gt 1) {
+        if ($Words[1] -eq '-') { return Read-StandardInput }
+        Write-Line "a value given as an argument can stay in the shell's history. Leave it out to be asked for it, or pass - and pipe it in."
+        return $Words[1]
     }
-    if ($PositionalValueGiven) {
-        return $PositionalValue
-    }
-    Assert-InteractivePromptAllowed -Name $Name -ArgList $ArgList
-    $secure = Read-Host -AsSecureString "Value for '$Name'"
-    return ConvertFrom-StrongboxSecureString -SecureString $secure
+    if (-not $isPerson) { throw "Nothing was stored: no value was given, and nobody is at a terminal to type one. Pipe it in with 'strongbox set <name> -'." }
+    [Net.NetworkCredential]::new('', (Read-Host -Prompt "Value for '$Name'" -AsSecureString)).Password
 }
 
-function Set-ClipboardWithAutoClear {
-    param([string] $Value, [int] $ClearAfterSeconds = 30)
-    Set-StrongboxClipboard -Value $Value
-    Write-Host "Copied to clipboard (clears in ${ClearAfterSeconds}s - best-effort: won't fire if you close this shell first)."
-    # Start-ThreadJob runs in its own runspace, which doesn't inherit this script's functions -
-    # -InitializationScript re-declares them there from their own (already-defined) bodies.
-    $initScript = [scriptblock]::Create(@"
-function Set-StrongboxClipboard { ${function:Set-StrongboxClipboard} }
-function Get-StrongboxClipboard { ${function:Get-StrongboxClipboard} }
-"@)
-    Start-ThreadJob -InitializationScript $initScript -ScriptBlock {
-        param($Expected, $Delay)
-        Start-Sleep -Seconds $Delay
+function Invoke-Noted {
+    # Runs a writing command, and shows on stderr what it says on the information stream.
+    param([scriptblock] $Action)
+    & $Action 6>&1 | ForEach-Object { if ($_ -is [Management.Automation.InformationRecord]) { Write-Line (ConvertTo-CliText "$_") } else { $_ } }
+}
+
+function Format-Rows {
+    param([object[]] $Rows)
+    if ($Rows) { ($Rows | Format-Table -AutoSize -Wrap | Out-String -Width 200).Trim("`r", "`n") }
+}
+
+function Format-Time {
+    param($Time)
+    if ($Time -is [datetime]) { $Time.ToLocalTime().ToString('yyyy-MM-dd HH:mm', [cultureinfo]::InvariantCulture) }
+}
+
+function Show-List {
+    param([object[]] $Secrets)
+    Format-Rows @(foreach ($secret in $Secrets) {
+            [pscustomobject]@{
+                Name      = $secret.Name
+                Owner     = $secret.Owner
+                Changed   = $secret.Damaged ? 'damaged' : ($secret.Blocked ? 'cannot be opened' : (Format-Time $secret.Changed))
+                'Sent to' = @($secret.Targets | ForEach-Object { "$($_.Target) ($($_.State))" } | Select-Object -Unique) -join ', '
+                Purpose   = $secret.Purpose
+            }
+        })
+}
+
+function Show-SentList {
+    param([object[]] $Rows)
+    Format-Rows @(foreach ($row in $Rows) {
+            [pscustomobject]@{
+                Project = $row.Project
+                Target  = $row.Target
+                Secret  = $row.Name ? $row.Name : '(may hold any)'
+                State   = $row.State
+                Time    = Format-Time $row.Time
+                Place   = $row.Place
+            }
+        })
+}
+
+function Show-BackupStatus {
+    & $module {
+        $storeHome = Get-StrongboxHome
+        $show = { param($Text) $time = ConvertTo-StrongboxTime $Text; $time ? $time.ToLocalTime().ToString('yyyy-MM-dd HH:mm', [cultureinfo]::InvariantCulture) : 'at an unknown time' }
+        $place = try { (Read-StrongboxBackupHost -StoreHome $storeHome).Place } catch { $_.Exception.Message }
+        "Backup host:           $place"
+        $keys = [IO.File]::Exists([IO.Path]::Combine($storeHome, 'backup-keys.json'))
+        "Backup keys:           $($keys ? 'made' : "none. Run 'strongbox backup key' in a terminal.")"
         try {
-            if ((Get-StrongboxClipboard) -eq $Expected) {
-                Set-StrongboxClipboard -Value ''
-            }
-        } catch { }
-    } -ArgumentList $Value, $ClearAfterSeconds | Out-Null
+            $state = (Read-StrongboxNoteFile -Path ([IO.Path]::Combine($storeHome, 'backup-state.json')) -Fields $script:StrongboxStateFields) ?? @{}
+            "Last good backup:      $($state.lastGoodFile ? "$($state.lastGoodFile), $(& $show $state.lastGoodAt)" : 'none')"
+            "Last copy on the host: $($state.piFile ? "$($state.piFile), $(& $show $state.piAt), $($state.piPlace)" : 'none')"
+            "Last good daily run:   $($state.lastDailyAt ? (& $show $state.lastDailyAt) : 'none')"
+            if ($state.lastError) { "Last error:            $($state.lastError)" }
+        } catch { "Last backups:          unknown, because backup-state.json is damaged or cannot be opened." }
+        try {
+            $due = Read-StrongboxBackupDue -StoreHome $storeHome
+            "Backup owed:           $($due ? "since $(& $show $due.since)" : 'no')"
+        } catch { "Backup owed:           unknown, because backup-due is damaged or cannot be opened." }
+    } | ForEach-Object { ConvertTo-CliText $_ }
 }
 
-switch ($Command) {
-    'list' {
-        $json = $Rest -contains '--json'
-        $result = Get-StrongboxSecretList
-        if ($json) { $result | ConvertTo-Json -Depth 4 } else { ConvertTo-DisplayTable $result }
-    }
-    'check' {
-        Test-Strongbox
-    }
-    'get' {
-        $name = $Rest[0]
-        if (-not $name) { throw "Usage: strongbox get <name> [--real]" }
-        Assert-RevealAllowed -Name $name -ArgList $Rest
-        Get-StrongboxSecret -Name $name
-    }
-    'set' {
-        $name = $Rest[0]
-        $usage = "Usage: strongbox set <name> [<value>|-|--from-clipboard] [--rotation-days N] [--owner X] [--scope project [--project X]]"
-        if (-not $name) { throw $usage }
-        $positionalGiven = Test-StrongboxPositionalValueGiven -Rest $Rest
-        $value = Resolve-StrongboxSetValue -Name $name `
-            -PositionalValue $(if ($positionalGiven) { $Rest[1] }) `
-            -ArgList $Rest -PositionalValueGiven:$positionalGiven
-        if (-not $value) { throw $usage }
-        $params = @{ Name = $name; Value = $value }
-        $rdIdx = [array]::IndexOf($Rest, '--rotation-days')
-        if ($rdIdx -ge 0 -and $Rest.Count -gt $rdIdx + 1) { $params.RotationDays = [int]$Rest[$rdIdx + 1] }
-        $ownerIdx = [array]::IndexOf($Rest, '--owner')
-        if ($ownerIdx -ge 0 -and $Rest.Count -gt $ownerIdx + 1) { $params.Owner = $Rest[$ownerIdx + 1] }
-        $scopeIdx = [array]::IndexOf($Rest, '--scope')
-        if ($scopeIdx -ge 0 -and $Rest.Count -gt $scopeIdx + 1) { $params.Scope = $Rest[$scopeIdx + 1] }
-        $projectIdx = [array]::IndexOf($Rest, '--project')
-        if ($projectIdx -ge 0 -and $Rest.Count -gt $projectIdx + 1) { $params.Project = $Rest[$projectIdx + 1] }
-        Set-StrongboxSecret @params
-        Write-Host "Set '$name'."
-    }
-    'generate' {
-        $name = $Rest[0]
-        if (-not $name -or $name -like '--*') { throw "Usage: strongbox generate <name> [--length N] [--rotation-days N] [--owner X] [--force]" }
-        if ($Rest -contains '--scope' -or $Rest -contains '--project') { throw "strongbox generate stores global secrets only. Use 'strongbox set' for a project secret." }
-        $params = @{ Name = $name; Force = ($Rest -contains '--force') }
-        $lenIdx = [array]::IndexOf($Rest, '--length')
-        if ($lenIdx -ge 0 -and $Rest.Count -gt $lenIdx + 1) { $params.Length = [int]$Rest[$lenIdx + 1] }
-        $rdIdx = [array]::IndexOf($Rest, '--rotation-days')
-        if ($rdIdx -ge 0 -and $Rest.Count -gt $rdIdx + 1) { $params.RotationDays = [int]$Rest[$rdIdx + 1] }
-        $ownerIdx = [array]::IndexOf($Rest, '--owner')
-        if ($ownerIdx -ge 0 -and $Rest.Count -gt $ownerIdx + 1) { $params.Owner = $Rest[$ownerIdx + 1] }
-        New-StrongboxPassword @params
-        Write-Host "Generated and stored '$name'. Copy it with: strongbox reveal $name"
-    }
-    'remove' {
-        $name = $Rest[0]
-        if (-not $name) { throw "Usage: strongbox remove <name> [--force]" }
-        $force = $Rest -contains '--force'
-        if (-not $force) {
-            $confirm = Read-Host "Delete '$name'? Type the name again to confirm"
-            if ($confirm -ne $name) { Write-Host "Cancelled."; return }
+function Invoke-Backup {
+    param([string[]] $Words)
+    $read = @{ Usage = $usage.backup; From = [string[]]@($Words | Select-Object -Skip 1) }
+    switch (@($Words)[0]) {
+        'now' {
+            $null = Read-Option @read
+            Invoke-StrongboxBackup
+            'The store is backed up, here and on the backup host.'
         }
-        Remove-StrongboxSecret -Name $name
-        Write-Host "Removed '$name'."
-    }
-    'reveal' {
-        $name = $Rest[0]
-        if (-not $name) { throw "Usage: strongbox reveal <name> [--stdout] [--real]" }
-        Assert-RevealAllowed -Name $name -ArgList $Rest
-        $value = Get-StrongboxSecret -Name $name
-        if ($Rest -contains '--stdout') { $value } else { Set-ClipboardWithAutoClear -Value $value }
-    }
-    'backup' {
-        $sub = $Rest[0]
-        $path = $Rest[1]
-        if (-not $path) { throw "Usage: strongbox backup export|import <path> [--force]" }
-        $pass = Read-Host -AsSecureString "Passphrase"
-        switch ($sub) {
-            'export' { Export-StrongboxBackup -Path $path -Passphrase $pass }
-            'import' {
-                $force = $Rest -contains '--force'
-                Import-StrongboxBackup -Path $path -Passphrase $pass -Force:$force
-            }
-            default { throw "Usage: strongbox backup export|import <path> [--force]" }
+        'daily' {
+            $null = Read-Option @read
+            Invoke-StrongboxBackup -Daily
+            'The store is backed up, and the newest copy on the backup host opens and matches it.'
         }
-    }
-    'serve' {
-        $sub = $Rest[0]
-        switch ($sub) {
-            'start' {
-                $existing = Find-StrongboxServerProcess
-                if ($existing) {
-                    Write-Host "Already running on port $($existing.Port) (PID $($existing.Process.Id))."
-                    return
-                }
-                $uiScript = (Resolve-Path (Join-Path $PSScriptRoot '..' 'ui' 'Start-StrongboxUi.ps1')).Path
-                if ($IsWindows) {
-                    Start-Process pwsh -ArgumentList '-NoProfile', '-File', $uiScript -WindowStyle Hidden
-                } else {
-                    # -WindowStyle is Windows-only; Linux has no window to hide - just detach it
-                    # from this shell so it keeps running after the CLI command returns.
-                    Start-Process pwsh -ArgumentList '-NoProfile', '-File', $uiScript
-                }
-                # The Pode server takes a couple seconds to bind - poll rather than assume.
-                $found = $null
-                for ($i = 0; $i -lt 10 -and -not $found; $i++) {
-                    Start-Sleep -Seconds 1
-                    $found = Find-StrongboxServerProcess
-                }
-                if ($found) {
-                    $scheme = if ($found.Port -eq 443) { 'https' } else { 'http' }
-                    Write-Host "Started on $scheme`://strongbox.local (PID $($found.Process.Id))."
-                } else {
-                    Write-Host "Started, but couldn't confirm it's listening yet - check 'strongbox serve status' shortly." -ForegroundColor Yellow
-                }
-            }
-            'stop' {
-                $existing = Find-StrongboxServerProcess
-                if (-not $existing) { Write-Host "Not running."; return }
-                if ($existing.Process.ProcessName -ne 'pwsh') {
-                    Write-Host "Port $($existing.Port) is held by $($existing.Process.ProcessName) (PID $($existing.Process.Id)), not a pwsh process - not stopping something that might not be Strongbox." -ForegroundColor Yellow
-                    return
-                }
-                Stop-Process -Id $existing.Process.Id -Force
-                Write-Host "Stopped (was PID $($existing.Process.Id) on port $($existing.Port))."
-            }
-            'status' {
-                $existing = Find-StrongboxServerProcess
-                if (-not $existing) { Write-Host "Not running."; return }
-                $scheme = if ($existing.Port -eq 443) { 'https' } else { 'http' }
-                Write-Host "Running on $scheme`://strongbox.local (PID $($existing.Process.Id), port $($existing.Port))."
-            }
-            default { throw "Usage: strongbox serve start|stop|status" }
+        'status' {
+            $null = Read-Option @read
+            Show-BackupStatus
         }
+        'host' {
+            $words = (Read-Option @read -Least 1 -Most 2).Words
+            $place = @{ HostName = $words[0] }
+            if ($words.Count -gt 1) { $place.Folder = $words[1] }
+            Set-StrongboxBackupHost @place
+            "Backups are copied to '$($words[0])' from now on."
+        }
+        'fetch' {
+            $null = Read-Option @read
+            Receive-StrongboxBackup
+        }
+        'restore' {
+            $given = Read-Option @read -Valued '--into' -Switches '--force' -Least 1 -Most 1
+            $restore = Select-Note $given.Options 'into'
+            Invoke-Noted { Import-StrongboxBackup -Path $given.Words[0] @restore -Force:([bool]$given.Options['--force']) }
+        }
+        'key' {
+            $given = Read-Option @read -Switches '--replace'
+            New-StrongboxRecoveryKey -Replace:([bool]$given.Options['--replace'])
+        }
+        default { throw "Usage: $($usage.backup)" }
     }
-    { $_ -in $null, '', 'help', '-h', '--help' } {
-        Show-Usage
+}
+
+function Invoke-Program {
+    # Returns the exit code of the program.
+    param([string[]] $Words)
+    $run = @{}
+    $at = 0
+    while ($at -lt $Words.Count) {
+        $name, $rest = $Words[$at] -split '=', 2
+        if ($name -ne '--target') { break }
+        $at++
+        if ($null -eq $rest) {
+            if ($at -ge $Words.Count) { throw "Nothing was started: --target needs a value after it. Usage: $($usage.run)" }
+            $rest = $Words[$at]
+            $at++
+        }
+        $run.Target = $rest
     }
-    default {
-        Write-Host "Unknown command: $Command" -ForegroundColor Red
-        Show-Usage
+    if ($at -lt $Words.Count -and $Words[$at] -eq '--') { $at++ }
+    if ($at -ge $Words.Count) { throw "Usage: $($usage.run)" }
+    Invoke-StrongboxRun @run -Command ([string[]]@($Words | Select-Object -Skip $at))
+}
+
+function Write-BackupProblem {
+    $line = try { & $module { Get-StrongboxBackupProblem } } catch { "Whether backups are well is unknown: $($_.Exception.Message)" }
+    if ($line) { Write-Line (ConvertTo-CliText $line) }
+}
+
+function Wait-ClipboardClearing {
+    # The clearing runs in this process, and would end with it.
+    $clearing = & $module { $script:StrongboxClipboardClearing }
+    if (-not $clearing) { return }
+    Write-Line 'waiting until then. If you stop this command, the value stays on the clipboard.'
+    while ($clearing.InvocationStateInfo.State -eq 'Running') { Start-Sleep -Milliseconds 100 }
+}
+
+function Invoke-StoreCommand {
+    # Runs any command but 'run'.
+    param([string] $Command, [string[]] $Words)
+    $read = @{ Usage = $usage[$Command]; From = $Words }
+    switch ($Command) {
+        'list' {
+            $given = Read-Option @read -Switches '--json'
+            $secrets = @(Get-StrongboxSecretList)
+            if ($given.Options['--json']) { ConvertTo-Json -InputObject $secrets -Depth 5 } else { Show-List $secrets }
+        }
+        'check' {
+            $null = Read-Option @read
+            Test-Strongbox
+        }
+        'get' {
+            $given = Read-Option @read -Switches '--real' -Least 1 -Most 1
+            Show-StrongboxSecret -Name $given.Words[0] -To print -Real:([bool]$given.Options['--real'])
+        }
+        'set' {
+            # The second word is the value, and one that starts with two dashes is a value too.
+            $given = Read-Option @read -Valued '--purpose', '--owner', '--scope', '--project' -Switches '--from-clipboard', '--real' -Least 1 -Most 2 -AnyLast
+            $name = $given.Words[0]
+            $notes = Select-Note $given.Options 'purpose', 'owner', 'scope', 'project'
+            $value = Read-NewValue -Name $name -Words $given.Words -Options $given.Options
+            Invoke-Noted { Set-StrongboxSecret -Name $name -Value $value @notes -InformationAction Continue }
+            "Set '$name'."
+            if ($given.Options['--from-clipboard']) {
+                & $module { Set-StrongboxClipboard -Value '' }
+                Write-Line "the program you copied '$name' from may have left a copy in the Windows clipboard history. Press Win+V, and delete it there if you see it."
+            }
+        }
+        'note' {
+            $given = Read-Option @read -Valued '--purpose', '--owner' -Least 1 -Most 1
+            $name = $given.Words[0]
+            $notes = Select-Note $given.Options 'purpose', 'owner'
+            Invoke-Noted { Set-StrongboxNote -Name $name @notes -InformationAction Continue }
+            "Changed the notes of '$name'."
+        }
+        'generate' {
+            if ($Words -match '^--(scope|project)(=|$)') { throw "Nothing was stored: 'generate' makes global secrets only. Use 'strongbox set' for a project's secret." }
+            $given = Read-Option @read -Valued '--length', '--purpose', '--owner' -Switches '--force' -Least 1 -Most 1
+            $name = $given.Words[0]
+            $notes = Select-Note $given.Options 'purpose', 'owner'
+            if ($given.Options.ContainsKey('--length')) {
+                $length = 0
+                if (-not [int]::TryParse($given.Options['--length'], [ref] $length)) { throw 'Nothing was stored: --length needs a whole number, from 12 to 128.' }
+                $notes.Length = $length
+            }
+            Invoke-Noted { New-StrongboxPassword -Name $name @notes -Force:([bool]$given.Options['--force']) -InformationAction Continue }
+            "Generated and stored '$name'. Copy it with: strongbox reveal $name"
+        }
+        'remove' {
+            $given = Read-Option @read -Switches '--force' -Least 1 -Most 1
+            $name = $given.Words[0]
+            if (-not $given.Options['--force'] -and (& $module { Test-StrongboxInteractive })) {
+                if ((Read-Host -Prompt "Remove '$name'? Type the name again to confirm") -ne $name) { return 'Cancelled. Nothing was removed.' }
+            }
+            Invoke-Noted { Remove-StrongboxSecret -Name $name -InformationAction Continue }
+            "Removed '$name'."
+        }
+        'reveal' {
+            $given = Read-Option @read -Switches '--stdout', '--real' -Least 1 -Most 1
+            Show-StrongboxSecret -Name $given.Words[0] -To ($given.Options['--stdout'] ? 'print' : 'clipboard') -Real:([bool]$given.Options['--real'])
+            if ($isOwnProcess -and -not $given.Options['--stdout']) { Wait-ClipboardClearing }
+        }
+        'send' {
+            $given = Read-Option @read -Least 1 -Most 1
+            Send-StrongboxSecret -Target $given.Words[0]
+        }
+        'sent' {
+            $given = Read-Option @read -Switches '--json'
+            $rows = @(Get-StrongboxSentList)
+            if ($given.Options['--json']) { ConvertTo-Json -InputObject $rows -Depth 5 } else { Show-SentList $rows }
+        }
+        'backup' { Invoke-Backup $Words }
+    }
+}
+
+$words = (Get-PSCallStack).Count -eq 1 ? (Get-ProcessWordList $PSCommandPath) : $null
+$isOwnProcess = $null -ne $words
+if (-not $isOwnProcess) { $words = @(ConvertTo-WordList $args) }
+$command = @($words)[0]
+$rest = [string[]]@($words | Select-Object -Skip 1)
+
+if ($command -in $null, '', 'help', '-h', '--help') {
+    Show-Usage
+    return
+}
+if ($command -notin @($usage.Keys)) {
+    [Console]::Error.WriteLine("Unknown command: $command`n`n$(Show-Usage)")
+    exit 1
+}
+
+try {
+    # The installed copy first, then the checkout. A module found by name could be another version.
+    $path = '..\Strongbox.psd1', '..\Strongbox\Strongbox.psd1' | ForEach-Object { [IO.Path]::GetFullPath($_, $PSScriptRoot) } | Where-Object { [IO.File]::Exists($_) } | Select-Object -First 1
+    if (-not $path) { throw "The Strongbox module is not beside '$PSCommandPath'. Install Strongbox again." }
+    $module = Import-Module $path -Scope Local -PassThru
+
+    # These two print a value and nothing else.
+    $isSilent = $command -eq 'get' -or ($command -eq 'reveal' -and $rest -contains '--stdout')
+    if ($command -eq 'run') {
+        Write-BackupProblem
+        $code = Invoke-Program $rest
+        exit $code
+    }
+    try {
+        Invoke-StoreCommand $command $rest
+    } catch {
+        # A check that ran has named the backup problem among its own.
+        if ($command -eq 'check' -and $_.FullyQualifiedErrorId -like 'StrongboxCheckFailed*') { $isSilent = $true }
+        throw
+    } finally {
+        # Afterwards, so that a backup or a set-up that just went well is not called overdue.
+        if (-not $isSilent) { Write-BackupProblem }
+    }
+} catch {
+    $text = ConvertTo-CliText $_.Exception.Message
+    if ($isOwnProcess) {
+        Write-Line $text
         exit 1
     }
+    # In the session of a caller, an error it can catch.
+    $id = $_.FullyQualifiedErrorId -match '\A(\w+)(,|\z)' ? $Matches[1] : 'StrongboxCommandRefused'
+    throw [Management.Automation.ErrorRecord]::new([InvalidOperationException]::new($text, $_.Exception), $id, $_.CategoryInfo.Category, $_.TargetObject)
 }

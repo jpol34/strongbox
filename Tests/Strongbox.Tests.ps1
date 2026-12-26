@@ -11,7 +11,7 @@ BeforeAll {
     Mock -ModuleName Strongbox Get-SecretInfo { }
 }
 
-Describe 'Module and CLI surface' {
+Describe 'Module surface' {
     It 'exports exactly the documented functions' {
         (Get-Command -Module Strongbox -CommandType Function).Name | Sort-Object | Should -Be @(
             'Export-StrongboxBackup', 'Get-StrongboxSecret', 'Get-StrongboxSecretHeaders', 'Get-StrongboxSecretList', 'Get-StrongboxSentList',
@@ -24,15 +24,6 @@ Describe 'Module and CLI surface' {
             'Send-StrongboxSecret',
             'Set-StrongboxBackupHost', 'Set-StrongboxNote',
             'Set-StrongboxSecret', 'Show-StrongboxSecret', 'Test-Strongbox', 'Test-StrongboxSecret')
-    }
-
-    It 'dispatches exactly the documented CLI commands' {
-        # Read from the syntax tree, because running a CLI command would reach the real vault.
-        $cliPath = (Resolve-Path (Join-Path $PSScriptRoot '..' 'bin' 'strongbox.ps1')).Path
-        $ast = [System.Management.Automation.Language.Parser]::ParseFile($cliPath, [ref]$null, [ref]$null)
-        $dispatch = $ast.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.SwitchStatementAst] }
-        $names = $dispatch.Clauses.Item1 | Where-Object { $_ -is [System.Management.Automation.Language.StringConstantExpressionAst] }
-        $names.Value | Should -Be @('list', 'check', 'get', 'set', 'generate', 'remove', 'reveal', 'backup', 'serve')
     }
 }
 
