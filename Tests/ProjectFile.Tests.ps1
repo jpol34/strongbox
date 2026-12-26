@@ -70,8 +70,8 @@ Describe 'Read-StrongboxProjectFile' {
         }
 
         It 'accepts a name that is no variable name as declared only' {
-            $file = Read-From (New-TestRepo '{ "secrets": [{ "name": "jordanbot-harness-api-key" }] }')
-            $file.Secrets[0].Name | Should -BeExactly 'jordanbot-harness-api-key'
+            $file = Read-From (New-TestRepo '{ "secrets": [{ "name": "example-app-harness-api-key" }] }')
+            $file.Secrets[0].Name | Should -BeExactly 'example-app-harness-api-key'
             $file.Secrets[0].Env | Should -BeNullOrEmpty
         }
 

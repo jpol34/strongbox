@@ -34,7 +34,7 @@ BeforeAll {
     $script:pwsh = (Get-Process -Id $PID).Path
 
     # The patterns by which two callers decide that a secret does not exist, copied from their sources.
-    $script:kurrentMissing = '^(GetSecretNotFound|empty)(,|$)'
+    $script:missingPattern = '^(GetSecretNotFound|empty)(,|$)'
     $script:harnessMissing = 'not found|missing|unreadable'
 
     function Use-NewStore {
@@ -110,7 +110,7 @@ BeforeAll {
     }
     function Assert-Missing($ErrorRecord, [string] $Name) {
         $ErrorRecord | Should -BeOfType [Management.Automation.ErrorRecord]
-        $ErrorRecord.FullyQualifiedErrorId | Should -Match $script:kurrentMissing
+        $ErrorRecord.FullyQualifiedErrorId | Should -Match $script:missingPattern
         $ErrorRecord.FullyQualifiedErrorId | Should -Match '^GetSecretNotFound(,|$)'
         $ErrorRecord.Exception.Message | Should -Match $script:harnessMissing
         $ErrorRecord.Exception.Message | Should -Match 'not found'
@@ -118,7 +118,7 @@ BeforeAll {
     }
     function Assert-Unusable($ErrorRecord, [string] $Id) {
         $ErrorRecord.FullyQualifiedErrorId | Should -Match "^$Id(,|$)"
-        $ErrorRecord.FullyQualifiedErrorId | Should -Not -Match $script:kurrentMissing
+        $ErrorRecord.FullyQualifiedErrorId | Should -Not -Match $script:missingPattern
         $ErrorRecord.Exception.Message | Should -Not -Match $script:harnessMissing
         "$ErrorRecord" | Should -Not -Match $script:harnessMissing
         $ErrorRecord.Exception.ToString() | Should -Not -Match 'made-up'
@@ -396,11 +396,11 @@ Describe 'A missing secret' {
         Get-StrongboxSecret -Name 'tools.Example' -Optional | Should -Be $null
     }
 
-    It 'gives Kurrent''s own script its exit code for a missing secret, and another for an unusable store' {
+    It 'gives a script that reads by exit code its exit code for a missing secret, and another for an unusable store' {
         $script = '$WarningPreference = ''SilentlyContinue''; [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); ' +
-            'try { $value = Get-StrongboxSecret -Name $env:KURRENT_SECRET_NAME -ErrorAction Stop } ' +
-            "catch { if (`$_.FullyQualifiedErrorId -match '$script:kurrentMissing') { exit 44 }; exit 1 }; [Console]::Out.WriteLine(`$value)"
-        $name = @{ KURRENT_SECRET_NAME = 'tools.Example' }
+            'try { $value = Get-StrongboxSecret -Name $env:APP_SECRET_NAME -ErrorAction Stop } ' +
+            "catch { if (`$_.FullyQualifiedErrorId -match '$script:missingPattern') { exit 44 }; exit 1 }; [Console]::Out.WriteLine(`$value)"
+        $name = @{ APP_SECRET_NAME = 'tools.Example' }
         (Invoke-Child $script $name).ExitCode | Should -Be 44
         Save @{ Name = 'tools.Example'; Value = 'made-up' }
         $good = Invoke-Child $script $name
