@@ -6,6 +6,7 @@ function Invoke-StrongboxBackup {
         Runs by itself after every change. A backup counts as good only after it was opened with the restore-check key and
         compared with the store. When the last good one still holds what the store holds, no new file is made.
         A failure is kept as lastError in backup-state.json, and the backup stays owed until a later run succeeds.
+        That of a daily run is also kept as lastDailyError until a daily run succeeds, and Windows shows a notification.
         Waits for another run to end. No backup is ever deleted.
     .PARAMETER Daily
         Also sends the host every backup it lacks, then fetches its newest one, opens it and compares it with the store.
@@ -13,6 +14,11 @@ function Invoke-StrongboxBackup {
     [CmdletBinding()]
     param([switch] $Daily)
     $ErrorActionPreference = 'Stop'
+    trap {
+        # A notification that cannot be shown must not hide why the run failed.
+        if ($Daily) { try { Show-StrongboxNotification -Text "The daily backup failed. Run 'strongbox check' to see why." } catch { } }
+        break
+    }
     $storeHome = Get-StrongboxHome
     $tried = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $dailyLeft = [bool]$Daily
@@ -31,7 +37,10 @@ function Invoke-StrongboxBackup {
                     if ($id) { $null = $tried.Add($id) }
                     if (Invoke-StrongboxBackupRound -StoreHome $storeHome -Daily:$dailyLeft) {
                         $dailyLeft = $false
-                        Set-StrongboxBackupState -StoreHome $storeHome -Change @{ lastError = $null }
+                        $change = @{ lastError = $null }
+                        # A daily run has its daily round behind it here, whichever round this was.
+                        if ($Daily) { $change.lastDailyError = $null }
+                        Set-StrongboxBackupState -StoreHome $storeHome -Change $change
                         $isDone = Complete-StrongboxBackupDue -StoreHome $storeHome -Id $id
                     } else {
                         # A writer or an import is at work.
@@ -39,7 +48,7 @@ function Invoke-StrongboxBackup {
                     }
                 } catch {
                     $fault = $_
-                    $made = Set-StrongboxBackupFault -StoreHome $storeHome -Message $fault.Exception.Message
+                    $made = Set-StrongboxBackupFault -StoreHome $storeHome -Message $fault.Exception.Message -Daily:$Daily
                     if ($made) { $null = $tried.Add($made) }
                 }
             } until ($isDone -or $fault)

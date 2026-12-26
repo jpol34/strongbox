@@ -482,7 +482,7 @@ function Complete-StrongboxBackupDue {
     } finally { Exit-StrongboxLock -Lock $lock }
 }
 
-$script:StrongboxStateFields = 'lastGoodFile', 'lastGoodAt', 'piFile', 'piAt', 'piPlace', 'lastDailyAt', 'lastError'
+$script:StrongboxStateFields = 'lastGoodFile', 'lastGoodAt', 'piFile', 'piAt', 'piPlace', 'lastDailyAt', 'lastDailyError', 'lastError'
 
 function Read-StrongboxBackupState {
     # A damaged file counts as an empty one, so that a run starts from nothing and writes it anew.
@@ -508,9 +508,11 @@ function Set-StrongboxBackupState {
 
 function Set-StrongboxBackupFault {
     # Leaves the trace of a failed run. Returns the id of the mark it had to make, when nothing was owed.
-    param([Parameter(Mandatory)][string] $StoreHome, [Parameter(Mandatory)][string] $Message)
+    param([Parameter(Mandatory)][string] $StoreHome, [Parameter(Mandatory)][string] $Message, [switch] $Daily)
+    $change = @{ lastError = $Message }
+    if ($Daily) { $change.lastDailyError = $Message }
     # Each is tried, because the first fault may be a file that cannot be written.
-    try { Set-StrongboxBackupState -StoreHome $StoreHome -Change @{ lastError = $Message } } catch { }
+    try { Set-StrongboxBackupState -StoreHome $StoreHome -Change $change } catch { }
     try {
         $lock = Enter-StrongboxLock -StoreHome $StoreHome -Suffix due
         try {
@@ -768,7 +770,7 @@ function Invoke-StrongboxBackupRound {
         } catch {
             # Without piFile the next run sends the good file again, over this one if it has the same name.
             Set-StrongboxBackupState -StoreHome $StoreHome -Change @{ piFile = $null; piAt = $null }
-            throw (New-StrongboxError -Id 'StrongboxBackupUnusable' -Category InvalidData -Message "The newest backup on '$($place.HostName)', '$last', is no good copy. $($_.Exception.Message)")
+            throw (New-StrongboxError -Id 'StrongboxBackupUnusable' -Category InvalidData -Message "The newest backup on '$($place.HostName)', '$last', could not be confirmed as a good copy. $($_.Exception.Message)")
         } finally { try { [IO.File]::Delete($fetched) } catch { } }
         Set-StrongboxBackupState -StoreHome $StoreHome -Change @{ lastDailyAt = Get-StrongboxNow }
     }
