@@ -465,7 +465,6 @@ Describe 'A failure that is not a missing secret' {
         @{ Case = 'no terminal'; Call = '& (Get-Module Strongbox) { function script:Test-StrongboxInteractive { $false } }; Show-StrongboxSecret -Name KEY -To print'; Message = '*strongbox run*' }
         @{ Case = 'another destination'; Call = 'Show-StrongboxSecret -Name KEY -To mask'; Message = '*print or clipboard*' }
         @{ Case = 'missing'; Call = 'Import-StrongboxSecretEnv -Map @{ SB_READ_TEST = "none" }'; Message = '*not found*' }
-        @{ Case = 'missing'; Call = 'Get-StrongboxSecretHeaders -Name none -Header X'; Message = '*not found*' }
     ) {
         # A runspace of its own: a try anywhere up the stack, such as Pester's, makes every throw stop the function.
         [IO.File]::WriteAllText((Get-RecordFile 'BAD'), '{')
@@ -583,17 +582,13 @@ Describe 'What reaches stdout' {
     }
 }
 
-Describe 'The callers of the getter in this module' {
+Describe 'Import-StrongboxSecretEnv' {
     BeforeEach { Use-NewStore; Save @{ Name = 'x'; Value = 'made-up' }; Push-Location (New-Folder) }
     AfterEach { Pop-Location; $env:SB_READ_TEST = $null }
 
     It 'sets one variable of this process per map entry' {
         Import-StrongboxSecretEnv -Map @{ SB_READ_TEST = 'x' }
         [Environment]::GetEnvironmentVariable('SB_READ_TEST', 'Process') | Should -BeExactly 'made-up'
-    }
-
-    It 'returns the prefixed value as a JSON header' {
-        (Get-StrongboxSecretHeaders -Name 'x' -Header 'Authorization' -Prefix 'Bearer ' | ConvertFrom-Json).Authorization | Should -BeExactly 'Bearer made-up'
     }
 }
 

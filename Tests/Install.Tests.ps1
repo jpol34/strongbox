@@ -18,7 +18,8 @@ BeforeAll {
 
     function New-Folder { (New-Item -ItemType Directory -Path (Join-Path $TestDrive ([guid]::NewGuid().ToString('N')))).FullName }
     function New-Source {
-        # A copy of the checkout, whose web page has a host name without a certificate.
+        # A copy of the checkout, whose web page has a host name without a certificate, and whose install reads a made-up
+        # PATH in the place of the one for the whole PC, which could have age on it.
         $source = New-Folder
         foreach ($name in 'bin', 'ui', 'Strongbox') { Copy-Item -LiteralPath (Join-Path $root $name) -Destination $source -Recurse }
         foreach ($name in 'Install-Strongbox.ps1', 'Uninstall-Strongbox.ps1') { Copy-Item -LiteralPath (Join-Path $root $name) -Destination $source }
@@ -28,6 +29,11 @@ BeforeAll {
             [regex]::Matches($text, "'strongbox\.local'") | Should -HaveCount 1
             [IO.File]::WriteAllText($path, $text.Replace("'strongbox.local'", "'page.invalid'"))
         }
+        $path = Join-Path $source 'Install-Strongbox.ps1'
+        $text = [IO.File]::ReadAllText($path)
+        $machine = "[Environment]::GetEnvironmentVariable('Path', 'Machine')"
+        [regex]::Matches($text, [regex]::Escape($machine)) | Should -HaveCount 1
+        [IO.File]::WriteAllText($path, $text.Replace($machine, '$env:MADE_UP_MACHINE_PATH'))
         $source
     }
     function New-Place([string] $Source = $script:source) {
@@ -67,6 +73,12 @@ BeforeAll {
         }
         [IO.File]::WriteAllText($path, $text)
     }
+    function Add-Leftovers([hashtable] $Place) {
+        # What killed installs leave, and a folder of another name.
+        $parent = Split-Path $Place.Copy
+        foreach ($name in ".old-$('a' * 32)", ".new-$('b' * 32)") { $null = New-Item -ItemType File -Path "$parent\$name\bin\strongbox.ps1" -Value 'made-up' -Force }
+        $null = New-Item -ItemType Directory -Path "$parent\.old-mine"
+    }
     function Block-Profile([hashtable] $Place, [string] $Case) {
         # Makes the profile one that can be read and not written. Returns what to dispose of afterwards.
         if ($Case -eq 'is read-only') { (Get-Item -LiteralPath $Place.Profile).IsReadOnly = $true }
@@ -101,6 +113,7 @@ BeforeAll {
             PATH = "$($Place.Tools);$PSHOME;$([Environment]::SystemDirectory);$git"; STRONGBOX_HOME = "$($Place.User)\wrong home"
             USERPROFILE = $Place.User; HOMEPATH = $Place.User; LOCALAPPDATA = "$($Place.User)\AppData\Local"; APPDATA = "$($Place.User)\AppData\Roaming"
             TEMP = "$($Place.User)\AppData\Local\Temp"; TMP = "$($Place.User)\AppData\Local\Temp"
+            MADE_UP_MACHINE_PATH = "$($Place.User)\machine tools"
         }
     }
     function Invoke-Script([hashtable] $Place, [string] $Name, [string] $More = '', [string] $Gallery = 'works') {
@@ -292,6 +305,18 @@ Describe 'Install-Strongbox.ps1' {
         (Install $place).Code | Should -Be 0
         @(Get-Tree $place.Copy) -replace '\|\d+\|', '|' | Should -Be $names
         @(Get-ChildItem -LiteralPath (Split-Path $place.Copy) -Force).Name | Should -Be '2.0.0'
+    }
+
+    It 'clears what a killed install left, and nothing else, when the copy is there already' {
+        $place = New-Place
+        (Install $place).Code | Should -Be 0
+        $before = Get-Tree $place.Copy
+        Add-Leftovers $place
+        $result = Install $place
+        $result.Code | Should -Be 0 -Because $result.Err
+        $result.Out | Should -Match 'is there already'
+        @(Get-ChildItem -LiteralPath (Split-Path $place.Copy) -Force).Name | Sort-Object | Should -Be '.old-mine', '2.0.0'
+        Get-Tree $place.Copy | Should -Be $before
     }
 
     It 'refuses a profile that <Case>, before it changes anything' -ForEach @(@{ Case = 'is read-only' }, @{ Case = 'another program holds open' }) {
@@ -546,11 +571,13 @@ Describe 'Install-Strongbox.ps1' {
             @(Get-Calls $place) | Should -Be 'register \Strongbox test'
         }
 
-        It 'asks for a new shell when age came on the user''s PATH after this one was started' {
+        It 'asks for a new shell when age came on the PATH of <Case> after this one was started' -ForEach @(
+            @{ Case = 'the user'; Folder = 'new tools' }, @{ Case = 'the whole PC'; Folder = 'machine tools' }
+        ) {
             $place = New-Place
             Set-Winget $place 5
-            Add-Age $place (New-Item -ItemType Directory -Path "$($place.User)\new tools").FullName
-            Set-UserValue $place 'Path' '%USERPROFILE%\new tools' 'ExpandString'
+            Add-Age $place (New-Item -ItemType Directory -Path "$($place.User)\$Folder").FullName
+            if ($Case -eq 'the user') { Set-UserValue $place 'Path' '%USERPROFILE%\new tools' 'ExpandString' }
             $result = Install $place
             $result.Code | Should -Be 0 -Because $result.Err
             $result.Out | Should -Match 'age is there.*Start a new shell'
@@ -616,6 +643,31 @@ Describe 'Uninstall-Strongbox.ps1' {
             $again.Out | Should -Not -Match 'Removed'
         } finally { $last = Start-Program $pwsh @('-NoProfile', '-File', (Join-Path $source 'bin\strongbox.ps1'), 'serve', 'stop', '--port', $second) $variables }
         $last.Out | Should -Match 'was stopped'
+    }
+
+    It 'removes what a killed install left, and nothing else, when the copy <Case>' -ForEach @(@{ Case = 'is there' }, @{ Case = 'is gone' }) {
+        $place = New-Place
+        if ($Case -eq 'is there') { (Install $place).Code | Should -Be 0 }
+        Add-Leftovers $place
+        $result = Uninstall $place (Get-FreePort)
+        $result.Code | Should -Be 0 -Because $result.Err
+        $parent = Split-Path $place.Copy
+        @(Get-ChildItem -LiteralPath $parent -Force).Name | Should -Be '.old-mine'
+        Remove-Item -LiteralPath "$parent\.old-mine"
+        $null = New-Item -ItemType Directory -Path "$parent\.new-$('c' * 32)"
+        (Uninstall $place (Get-FreePort)).Code | Should -Be 0
+        Test-Path -LiteralPath $parent | Should -BeFalse
+    }
+
+    It 'finishes when what a killed install left is in use, and says which folder that is' {
+        $place = New-Place
+        Add-Leftovers $place
+        $left = "$(Split-Path $place.Copy)\.old-$('a' * 32)"
+        $held = [IO.File]::Open("$left\bin\strongbox.ps1", 'Open', 'Read', 'None')
+        try { $result = Uninstall $place (Get-FreePort) } finally { $held.Dispose() }
+        $result.Code | Should -Be 0 -Because $result.Err
+        $result.Out | Should -Match "$([regex]::Escape($left)) could not be removed"
+        $result.Out | Should -Match 'Done\.'
     }
 
     It 'removes the block from a profile that <Case>' -ForEach @(

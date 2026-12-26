@@ -30,7 +30,7 @@ CompanyName = 'Unknown'
 Copyright = '(c) Jordan Polyak. All rights reserved.'
 
 # Description of the functionality provided by this module
-Description = 'Machine-level dev secrets vault (PowerShell SecretManagement/SecretStore wrapper)'
+Description = 'Keeps the secrets of one Windows user, protected by DPAPI, for scripts and programs'
 
 # Minimum version of the PowerShell engine required by this module
 PowerShellVersion = '7.0'
@@ -69,16 +69,38 @@ PowerShellVersion = '7.0'
 # NestedModules = @()
 
 # Functions to export from this module, for best performance, do not use wildcards and do not delete the entry, use an empty array if there are no functions to export.
-FunctionsToExport = '*'
+FunctionsToExport = @(
+    'Export-StrongboxBackup'
+    'Get-StrongboxSecret'
+    'Get-StrongboxSecretList'
+    'Get-StrongboxSentList'
+    'Import-StrongboxBackup'
+    'Import-StrongboxSecretEnv'
+    'Invoke-StrongboxBackup'
+    'Invoke-StrongboxRun'
+    'New-StrongboxPageToken'
+    'New-StrongboxPassword'
+    'New-StrongboxRecoveryKey'
+    'Protect-StrongboxText'
+    'Receive-StrongboxBackup'
+    'Remove-StrongboxSecret'
+    'Send-StrongboxSecret'
+    'Set-StrongboxBackupHost'
+    'Set-StrongboxNote'
+    'Set-StrongboxSecret'
+    'Show-StrongboxSecret'
+    'Test-Strongbox'
+    'Test-StrongboxSecret'
+)
 
 # Cmdlets to export from this module, for best performance, do not use wildcards and do not delete the entry, use an empty array if there are no cmdlets to export.
-CmdletsToExport = '*'
+CmdletsToExport = @()
 
 # Variables to export from this module
-VariablesToExport = '*'
+VariablesToExport = @()
 
 # Aliases to export from this module, for best performance, do not use wildcards and do not delete the entry, use an empty array if there are no aliases to export.
-AliasesToExport = '*'
+AliasesToExport = @()
 
 # DSC resources to export from this module
 # DscResourcesToExport = @()

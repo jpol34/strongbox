@@ -11,13 +11,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Pester, Pode and SecretManagement/SecretStore
+      - name: Install Pester and Pode
         shell: pwsh
         run: |
           Install-Module -Name Pester -MinimumVersion 5.0.0 -Force -SkipPublisherCheck -Scope CurrentUser
           Install-Module -Name Pode -RequiredVersion 2.14.1 -Force -Scope CurrentUser
-          Install-Module -Name Microsoft.PowerShell.SecretManagement -Force -Scope CurrentUser
-          Install-Module -Name Microsoft.PowerShell.SecretStore -Force -Scope CurrentUser
 
       - name: Install age
         shell: pwsh
