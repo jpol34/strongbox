@@ -2,10 +2,11 @@ let secrets = [];
 const REVEAL_TIMEOUT_MS = 15000;
 const TOKEN_STORAGE_KEY = 'strongbox.token';
 const NOT_RUNNING = "Strongbox's page is not running. Run strongbox serve start.";
+const STILL_RUNNING = 'A change is still running. Try again in a moment.';
 const SEVERAL_LINES = 'Use `strongbox set NAME -` for a value with several lines.';
 
 function token() {
-  return document.getElementById('token').value;
+  return document.getElementById('token').value.trim();
 }
 
 // Returns the body of the server's answer. Throws an error with the text to show, and the status if there was an answer.
@@ -84,6 +85,7 @@ function addTargets(cell, targets, projectsByTarget) {
     const target = addText(cell, 'span', 'target', shown);
     target.title = `${t.name} (${t.project})`;
     if (t.outOfDate) addMark(target, 'out of date');
+    if (t.mayHold) addMark(target, 'may hold');
     if (t.unknown) addMark(target, 'contents unknown');
   });
 }
@@ -239,7 +241,11 @@ function closeModal() {
 
 // Runs one change at a time, then loads the list again and closes the form it came from.
 async function changeSecret(action, body, done) {
-  if (changing) return;
+  if (changing) {
+    resetDeleteButton();
+    showModalStatus(STILL_RUNNING, true);
+    return;
+  }
   changing = true;
   const turn = modalTurn;
   try {
@@ -250,8 +256,9 @@ async function changeSecret(action, body, done) {
   } catch (err) {
     if (turn === modalTurn) showModalStatus(`Error: ${err.message}`, true);
   } finally {
-    resetDeleteButton();
     changing = false;
+    if (turn === modalTurn) resetDeleteButton();
+    else if (document.getElementById('modal-status').textContent === STILL_RUNNING) showModalStatus('', false);
   }
 }
 
@@ -300,6 +307,11 @@ document.getElementById('modal-value').addEventListener('drop', (e) => refuseSev
 
 document.getElementById('secret-modal').addEventListener('click', (e) => {
   if (e.target === e.currentTarget) closeModal();
+});
+
+// Every way out ends here, Escape included, so that a closed form holds no typed value.
+document.getElementById('secret-modal').addEventListener('close', () => {
+  document.getElementById('modal-value').value = '';
 });
 
 document.getElementById('reveal-close').addEventListener('click', closeRevealModal);

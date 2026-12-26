@@ -60,7 +60,7 @@ rules.
 - **Input** (`.input`): consistent height/padding/border/focus-ring across text and password
   fields.
 - **Badge** (`.badge`, `.badge-warn`): pill shape, `--text-xs`. Marks, in words, a target whose copy is
-  out of date or whose contents are unknown, and a secret whose record is damaged or cannot be opened.
+  out of date, that may hold a copy because a send was cut off, or whose contents are unknown, and a secret whose record is damaged or cannot be opened.
 - **Notice** (`.notice`): a full-width strip above the table for the backup warning. Hidden when there is none.
 - **Table** (`.table`): hairline row dividers, hover highlight via `--surface-raised`, monospace
   name column, fixed per-column widths (`table-layout: fixed`) so a long name or purpose
@@ -94,6 +94,7 @@ clears the saved copy, and a failed load opens the settings, where the server's 
   put the value on the clipboard, and the server clears it 30s later if it still holds that value. The browser never
   reads or writes the clipboard itself.
 - Names and notes are put in the page as text, never as markup, because any program can write them.
+- The value field is emptied whenever its form closes: Save, Delete, Cancel, Escape or a click beside it.
 - The value field holds one line. A paste or drop with a line break is refused with the command that takes several lines.
 - A new secret's owner is filled in from the name's prefix (`tools.` gives `tools`) until you type one.
 - Focus states: buttons get an `--accent` outline (`:focus-visible`); text inputs get an
@@ -104,4 +105,5 @@ clears the saved copy, and a failed load opens the settings, where the server's 
   from "no secrets match "x"" (loaded, but the search filtered everything out) - same `#empty`
   element, different copy depending on which case it is.
 - Every failed action shows the server's own text, or says that the page's server is not running when there is no
-  answer. A form runs one change at a time.
+  answer. The page runs one change at a time: until it ends and the list is loaded again, Save and Delete
+  say that a change is still running.

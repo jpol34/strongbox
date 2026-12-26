@@ -67,7 +67,9 @@ function Get-StrongboxPageList {
                         name      = $_.Group[0].Target
                         project   = $_.Group[0].Project
                         outOfDate = $_.Group.State -contains 'out of date'
-                        unknown   = $_.Group.State -contains 'unknown'
+                        mayHold   = $_.Group.State -contains 'may hold'
+                        # Any other state counts as unknown, so that no copy looks good by default.
+                        unknown   = @($_.Group.State | Where-Object { $_ -notin 'current', 'out of date', 'may hold' }).Count -gt 0
                     }
                 })
         }
