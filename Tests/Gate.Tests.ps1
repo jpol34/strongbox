@@ -437,8 +437,18 @@ $result = & (Get-Module Strongbox) {
     while (-not [IO.File]::Exists("$Signals/go")) { Start-Sleep -Milliseconds 5 }
     $first = [datetime]::UtcNow.Ticks
     $problem = $null
-    try { foreach ($n in 1..100) { $null = Read-StrongboxValue -Record $record -Use code } } catch { $problem = "$_" }
-    [ordered]@{ problem = $problem; first = $first; last = [datetime]::UtcNow.Ticks }
+    $count = 0
+    $deadline = [datetime]::UtcNow.AddMinutes(2)
+    try {
+        # A fast reader goes on until the slowest has begun, so that all eight overlap.
+        while ($count -lt 100 -or [IO.Directory]::GetFiles($Signals, 'began-*').Count -lt 8) {
+            if ([datetime]::UtcNow -gt $deadline) { throw 'The other readers did not begin within two minutes.' }
+            $null = Read-StrongboxValue -Record $record -Use code
+            $count++
+            if ($count -eq 1) { [IO.File]::WriteAllText("$Signals/began-$Id", '') }
+        }
+    } catch { $problem = "$_" }
+    [ordered]@{ problem = $problem; name = "x$Id"; reads = $count; first = $first; last = [datetime]::UtcNow.Ticks }
 } $Signals $Id
 [IO.File]::WriteAllText("$Signals/result-$Id.json", ($result | ConvertTo-Json))
 '@)
@@ -466,9 +476,13 @@ $result = & (Get-Module Strongbox) {
         $results.problem | Where-Object { $_ } | Should -BeNullOrEmpty
         ($results.first | Measure-Object -Maximum).Maximum | Should -BeLessThan ($results.last | Measure-Object -Minimum).Minimum
         $lines = @(Get-LogLine)
-        $lines | Should -HaveCount 800
-        @($lines | Group-Object name | ForEach-Object Count) | Should -Be (@(100) * 8)
-        @($lines | Group-Object process | ForEach-Object Count) | Should -Be (@(100) * 8)
+        $lines | Should -HaveCount ($results.reads | Measure-Object -Sum).Sum
+        foreach ($result in $results) {
+            $own = @($lines | Where-Object name -CEQ $result.name)
+            $own | Should -HaveCount $result.reads
+            @($own.process | Sort-Object -Unique) | Should -HaveCount 1
+        }
+        @($lines.process | Sort-Object -Unique) | Should -HaveCount 8
     }
 }
 
