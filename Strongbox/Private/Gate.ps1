@@ -106,3 +106,48 @@ function Read-StrongboxValue {
         $value
     }
 }
+
+function ConvertTo-StrongboxBackupKeyBytes {
+    # The content of backup-keys.json: a SHA-256 of the protected bytes, then those bytes. Windows opens protected bytes
+    # with some of them changed or added, so the hash is what shows any change.
+    param([Parameter(Mandatory)][string] $CheckKey, [Parameter(Mandatory)][string] $RecoveryRecipient)
+    $json = [ordered]@{ format = 1; checkKey = $CheckKey; recoveryRecipient = $RecoveryRecipient } | ConvertTo-Json -Compress
+    $protected = Protect-StrongboxBytes -Bytes $script:StrongboxUtf8.GetBytes($json)
+    , [byte[]]([Security.Cryptography.SHA256]::HashData($protected) + $protected)
+}
+
+function Read-StrongboxBackupKeys {
+    <#
+    .SYNOPSIS
+        Returns CheckKey, the private restore-check key, and RecoveryRecipient, the public recovery key.
+    #>
+    $ErrorActionPreference = 'Stop'
+    $storeHome = Get-StrongboxHome
+    $path = [IO.Path]::Combine($storeHome, 'backup-keys.json')
+    try {
+        $bytes = Read-StrongboxFile -Path $path
+    } catch [IO.DirectoryNotFoundException] {
+        throw (New-StrongboxStoreAbsentError -StoreHome $storeHome)
+    } catch {
+        throw (New-StrongboxError -Id 'StrongboxKeysBlocked' -Category ResourceBusy -Message "The backup keys in '$path' cannot be opened, perhaps because another program is using the file ($($_.Exception.GetBaseException().GetType().Name)). Try again once that program has closed it.")
+    }
+    if ($null -eq $bytes) {
+        throw (New-StrongboxError -Id 'StrongboxKeysAbsent' -Category ResourceUnavailable -Message "There are no backup keys yet, so no backup can be made. Run 'strongbox backup key' in a terminal.")
+    }
+
+    $keys = $null
+    $hash = [Security.Cryptography.SHA256]::HashSizeInBytes
+    if ($bytes.Length -gt $hash) {
+        $protected = [byte[]]$bytes[$hash..($bytes.Length - 1)]
+        if ([Linq.Enumerable]::SequenceEqual([Security.Cryptography.SHA256]::HashData($protected), [byte[]]$bytes[0..($hash - 1)])) {
+            try {
+                $opened = [Security.Cryptography.ProtectedData]::Unprotect($protected, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)
+                $keys = $script:StrongboxValueUtf8.GetString($opened) | ConvertFrom-Json
+            } catch { }
+        }
+    }
+    if ($keys.format -ne 1 -or -not $keys.checkKey -or -not $keys.recoveryRecipient) {
+        throw (New-StrongboxError -Id 'StrongboxKeysDamaged' -Category InvalidData -Message "The backup keys in '$path' cannot be used: the file is damaged, or it was protected under another Windows account. Until new keys are made with -Replace, no backup can be made. The recovery key you saved still opens the backups you have.")
+    }
+    [pscustomobject]@{ CheckKey = $keys.checkKey; RecoveryRecipient = $keys.recoveryRecipient }
+}
