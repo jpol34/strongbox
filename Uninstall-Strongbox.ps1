@@ -111,5 +111,15 @@ if ([IO.Directory]::Exists($folder)) {
     [IO.Directory]::Delete($folder, $true)
     Write-Host "Removed $folder."
 }
+if ([IO.Directory]::Exists($parent)) {
+    # What killed installs left beside the copy.
+    foreach ($left in [IO.Directory]::GetDirectories($parent)) {
+        if ([IO.Path]::GetFileName($left) -notmatch '\A\.(new|old)-[0-9a-f]{32}\z') { continue }
+        try {
+            [IO.Directory]::Delete($left, $true)
+            Write-Host "Removed $left."
+        } catch { Write-Host "$left could not be removed. Delete it by hand." -ForegroundColor Yellow }
+    }
+}
 if ([IO.Directory]::Exists($parent) -and -not [IO.Directory]::GetFileSystemEntries($parent).Count) { [IO.Directory]::Delete($parent) }
 Write-Host 'Done. Every secret and backup is still in the home folder.'

@@ -317,7 +317,7 @@ Describe 'A running page server' {
     ) {
         if (-not (Test-Path -LiteralPath (Join-Path $script:server.Home 'store' '*OLD*'))) { Save 'tools.OLD' 'made-up' }
         $before = Get-State
-        $text = $Method -eq 'POST' ? '{ "name": "tools.OLD", "value": "made-up-2", "usedBy": [], "rotationDays": null }' : ''
+        $text = $Method -eq 'POST' ? '{ "name": "tools.OLD", "value": "made-up-2" }' : ''
         foreach ($headers in @{}, @{ Authorization = 'Bearer old' }) {
             $answer = Send-Request $script:server $Path -Method $Method -Text $text -Headers $headers
             $answer.Status | Should -Be $Status

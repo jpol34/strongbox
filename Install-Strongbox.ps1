@@ -63,6 +63,14 @@ function Test-SameCopy {
     $true
 }
 
+function Remove-Leftover {
+    # What killed installs left beside the copy, of the kinds given.
+    param([string] $Parent, [string] $Kinds)
+    foreach ($left in [IO.Directory]::GetDirectories($Parent)) {
+        if ([IO.Path]::GetFileName($left) -match "\A\.($Kinds)-[0-9a-f]{32}\z") { try { [IO.Directory]::Delete($left, $true) } catch { } }
+    }
+}
+
 function Install-Copy {
     # The new copy is made beside the old one and then takes its place, so no shell loads half of it.
     param([Collections.IDictionary] $Files, [string] $Folder)
@@ -83,10 +91,7 @@ function Install-Copy {
         # Also runs after Ctrl+C, which can come between the two moves.
         if (-not [IO.Directory]::Exists($Folder) -and [IO.Directory]::Exists($old)) { try { [IO.Directory]::Move($old, $Folder) } catch { } }
         # An old copy goes only when there is one in its place. What stays now, also of a killed run, goes at the next install.
-        $done = [IO.Directory]::Exists($Folder) ? 'new|old' : 'new'
-        foreach ($left in [IO.Directory]::GetDirectories($parent)) {
-            if ([IO.Path]::GetFileName($left) -match "\A\.($done)-[0-9a-f]{32}\z") { try { [IO.Directory]::Delete($left, $true) } catch { } }
-        }
+        Remove-Leftover $parent ([IO.Directory]::Exists($Folder) ? 'new|old' : 'new')
     }
 }
 
@@ -298,7 +303,10 @@ try {
     if ((Test-ProfileChange $cli) -and ([IO.File]::Exists($ProfilePath) -or [IO.Directory]::Exists($ProfilePath))) { (Open-Profile Open).Dispose() }
 } catch { throw "Nothing was installed: $($_.Exception.GetBaseException().Message)" }
 
-if (Test-SameCopy $files $folder) { Write-Host "Strongbox $version is there already, in $folder." } else {
+if (Test-SameCopy $files $folder) {
+    Remove-Leftover ([IO.Path]::GetDirectoryName($folder)) 'new|old'
+    Write-Host "Strongbox $version is there already, in $folder."
+} else {
     Install-Copy $files $folder
     Write-Host "Installed Strongbox $version in $folder."
 }
@@ -317,8 +325,8 @@ Install-Pode
 $profileProblem = $null
 try { Set-ProfileBlock $cli } catch { $profileProblem = $_.Exception.GetBaseException().Message }
 Add-UserFolder 'Path' (Join-Path $folder 'bin')
-# PowerShell looks in this one folder without being told.
-if ($ModulesPath.TrimEnd('\') -ne (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'PowerShell\Modules')) { Add-UserFolder 'PSModulePath' $ModulesPath }
+# PowerShell looks in this one folder without being told. Without DoNotVerify, Windows names no folder that does not exist yet.
+if ($ModulesPath.TrimEnd('\') -ne (Join-Path ([Environment]::GetFolderPath('MyDocuments', 'DoNotVerify')) 'PowerShell\Modules')) { Add-UserFolder 'PSModulePath' $ModulesPath }
 Install-DailyTask $cli
 if ($profileProblem) { throw "Strongbox $version is installed, but the command 'strongbox' could not be put in the profile. Run this again once that is solved: $profileProblem" }
 Write-Host "Done. Open a new shell to use the command 'strongbox'."

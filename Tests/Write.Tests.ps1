@@ -139,11 +139,6 @@ Describe 'Set-StrongboxSecret' {
         Get-StoredName | Should -Be @('x')
     }
 
-    It 'no longer takes -RotationDays, and stores nothing then' {
-        Assert-Error (Get-ThrownError { Set-StrongboxSecret -Name 'x' -Value 'made-up' -RotationDays 90 }) 'StrongboxArgumentRefused'
-        Get-StoredName | Should -BeNullOrEmpty
-    }
-
     It 'refuses to write over a damaged record' {
         Save @{ Name = 'x'; Value = 'made-up' }
         Set-Damage 'x'

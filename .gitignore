@@ -1,9 +1,6 @@
-migration/*.csv
+# Files of version 1 that can still lie in a checkout and are private.
+manifest.json
 ui/.token
 ui/audit.log
 ui/.certs
-
-# Real manifest documents your own vault's internal topology (system names, hostnames, client
-# names, etc.) even though it never contains secret values - keep it local-only. Commit
-# manifest.example.json instead.
-manifest.json
+migration/*.csv
