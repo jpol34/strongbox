@@ -347,7 +347,8 @@ function Get-StrongboxClipboard { [IO.File]::ReadAllText('$clipboardFile') }
                 foreach ($value in 'a,b', '0070,0123', '{abc}', '70', '-tok:x,y', '-tok:', '-ab.cd', '(0070)', ' a ') { @{ Shell = $shell; Typed = "'$value'"; Value = $value } }
             }
             @{ Shell = 'profile function'; Typed = "`"one``r``ntwo`""; Value = "one`r`ntwo" }
-            @{ Shell = 'profile function'; Typed = "'-tok:' --purpose x"; Value = '-tok:' }
+            @{ Shell = 'profile function'; Typed = "--purpose x '-tok:'"; Value = '-tok:' }
+            @{ Shell = 'profile function'; Typed = '-- 0070'; Value = '0070' }
             @{ Shell = 'profile function'; Typed = "$([char]0x2013)abc"; Value = "$([char]0x2013)abc" }
             @{ Shell = 'profile function'; Typed = '(Get-Content one.txt)'; Value = 'made-up-1' }
             @{ Shell = 'profile function'; Typed = '(Write-Output 0070)'; Value = '0070' }
@@ -366,7 +367,7 @@ function Get-StrongboxClipboard { [IO.File]::ReadAllText('$clipboardFile') }
                 # Numbers without the text that was typed
                 '70', '(0070)', '$number', '(1.50)', '(1e20)', '([long]70)', '([bigint]70)', '([DayOfWeek]1)'
                 # Words that PowerShell cuts in two
-                '-tok:x', '-tok: x', '-tok:0070', '-tok:(0070)', '-tok:x,y', '-tok:$null', '-tok: --real', '-tok.made-up', '--purpose -tok.made-up'
+                '-tok:x', '-tok: x', '-tok:0070', '-tok:(0070)', '-tok:x,y', '-tok:$null', '-tok: --real', '-- -tok:x', '-- -tok: --real', '-- (0070)', "'-tok:' --real", "$([char]0x2013)tok: --real", '-tok.made-up', '--purpose -tok.made-up'
                 # Other objects
                 '{0070}', '-tok:{0070}', '@{a=0070}', '(ConvertTo-SecureString 0070 -AsPlainText -Force)', '$null', '$true', '([char]65)', '([guid]::Empty)', '(Get-Item two.txt)', '([datetime]::Now)', '([pscustomobject]@{ a = 70 })', '([uri]"made-up")'
             )

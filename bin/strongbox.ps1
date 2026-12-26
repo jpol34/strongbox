@@ -111,8 +111,8 @@ function ConvertTo-WordList {
     $previous = ''
     for ($i = 0; $i -lt $Items.Count; $i++) {
         # PowerShell splits an unquoted -a:b after the colon and -a.b before the dot, and gives '-a: b' just as -a:b.
-        # Only a word that it took for a parameter has this property.
-        $isParameter = $i + 1 -lt $Items.Count -and $Items[$i] -is [string] -and $Items[$i].PSObject.Properties['<CommandParameterName>']
+        # A quoted '-a:' before another word looks the same here. It takes the three longer dashes for a dash too.
+        $isParameter = $i + 1 -lt $Items.Count -and $Items[$i] -is [string] -and $Items[$i] -match '\A[-\u2013-\u2015][^-]'
         $hasRest = $isParameter -and $Items[$i].EndsWith(':')
         if ($isSet) {
             $isNote = $previous -in '--purpose', '--owner' -or "$(@($Items[$i])[0])" -match '\A--(purpose|owner)='
