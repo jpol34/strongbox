@@ -111,7 +111,7 @@ function Invoke-StrongboxPageAction {
                 $body = $answer.Content.ReadAsStringAsync().GetAwaiter().GetResult()
                 $json = $null
                 if ("$($answer.Content.Headers.ContentType)" -like 'application/json*') { $json = ConvertFrom-Json $body -DateKind String -NoEnumerate }
-                [pscustomobject]@{ Status = [int]$answer.StatusCode; Text = $body; Json = $json; Headers = "$($answer.Headers)" }
+                [pscustomobject]@{ Status = [int]$answer.StatusCode; Text = $body; Json = $json; Headers = $answer.Headers.ToString() }
             } finally { $answer.Dispose() }
         } finally { $request.Dispose() }
     }
@@ -187,7 +187,8 @@ Describe 'A running page server' {
         foreach ($path in '/Start-StrongboxUi.ps1', '/%2e%2e/Start-StrongboxUi.ps1', '/..%5cStart-StrongboxUi.ps1') {
             $other = Send-Request $script:server $path -Method GET -Headers @{}
             $other.Status | Should -BeGreaterOrEqual 400
-            $other.Text | Should -Not -Match 'Pode'
+            # The error page is Pode's own, so its name alone shows nothing.
+            $other.Text | Should -Not -Match 'Start-PodeServer'
         }
     }
 
@@ -286,6 +287,12 @@ Describe 'A running page server' {
         Get-State | Should -Be $before
     }
 
+    It 'knows the installed version of Pode' {
+        # With another one the start takes several times as long, and 'serve start' waits ten seconds.
+        $text = [IO.File]::ReadAllText($script:script)
+        $text | Should -Match "'$([regex]::Escape((Get-Module Pode -ListAvailable | Sort-Object Version | Select-Object -Last 1).Version))'"
+    }
+
     It 'answers a failure in a route with a fixed text' {
         $answer = Invoke-Page save @{ name = 'KEY2'; mode = 'add'; value = 'made-up'; owner = 'FAULT' }
         $answer.Status | Should -Be 500
@@ -294,8 +301,8 @@ Describe 'A running page server' {
 
     It 'quotes nothing of a request that cannot be read' {
         $answer = Send-Request $script:server '/api/page/save' -Text '{ "name": "KEY3", "value": made-up }'
-        $answer.Status | Should -Be 400
-        $answer.Text | Should -Not -Match 'made-up'
+        $answer.Status | Should -Be 500
+        $answer.Text | Should -BeExactly '{"error":"The web page could not do this."}'
     }
 
     It 'never writes a value to its output' {
@@ -384,6 +391,20 @@ Describe 'A page server that cannot start' {
         $run.Process.WaitForExit(60000) | Should -BeTrue
         $run.Process.ExitCode | Should -Be 1
         Read-Shared $run.Err | Should -Match 'Install-Strongbox\.ps1'
+    }
+
+    It 'starts with another version of Pode, whose inside it does not know' {
+        $real = $script:script
+        $tree = New-Folder
+        foreach ($folder in 'ui', 'Strongbox') { Copy-Item -LiteralPath (Join-Path $script:tree $folder) -Destination (Join-Path $tree $folder) -Recurse }
+        $script:script = Join-Path $tree 'ui' 'Start-StrongboxUi.ps1'
+        $text = [IO.File]::ReadAllText($script:script)
+        $text | Should -Match "'2\.14\.1'"
+        [IO.File]::WriteAllText($script:script, $text.Replace("'2.14.1'", "'0.0.1'"))
+        try { $script:server = Start-Server } finally { $script:script = $real }
+        (Invoke-Page list).Status | Should -Be 200
+        Stop-Server $script:server
+        $script:server.Process.ExitCode | Should -Be 0
     }
 
     It 'finds the module one folder up, as it is installed, and says so when there is none' {
