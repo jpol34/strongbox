@@ -127,7 +127,10 @@ function Write-StrongboxSentNotice {
     $lines = try {
         foreach ($row in Get-StrongboxSentList) {
             $target = "Target '$($row.Target)' of '$($row.Project)'"
-            if (-not $row.Name) {
+            if (-not $row.Name -and -not $row.Damaged -and -not $row.Blocked) {
+                $where = $row.Settled.Count ? " somewhere other than $($row.Settled -join ' or ')" : ''
+                "$target may hold an old copy of '$Name'${where}: a list of what was sent to it was damaged and restored from a backup, so some sends may be missing from it."
+            } elseif (-not $row.Name) {
                 "$target may hold a copy of '$Name': the record of what it holds cannot be read."
             } elseif ([string]::Equals($row.Name, $Name, 'OrdinalIgnoreCase') -and $row.State -notin 'current', 'may hold') {
                 $place = $row.Place ? " at $($row.Place)" : ''
