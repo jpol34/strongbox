@@ -101,6 +101,12 @@ static class Stub {
                 Set-Content -LiteralPath $path -Value "function strongbox { if (`$MyInvocation.ExpectingInput) { `$input | & '$cli' @args } else { & '$cli' @args } }`n$($Before)strongbox $Line`nexit `$LASTEXITCODE" -Encoding utf8BOM
                 Start-Program (Join-Path $PSHOME 'pwsh.exe') '-NoProfile', '-File', $path
             }
+            '&' {
+                $path = Join-Path $TestDrive "$([guid]::NewGuid().ToString('N')).ps1"
+                Set-Content -LiteralPath $path -Value "$($Before)& '$cli' $Line`nexit `$LASTEXITCODE" -Encoding utf8BOM
+                Start-Program (Join-Path $PSHOME 'pwsh.exe') '-NoProfile', '-File', $path
+            }
+            'pwsh -Command' { Start-Program (Join-Path $PSHOME 'pwsh.exe') '-NoProfile', '-Command', "$($Before)& '$cli' $Line" }
             'Bash' { Start-Program $bash '-c', "strongbox $Line" }
             'cmd' { Start-Program (Join-Path ([Environment]::SystemDirectory) 'cmd.exe') (@('/d', '/c', 'strongbox') + $Line.Split(' ')) }
         }
@@ -324,25 +330,61 @@ function Get-StrongboxClipboard { [IO.File]::ReadAllText('$clipboardFile') }
             Get-Stored 'made.key' | Should -BeExactly 'made-up-value-1'
         }
 
-        It 'keeps <Value> as it was typed at <Shell>' -ForEach @(
-            foreach ($shell in 'pwsh -File', 'profile function', 'Bash', 'cmd') {
-                foreach ($value in '--abc123token', '-ab:cd', '/made/up', '0070') { @{ Shell = $shell; Value = $value } }
+        It 'stores the word <Word> as it was typed at <Shell>' -ForEach @(
+            foreach ($shell in 'pwsh -File', 'profile function', '&', 'pwsh -Command', 'Bash', 'cmd') {
+                foreach ($word in '/made/up', '0070', '1.50', '0x10', '10kb', '1e3', '-5', '-v', 'a=b', 'a:b') { @{ Shell = $shell; Word = $word } }
+            }
+            foreach ($shell in 'pwsh -File', 'Bash', 'cmd') {
+                foreach ($word in '70', '-ab:cd', '-ab:0070', '-ab.cd', '-tok:', '0070,0123') { @{ Shell = $shell; Word = $word } }
             }
         ) {
-            (Invoke-Typed "set made.key $Value" $Shell).Code | Should -Be 0
-            Get-Stored 'made.key' | Should -BeExactly $Value
+            (Invoke-Typed "set made.key $Word" $Shell).Code | Should -Be 0
+            Get-Stored 'made.key' | Should -BeExactly $Word
         }
 
-        It 'keeps "<Typed>" from a PowerShell session as "<Value>"' -ForEach @(
-            @{ Typed = 'a,b'; Value = 'a,b' }, @{ Typed = '-tok:x,y'; Value = '-tok:x,y' }, @{ Typed = '-tok:007'; Value = '-tok:007' }
-            @{ Typed = "'0070,0123'"; Value = '0070,0123' }, @{ Typed = "'{abc}'"; Value = '{abc}' }, @{ Typed = '1.50'; Value = '1.50' }
+        It 'stores the text <Typed> from a PowerShell session (<Shell>)' -ForEach @(
+            foreach ($shell in 'profile function', '&', 'pwsh -Command') {
+                foreach ($value in 'a,b', '0070,0123', '{abc}', '70', '-tok:x,y', '-tok:', '-ab.cd', '(0070)', ' a ') { @{ Shell = $shell; Typed = "'$value'"; Value = $value } }
+            }
+            @{ Shell = 'profile function'; Typed = "`"one``r``ntwo`""; Value = "one`r`ntwo" }
+            @{ Shell = 'profile function'; Typed = "'-tok:' --purpose x"; Value = '-tok:' }
+            @{ Shell = 'profile function'; Typed = "$([char]0x2013)abc"; Value = "$([char]0x2013)abc" }
+            @{ Shell = 'profile function'; Typed = '(Get-Content one.txt)'; Value = 'made-up-1' }
+            @{ Shell = 'profile function'; Typed = '(Write-Output 0070)'; Value = '0070' }
+            @{ Shell = 'profile function'; Typed = '(Get-Content two.txt -Raw)'; Value = "made-up-1`r`nmade-up-2" }
         ) {
-            (Invoke-Typed "set made.key $Typed" 'profile function').Code | Should -Be 0
+            [IO.File]::WriteAllText((Join-Path $folder 'one.txt'), 'made-up-1')
+            [IO.File]::WriteAllText((Join-Path $folder 'two.txt'), "made-up-1`r`nmade-up-2")
+            (Invoke-Typed "set made.key $Typed" $Shell).Code | Should -Be 0
             Get-Stored 'made.key' | Should -BeExactly $Value
         }
 
-        It 'refuses "<Line>", which PowerShell has changed, and stores nothing' -ForEach @(
-            foreach ($word in '0070,0123', 'abc,007', '1.50,2', '-tok:1,07', '--tok:a,07', 'a,(1,2)', '{0070}', '-tok:{0070}', '@{a=0070}', '(ConvertTo-SecureString 0070 -AsPlainText -Force)') { @{ Line = "set made.key $word" } }
+        It 'refuses "<Words>" from a PowerShell session (<Shell>), and stores nothing' -ForEach @(
+            $kinds = @(
+                # Arrays
+                'a,b', 'a, b', '(Get-Content two.txt)', '$lines', "(, 'made-up-1')", '@()', '0070,0123', 'abc,007', '1.50,2', '--tok:a,07', 'a,(1,2)'
+                # Numbers without the text that was typed
+                '70', '(0070)', '$number', '(1.50)', '(1e20)', '([long]70)', '([bigint]70)', '([DayOfWeek]1)'
+                # Words that PowerShell cuts in two
+                '-tok:x', '-tok: x', '-tok:0070', '-tok:(0070)', '-tok:x,y', '-tok:$null', '-tok: --real', '-tok.made-up', '--purpose -tok.made-up'
+                # Other objects
+                '{0070}', '-tok:{0070}', '@{a=0070}', '(ConvertTo-SecureString 0070 -AsPlainText -Force)', '$null', '$true', '([char]65)', '([guid]::Empty)', '(Get-Item two.txt)', '([datetime]::Now)', '([pscustomobject]@{ a = 70 })', '([uri]"made-up")'
+            )
+            foreach ($kind in $kinds) { @{ Shell = 'profile function'; Words = "made.key $kind" } }
+            foreach ($shell in '&', 'pwsh -Command') { foreach ($kind in 'a,b', '(Get-Content two.txt)', '70', '(0070)', '-tok:x', '{0070}') { @{ Shell = $shell; Words = "made.key $kind" } } }
+            @{ Shell = 'profile function'; Words = 'made.key, made-up-1' }
+            @{ Shell = 'profile function'; Words = 'made.key --purpose x $lines' }
+        ) {
+            [IO.File]::WriteAllText((Join-Path $folder 'two.txt'), "made-up-1`r`nmade-up-2")
+            $result = Invoke-Typed "set $Words" $Shell '$number = 0070; $lines = ''made-up-1'', ''made-up-2''; '
+            $result.Code | Should -Be 1
+            $result.Out | Should -BeExactly ''
+            $result.Err | Should -Match 'Nothing was stored: PowerShell did not pass a word on'
+            $result.Err | Should -Not -Match '0070|0123|70[ ,]|abc,|1\.5|made-up|tok'
+            Get-Count | Should -Be 0
+        }
+
+        It 'refuses "<Line>", which PowerShell has changed, and does nothing' -ForEach @(
             @{ Line = 'set made.key made-up-value-1 --purpose 0070,0123' }
             @{ Line = 'run stub 0070,0123' }
         ) {
@@ -350,8 +392,28 @@ function Get-StrongboxClipboard { [IO.File]::ReadAllText('$clipboardFile') }
             $result.Code | Should -Be 1
             $result.Out | Should -BeExactly ''
             $result.Err | Should -Match 'Nothing was done: PowerShell has changed a word'
-            $result.Err | Should -Not -Match '0070|0123|70[ ,]|abc,|1\.5'
+            $result.Err | Should -Not -Match '0070|0123|70[ ,]'
             Get-Count | Should -Be 0
+        }
+
+        It 'keeps the notes of "<Notes>" as they were typed' -ForEach @(
+            @{ Notes = '--purpose a,b --owner 70'; Purpose = 'a,b'; Owner = '70' }, @{ Notes = '--purpose=a,b --owner -x:y'; Purpose = 'a,b'; Owner = '-x:y' }
+        ) {
+            (Invoke-Typed "set made.key made-up-value-1 $Notes" 'profile function').Code | Should -Be 0
+            Get-Stored 'made.key' | Should -BeExactly 'made-up-value-1'
+            (Get-Record 'made.key').Purpose | Should -BeExactly $Purpose
+            (Get-Record 'made.key').Owner | Should -BeExactly $Owner
+        }
+
+        It 'refuses <Word> as the value at <Shell>, because it starts with two dashes' -ForEach @(
+            foreach ($shell in 'pwsh -File', 'profile function', '&', 'pwsh -Command', 'Bash', 'cmd') { foreach ($word in '--from-clipbord', '--made=up') { @{ Shell = $shell; Word = $word } } }
+        ) {
+            Save 'made.key' 'made-up-value-1'
+            $result = Invoke-Typed "set made.key $Word" $Shell
+            $result.Code | Should -Be 1
+            $result.Err | Should -Match 'Nothing was stored: the value starts with two dashes'
+            $result.Err | Should -Not -Match 'clipbord|made=up'
+            Get-Stored 'made.key' | Should -BeExactly 'made-up-value-1'
         }
 
         It 'passes a script block on to a program' {
@@ -380,7 +442,7 @@ function Get-StrongboxClipboard { [IO.File]::ReadAllText('$clipboardFile') }
             Get-Count | Should -Be 0
         }
 
-        It 'refuses <Word>, an option of another command, as the value' -ForEach @('--force', '--json', '--stdout', '--length=30' | ForEach-Object { @{ Word = $_ } }) {
+        It 'refuses <Word> as the value, and keeps the one that is there' -ForEach @('--force', '--json', '--stdout', '--length=30', '--', '--made-up' | ForEach-Object { @{ Word = $_ } }) {
             Save 'made.key' 'made-up-value-1'
             (Invoke-Here set made.key $Word).Thrown | Should -Match '^Nothing was stored: .*pipe it in'
             Get-Stored 'made.key' | Should -BeExactly 'made-up-value-1'

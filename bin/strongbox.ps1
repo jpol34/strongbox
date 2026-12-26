@@ -34,7 +34,11 @@ The store
   list [--json]                    List every secret with its notes. Shows no values
   check                            Check that every secret opens, that this repo's are there, and that backups are made
   set <name> [<value>|-]           Store a secret. Without a value it asks for one and hides what you type;
-                                   '-' reads the value from stdin, or from a PowerShell pipeline
+                                   '-' reads the value from stdin, or from a PowerShell pipeline. There, lines are
+                                   joined with a line feed; 'Get-Content -Raw' keeps a file's own line ends. When a
+                                   program pipes in other letters than plain ASCII, run this first:
+                                   [Console]::OutputEncoding = [Text.UTF8Encoding]::new()
+                                   In PowerShell, put single quotes around a value given as an argument
       --from-clipboard             Take the value from the clipboard, and clear the clipboard afterwards
       --purpose X, --owner X       Notes, kept beside the value. Empty text clears one
       --scope project              Store it for one project, where it hides a global secret of the same name
@@ -77,8 +81,8 @@ function ConvertTo-Text {
 }
 
 function ConvertTo-Word {
-    # Refuses what no longer shows the text that was typed, so that no changed value is stored: 0070,0123 comes as the
-    # numbers 70 and 123, and {abc} without its braces. The program of 'run' may get a script block, as any program does.
+    # Refuses what no longer shows the text that was typed: 0070,0123 comes as the numbers 70 and 123, and {abc} without
+    # its braces. The program of 'run' may get a script block, as any program does.
     param([object] $Item, [switch] $IsRun)
     if ($Item -is [array] -and -not @($Item | Where-Object { $_ -isnot [string] }).Count) { return $Item -join ',' }
     $isLost = $Item -is [scriptblock] ? -not $IsRun : ($Item -is [Collections.IEnumerable] -and $Item -isnot [string])
@@ -90,17 +94,40 @@ function ConvertTo-Word {
     ConvertTo-Text $Item
 }
 
+function Test-Typed {
+    # Whether this is one text that shows what was typed. PowerShell gives an unquoted 1.50 as a number that still has its
+    # text. Any other number may have been typed in another way: 70 can come from (0070).
+    param([object] $Item)
+    if ($Item -is [string]) { return $true }
+    $null -ne $Item -and [Type]::GetTypeCode($Item.GetType()) -in 5..15 -and (ConvertTo-Text $Item) -cne "$Item"
+}
+
 function ConvertTo-WordList {
-    # Turns $args back into the words that were typed.
+    # Turns $args back into the words that were typed. For 'set', only a note may be put together from pieces: any other
+    # word can be the value, and is refused unless it is certain.
     param([object[]] $Items)
     $isRun = $Items.Count -and $Items[0] -eq 'run'
+    $isSet = $Items.Count -and $Items[0] -eq 'set'
+    $previous = ''
     for ($i = 0; $i -lt $Items.Count; $i++) {
+        # PowerShell splits an unquoted -a:b after the colon and -a.b before the dot, and gives '-a: b' just as -a:b.
+        # Only a word that it took for a parameter has this property.
+        $isParameter = $i + 1 -lt $Items.Count -and $Items[$i] -is [string] -and $Items[$i].PSObject.Properties['<CommandParameterName>']
+        $hasRest = $isParameter -and $Items[$i].EndsWith(':')
+        if ($isSet) {
+            $isNote = $previous -in '--purpose', '--owner' -or "$(@($Items[$i])[0])" -match '\A--(purpose|owner)='
+            $isCut = $isParameter -and $Items[$i + 1] -is [string] -and $Items[$i + 1].StartsWith('.')
+            if ($isCut -or (-not $isNote -and ($hasRest -or -not (Test-Typed $Items[$i])))) {
+                $message = 'Nothing was stored: PowerShell did not pass a word on as the one text that was typed. Put single quotes around the value, also when it is a number, or pass - and pipe it in, as for several lines.'
+                throw [Management.Automation.ErrorRecord]::new([InvalidOperationException]::new($message), 'StrongboxCommandRefused', 'InvalidArgument', $null)
+            }
+        }
         $word = ConvertTo-Word $Items[$i] -IsRun:$isRun
-        # PowerShell splits a word such as -a:b after the colon.
-        if ($word -match '\A-[^-].*:\z' -and $i + 1 -lt $Items.Count) {
+        if ($hasRest) {
             $i++
             $word += ConvertTo-Word $Items[$i] -IsRun:$isRun
         }
+        $previous = $word
         $word
     }
 }
@@ -185,7 +212,7 @@ function Read-StandardInput {
 }
 
 function Read-PipedValue {
-    # Lines are joined as they stood in a file. A number is refused, because its text can differ from what was typed.
+    # Get-Content gives lines without their line ends, so they are joined with a line feed. A number is refused, because its text can differ from what was typed.
     param([object[]] $Items)
     if (@($Items | Where-Object { $_ -isnot [string] }).Count) { throw 'Nothing was stored: what came in through the pipeline is not text. Put single quotes around it.' }
     ($Items -join "`n").TrimEnd("`r", "`n")
@@ -239,8 +266,8 @@ function Read-NewValue {
     }
     if ($Words.Count -gt 1) {
         if ($Words[1] -eq '-') { return $isPiped ? (Read-PipedValue $piped) : (Read-StandardInput) }
-        if (($Words[1] -split '=', 2)[0] -in [regex]::Matches($usage.Values -join ' ', '--[a-z]+(-[a-z]+)*').Value) {
-            throw "Nothing was stored: the value looks like an option of another command. If it is the value, pass - and pipe it in. Usage: $($usage.set)"
+        if ($Words[1].StartsWith('--')) {
+            throw "Nothing was stored: the value starts with two dashes, and 'set' has no such option. If it is the value, pass - and pipe it in. Usage: $($usage.set)"
         }
         Write-Line "a value given as an argument can stay in the shell's history. Leave it out to be asked for it, or pass - and pipe it in."
         return $Words[1]
@@ -409,7 +436,7 @@ function Invoke-StoreCommand {
             Show-StrongboxSecret -Name $given.Words[0] -To print -Real:([bool]$given.Options['--real'])
         }
         'set' {
-            # The second word is the value, and one that starts with two dashes is a value too.
+            # A second word that starts with two dashes gets through here, because Read-NewValue says how to store such a value.
             $given = Read-Option @read -Valued '--purpose', '--owner', '--scope', '--project' -Switches '--from-clipboard', '--real' -Least 1 -Most 2 -AnyLast
             $name = $given.Words[0]
             $notes = Select-Note $given.Options 'purpose', 'owner', 'scope', 'project'
