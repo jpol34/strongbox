@@ -7,6 +7,7 @@ function Invoke-StrongboxBackup {
         compared with the store. When the last good one still holds what the store holds, no new file is made.
         A failure is kept as lastError in backup-state.json, and the backup stays owed until a later run succeeds.
         That of a daily run is also kept as lastDailyError until a daily run succeeds, and Windows shows a notification.
+        When backup-state.json cannot take it, as when Windows refuses a lock, backup-daily-error.json holds it.
         Waits for another run to end. No backup is ever deleted.
     .PARAMETER Daily
         Also sends the host every backup it lacks, then fetches its newest one, opens it and compares it with the store.
@@ -14,9 +15,14 @@ function Invoke-StrongboxBackup {
     [CmdletBinding()]
     param([switch] $Daily)
     $ErrorActionPreference = 'Stop'
+    $storeHome = $null
     trap {
-        # A notification that cannot be shown must not hide why the run failed.
-        if ($Daily) { try { Show-StrongboxNotification -Text "The daily backup failed. Run 'strongbox check' to see why." } catch { } }
+        # A reason that cannot be kept, or a notification that cannot be shown, must not hide why the run failed.
+        if ($Daily) {
+            $why = $_.Exception.Message
+            try { Set-StrongboxDailyError -StoreHome $storeHome -Message $why } catch { }
+            try { Show-StrongboxNotification -Text "The daily backup failed. Run 'strongbox check' to see why." } catch { }
+        }
         break
     }
     $storeHome = Get-StrongboxHome
@@ -41,6 +47,7 @@ function Invoke-StrongboxBackup {
                         # A daily run has its daily round behind it here, whichever round this was.
                         if ($Daily) { $change.lastDailyError = $null }
                         Set-StrongboxBackupState -StoreHome $storeHome -Change $change
+                        if ($Daily) { Clear-StrongboxDailyError -StoreHome $storeHome }
                         $isDone = Complete-StrongboxBackupDue -StoreHome $storeHome -Id $id
                     } else {
                         # A writer or an import is at work.

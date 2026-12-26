@@ -524,6 +524,33 @@ function Set-StrongboxBackupFault {
     } catch { }
 }
 
+# Why the last daily run failed, when backup-state.json does not say it. Only daily runs write and remove this file, always
+# whole, so it needs no lock: Windows may have refused one.
+$script:StrongboxDailyErrorFile = 'backup-daily-error.json'
+
+function Set-StrongboxDailyError {
+    # Without StoreHome the reason goes to the usual home. A home without backups set up is left alone.
+    param([AllowEmptyString()][string] $StoreHome, [Parameter(Mandatory)][string] $Message)
+    if (-not $StoreHome) {
+        $local = $env:LOCALAPPDATA ? $env:LOCALAPPDATA : [IO.Path]::Combine($env:USERPROFILE, 'AppData\Local')
+        if (-not [IO.Path]::IsPathFullyQualified($local)) { return }
+        $StoreHome = [IO.Path]::Combine($local, 'Strongbox')
+    }
+    if (-not [IO.File]::Exists([IO.Path]::Combine($StoreHome, 'config.json'))) { return }
+    $noted = $null
+    try { $noted = (Read-StrongboxBackupState -StoreHome $StoreHome).lastDailyError } catch { }
+    if ($noted -ceq $Message) {
+        Clear-StrongboxDailyError -StoreHome $StoreHome
+    } else {
+        Write-StrongboxFile -Path ([IO.Path]::Combine($StoreHome, $script:StrongboxDailyErrorFile)) -Bytes $script:StrongboxUtf8.GetBytes((@{ lastDailyError = $Message } | ConvertTo-Json))
+    }
+}
+
+function Clear-StrongboxDailyError {
+    param([Parameter(Mandatory)][string] $StoreHome)
+    Invoke-StrongboxFileAction { [IO.File]::Delete([IO.Path]::Combine($StoreHome, $script:StrongboxDailyErrorFile)) }
+}
+
 # A backup of this name sorts by the time it was made.
 $script:StrongboxBackupName = '\Astrongbox-\d{8}T\d{13}Z\.age\z'
 

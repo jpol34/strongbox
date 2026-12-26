@@ -37,7 +37,17 @@ function Get-StrongboxBackupProblem {
         } catch { $state = $null }
         if (-not $state) { "How the last backups went is unknown, because '$statePath' is damaged or cannot be opened." }
 
-        if ($state.lastDailyError) { "The last daily backup run failed: $($state.lastDailyError)" }
+        $note = $null
+        $dailyError = $state.lastDailyError
+        $errorPath = [IO.Path]::Combine($storeHome, $script:StrongboxDailyErrorFile)
+        try {
+            $note = Read-StrongboxNoteFile -Path $errorPath -Fields 'lastDailyError'
+            if ($note) { $dailyError = $note.lastDailyError ? $note.lastDailyError : $(throw 'No reason.') }
+        } catch {
+            $note = @{}
+            $dailyError = "The reason is unknown, because '$errorPath' is damaged or cannot be opened."
+        }
+        if ($dailyError) { "The last daily backup run failed: $dailyError" }
 
         $noted = @($since, $lastDaily) -ne $null
         if ($state -and $noted) {
@@ -57,10 +67,11 @@ function Get-StrongboxBackupProblem {
                 if (-not $owed) { throw 'No time.' }
                 if ([Math]::Abs(($now - $owed).TotalDays) -gt 1) {
                     "A backup has been owed since $(& $show $owed)."
-                    if ($state -and -not $state.lastError) {
+                    $lastError = $state.lastError ? $state.lastError : ($note ? $dailyError : $null)
+                    if ($state -and -not $lastError) {
                         'No run has reported a failure, so one may be stuck. Restarting Windows ends it.'
-                    } elseif ($state.lastError -cne $state.lastDailyError) {
-                        "The last try failed: $($state.lastError)"
+                    } elseif ($lastError -cne $dailyError) {
+                        "The last try failed: $lastError"
                     }
                 }
             }
