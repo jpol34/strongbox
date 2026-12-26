@@ -38,7 +38,7 @@ The store
                                    joined with a line feed; 'Get-Content -Raw' keeps a file's own line ends. When a
                                    program pipes in other letters than plain ASCII, run this first:
                                    [Console]::OutputEncoding = [Text.UTF8Encoding]::new()
-                                   In PowerShell, put single quotes around a value given as an argument
+                                   In PowerShell, put single quotes around a value or a note given as an argument
       --from-clipboard             Take the value from the clipboard, and clear the clipboard afterwards
       --purpose X, --owner X       Notes, kept beside the value. Empty text clears one
       --scope project              Store it for one project, where it hides a global secret of the same name
@@ -95,39 +95,60 @@ function ConvertTo-Word {
 }
 
 function Test-Typed {
-    # Whether this is one text that shows what was typed. PowerShell gives an unquoted 1.50 as a number that still has its
+    # Whether this is one text that shows what was typed. PowerShell marks a word that it takes for a parameter, such as
+    # the -a of -a[b], and can have cut it at any character. It gives an unquoted 1.50 as a number that still has its
     # text. Any other number may have been typed in another way: 70 can come from (0070).
     param([object] $Item)
+    if ($null -eq $Item -or $Item.PSObject.Properties['<CommandParameterName>']) { return $false }
     if ($Item -is [string]) { return $true }
-    $null -ne $Item -and [Type]::GetTypeCode($Item.GetType()) -in 5..15 -and (ConvertTo-Text $Item) -cne "$Item"
+    [Type]::GetTypeCode($Item.GetType()) -in 5..15 -and (ConvertTo-Text $Item) -cne "$Item"
+}
+
+function Test-CutCall {
+    # Whether PowerShell can have cut a word without a mark, in this call or in one that passed its words on: after a bare
+    # '--', which it drops, or where two words touch, as in 'a'b. The words do not show either, so the calls are read.
+    foreach ($frame in Get-PSCallStack) {
+        $call = $frame.InvocationInfo.Statement
+        # An older PowerShell does not give the call. It is empty where there is none.
+        if ($null -eq $call) { return $true }
+        $tree = [Management.Automation.Language.Parser]::ParseInput($call, [ref] $null, [ref] $null)
+        $typed = $tree.Find({ $args[0] -is [Management.Automation.Language.CommandAst] }, $false)
+        if (-not $typed) { continue }
+        $end = -1
+        foreach ($word in $typed.CommandElements | Select-Object -Skip 1) {
+            # A bare '--' is a parameter whose name is a dash. A script block never passes for a text.
+            if ($word -is [Management.Automation.Language.CommandParameterAst] -and $word.ParameterName -match '\A[-\u2013-\u2015]\z') { return $true }
+            if ($word.Extent.StartOffset -eq $end -and $word -isnot [Management.Automation.Language.ScriptBlockExpressionAst]) { return $true }
+            $end = $word.Extent.EndOffset
+        }
+    }
+    $false
 }
 
 function ConvertTo-WordList {
-    # Turns $args back into the words that were typed. For 'set', only a note may be put together from pieces: any other
-    # word can be the value, and is refused unless it is certain.
+    # Turns $args back into the words that were typed. For 'set', any word can be the value or push another into its
+    # place, so each has to be certain and none is put together from pieces.
     param([object[]] $Items)
-    $isRun = $Items.Count -and $Items[0] -eq 'run'
-    $isSet = $Items.Count -and $Items[0] -eq 'set'
-    $previous = ''
-    for ($i = 0; $i -lt $Items.Count; $i++) {
-        # PowerShell splits an unquoted -a:b after the colon and -a.b before the dot, and gives '-a: b' just as -a:b.
-        # A quoted '-a:' before another word looks the same here. It takes the three longer dashes for a dash too.
-        $isParameter = $i + 1 -lt $Items.Count -and $Items[$i] -is [string] -and $Items[$i] -match '\A[-\u2013-\u2015][^-]'
-        $hasRest = $isParameter -and $Items[$i].EndsWith(':')
-        if ($isSet) {
-            $isNote = $previous -in '--purpose', '--owner' -or "$(@($Items[$i])[0])" -match '\A--(purpose|owner)='
-            $isCut = $isParameter -and $Items[$i + 1] -is [string] -and $Items[$i + 1].StartsWith('.')
-            if ($isCut -or (-not $isNote -and ($hasRest -or -not (Test-Typed $Items[$i])))) {
-                $message = 'Nothing was stored: PowerShell did not pass a word on as the one text that was typed. Put single quotes around the value, also when it is a number, or pass - and pipe it in, as for several lines.'
-                throw [Management.Automation.ErrorRecord]::new([InvalidOperationException]::new($message), 'StrongboxCommandRefused', 'InvalidArgument', $null)
-            }
+    if ($Items.Count -and $Items[0] -eq 'set') {
+        $isCertain = -not (Test-CutCall)
+        # -h only shows the help.
+        foreach ($item in $Items) { $isCertain = $isCertain -and ((Test-Typed $item) -or ($item -is [string] -and $item -eq '-h')) }
+        if (-not $isCertain) {
+            $message = 'Nothing was stored: PowerShell did not pass a word on as the one text that was typed. Put single quotes around the value and each note, also around a number, and leave out a bare --. Or pass - and pipe the value in, as for several lines.'
+            throw [Management.Automation.ErrorRecord]::new([InvalidOperationException]::new($message), 'StrongboxCommandRefused', 'InvalidArgument', $null)
         }
+        return $Items | ForEach-Object { ConvertTo-Text $_ }
+    }
+    $isRun = $Items.Count -and $Items[0] -eq 'run'
+    for ($i = 0; $i -lt $Items.Count; $i++) {
+        # PowerShell splits an unquoted -a:b after the colon, and gives '-a: b' just as -a:b. A quoted '-a:' before another
+        # word is joined to it too. It takes the three longer dashes for a dash.
+        $hasRest = $i + 1 -lt $Items.Count -and $Items[$i] -is [string] -and $Items[$i] -match '\A[-\u2013-\u2015][^-]' -and $Items[$i].EndsWith(':')
         $word = ConvertTo-Word $Items[$i] -IsRun:$isRun
         if ($hasRest) {
             $i++
             $word += ConvertTo-Word $Items[$i] -IsRun:$isRun
         }
-        $previous = $word
         $word
     }
 }
