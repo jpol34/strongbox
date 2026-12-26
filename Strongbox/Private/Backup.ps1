@@ -56,15 +56,17 @@ function Get-StrongboxBackupPayload {
         Returns the whole store and the sent records as the JSON bytes of a backup, values in plain text.
     .DESCRIPTION
         For age's stdin only. Throws when any record cannot be read, and names each one.
+        With -NoLock no writer waits, and the caller must check afterwards that the store did not change meanwhile.
     #>
+    param([switch] $NoLock)
     $ErrorActionPreference = 'Stop'
     $storeHome = Get-StrongboxHome
     # Writers wait while the files are read, so that a backup holds one state of the store.
-    $lock = Enter-StrongboxLock -StoreHome $storeHome
+    $lock = $NoLock ? $null : (Enter-StrongboxLock -StoreHome $storeHome)
     try {
         $records = @(Get-StrongboxRecord -StoreHome $storeHome)
         $sent = @(Get-StrongboxSentRecord -StoreHome $storeHome)
-    } finally { Exit-StrongboxLock -Lock $lock }
+    } finally { if ($lock) { Exit-StrongboxLock -Lock $lock } }
 
     $unusable = @(
         foreach ($record in $records) {
@@ -108,9 +110,20 @@ function Get-StrongboxBackupPayload {
     , $script:StrongboxUtf8.GetBytes($json)
 }
 
+function Write-StrongboxNewFile {
+    # The whole file appears at Path, or none. Fails when there is one already.
+    param([Parameter(Mandatory)][string] $Path, [Parameter(Mandatory)][byte[]] $Bytes)
+    $whole = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+        Write-StrongboxFile -Path $whole -Bytes $Bytes
+        Invoke-StrongboxFileAction { [IO.File]::Move($whole, $Path) }
+    } finally { try { [IO.File]::Delete($whole) } catch { } }
+}
+
 function Write-StrongboxBackup {
     # Writes a backup that each of the recipients' private keys opens. The whole file appears at Path, or none.
-    param([Parameter(Mandatory)][string] $Path, [Parameter(Mandatory)][string[]] $Recipients, [switch] $MakeFolder)
+    # -Payload is what Get-StrongboxBackupPayload returned. Without it the store is read here.
+    param([Parameter(Mandatory)][string] $Path, [Parameter(Mandatory)][string[]] $Recipients, [switch] $MakeFolder, [byte[]] $Payload)
     $ErrorActionPreference = 'Stop'
     foreach ($recipient in $Recipients) {
         if ($recipient -cnotmatch '\Aage1[0-9a-z]+\z') {
@@ -120,16 +133,14 @@ function Write-StrongboxBackup {
     $exists = New-StrongboxError -Id 'StrongboxBackupRefused' -Category ResourceExists -Message "No backup was written: '$Path' exists already, and a backup never replaces a file."
     if ([IO.Path]::Exists($Path)) { throw $exists }
     $arguments = @('-e') + @($Recipients | ForEach-Object { '-r', $_ })
-    $result = Invoke-StrongboxTool -Tool age -Arguments $arguments -InputBytes (Get-StrongboxBackupPayload)
+    $result = Invoke-StrongboxTool -Tool age -Arguments $arguments -InputBytes ($Payload ? $Payload : (Get-StrongboxBackupPayload))
     if ($result.ExitCode -ne 0 -or -not $result.Output.Length) {
         throw (New-StrongboxError -Id 'StrongboxBackupFailed' -Message "No backup was written: age ended with exit code $($result.ExitCode) and $($result.Output.Length) bytes. $($result.ErrorText)".Trim())
     }
-    $whole = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
     try {
         if ($MakeFolder) { $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Path)) }
-        Write-StrongboxFile -Path $whole -Bytes $result.Output
         # Fails when a file has appeared at Path since the check above.
-        try { Invoke-StrongboxFileAction { [IO.File]::Move($whole, $Path) } } finally { try { [IO.File]::Delete($whole) } catch { } }
+        Write-StrongboxNewFile -Path $Path -Bytes $result.Output
     } catch {
         if ([IO.Path]::Exists($Path)) { throw $exists }
         throw (New-StrongboxError -Id 'StrongboxWriteFailed' -Category WriteError -Message "No backup was written: '$Path' could not be written ($($_.Exception.GetBaseException().GetType().Name)).")
@@ -286,7 +297,7 @@ function Restore-StrongboxBackup {
             }
             # Empty text clears a note, so none of the replaced record's notes stays.
             Save-StrongboxRecord -Name $record.Name -Value $record.Value -Purpose "$($record.Purpose)" -Owner "$($record.Owner)" `
-                -Created $record.Created -Changed $record.Changed -ValueId $record.ValueId -StoreHome $into -Force
+                -Created $record.Created -Changed $record.Changed -ValueId $record.ValueId -StoreHome $into -Force -NoBackup
             $done++
         }
         foreach ($item in $Backup.Sent) {
@@ -315,4 +326,451 @@ function Restore-StrongboxBackup {
     if ($kept) { Write-Host "Kept $kept that the store already holds and that can be read. -Force replaces them too." }
     if ($stillDamaged) { Write-Host "Still damaged, because this backup does not hold them: $($stillDamaged -join ', '). Remove them, or restore a backup that does." }
     if ($sentStillDamaged) { Write-Host "Still damaged, because this backup does not hold it: $($sentStillDamaged -join ', '). $script:StrongboxSentAdvice" }
+}
+
+function Read-StrongboxNoteFile {
+    # Returns the named texts of a small JSON file of the home, null for each it lacks. Returns nothing when there is no
+    # such file, and throws when it is damaged or cannot be opened.
+    param([Parameter(Mandatory)][string] $Path, [Parameter(Mandatory)][string[]] $Fields, [switch] $Once)
+    $bytes = $null
+    try { $bytes = Read-StrongboxFile -Path $Path -Once:$Once } catch [IO.DirectoryNotFoundException] { }
+    if ($null -eq $bytes) { return }
+    $texts = @{}
+    try {
+        $document = [Text.Json.JsonDocument]::Parse($script:StrongboxUtf8.GetString($bytes), [Text.Json.JsonDocumentOptions]::new())
+        try {
+            foreach ($field in $Fields) {
+                $element = [Text.Json.JsonElement]::new()
+                $texts[$field] = $document.RootElement.TryGetProperty($field, [ref] $element) -and $element.ValueKind -eq 'String' ? $element.GetString() : $null
+            }
+        } finally { $document.Dispose() }
+    } catch {
+        throw (New-StrongboxError -Id 'StrongboxFileDamaged' -Category InvalidData -Message "The file '$Path' is damaged.")
+    }
+    $texts
+}
+
+function Get-StrongboxNow { [datetime]::UtcNow.ToString('o', [cultureinfo]::InvariantCulture) }
+
+# backup-due and backup-state.json are read and written under the lock 'due', which is held for moments only. A backup
+# run holds the lock 'backup' from its start to its end.
+
+function Read-StrongboxBackupDue {
+    param([Parameter(Mandatory)][string] $StoreHome, [switch] $Once)
+    $due = Read-StrongboxNoteFile -Path ([IO.Path]::Combine($StoreHome, 'backup-due')) -Fields 'since', 'id', 'starting' -Once:$Once
+    if ($due -and -not $due.id) { throw (New-StrongboxError -Id 'StrongboxFileDamaged' -Category InvalidData -Message "The file 'backup-due' is damaged.") }
+    $due
+}
+
+function Write-StrongboxBackupDue {
+    # Starting is the process that is about to run a backup, as '<process id> <time>'.
+    param([Parameter(Mandatory)][string] $StoreHome, [string] $Since, [Parameter(Mandatory)][string] $Id, [string] $Starting, [switch] $Once)
+    $due = [ordered]@{ since = $Since ? $Since : (Get-StrongboxNow); id = $Id }
+    if ($Starting) { $due.starting = $Starting }
+    Write-StrongboxFile -Path ([IO.Path]::Combine($StoreHome, 'backup-due')) -Bytes $script:StrongboxUtf8.GetBytes(($due | ConvertTo-Json)) -Once:$Once
+}
+
+function Test-StrongboxBackupStarting {
+    # True while the process named by a due file's 'starting' may still be on its way to the lock 'backup'.
+    param([string] $Starting)
+    if ($Starting -notmatch '\A(\d+) (\S+)\z') { return $false }
+    try {
+        $at = [datetime]::ParseExact($Matches[2], 'o', [cultureinfo]::InvariantCulture, 'RoundtripKind').ToUniversalTime()
+        $age = ([datetime]::UtcNow - $at).TotalSeconds
+        # A process that has not come so far in a minute hangs, and a later start time means that Windows gave the id to another.
+        $age -ge 0 -and $age -lt 60 -and [Diagnostics.Process]::GetProcessById([int]$Matches[1]).StartTime.ToUniversalTime() -le $at
+    } catch { $false }
+}
+
+function Test-StrongboxBackupRunning {
+    # Only under the lock 'due': two callers at once would take each other for a run.
+    param([Parameter(Mandatory)][string] $StoreHome)
+    $lock = Enter-StrongboxLock -StoreHome $StoreHome -Suffix backup -Milliseconds 0
+    if (-not $lock) { return $true }
+    Exit-StrongboxLock -Lock $lock
+    $false
+}
+
+function Start-StrongboxBackupRun {
+    # Starts a hidden process that runs one backup, and returns its id.
+    param([Parameter(Mandatory)][string] $StoreHome)
+    $quote = { "'$([Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($args[0]))'" }
+    $module = [IO.Path]::Combine($ExecutionContext.SessionState.Module.ModuleBase, 'Strongbox.psd1')
+    $start = [Diagnostics.ProcessStartInfo]::new([IO.Path]::Combine($PSHOME, 'pwsh.exe'))
+    foreach ($argument in '-NoProfile', '-NonInteractive', '-Command',
+        "`$env:STRONGBOX_HOME = $(& $quote $StoreHome); Import-Module $(& $quote $module); Invoke-StrongboxBackup") { $start.ArgumentList.Add($argument) }
+    # Started by the shell, it inherits none of this process's pipes. Otherwise a program that reads this process's
+    # output to its end would wait for the backup too.
+    $start.UseShellExecute = $true
+    $start.WindowStyle = 'Hidden'
+    $start.WorkingDirectory = $StoreHome
+    $process = [Diagnostics.Process]::Start($start)
+    try { $process.Id } finally { $process.Dispose() }
+}
+
+function Request-StrongboxBackup {
+    <#
+    .SYNOPSIS
+        Marks a backup as owed, and starts a hidden run unless one is at work or on its way.
+    .DESCRIPTION
+        For the end of a write to the store. Returns at once and never throws. Does nothing in a home without backup keys.
+        A run at work needs no second one: after it has ended its work it looks for a newer mark.
+    #>
+    param([string] $StoreHome = (Get-StrongboxHome))
+    $ErrorActionPreference = 'Stop'
+    try {
+        if (-not [IO.File]::Exists([IO.Path]::Combine($StoreHome, 'backup-keys.json'))) { return }
+        $mark = "$PID $(Get-StrongboxNow)"
+        $begin = $true
+        $lock = $null
+        try {
+            $lock = Enter-StrongboxLock -StoreHome $StoreHome -Suffix due -Milliseconds 500
+            $due = $null
+            try { $due = Read-StrongboxBackupDue -StoreHome $StoreHome -Once } catch { }
+            # Without the lock nothing else is certain. A run too many only waits for its turn and finds nothing to do.
+            $begin = -not $lock -or -not ((Test-StrongboxBackupRunning -StoreHome $StoreHome) -or (Test-StrongboxBackupStarting -Starting $due.starting))
+            Write-StrongboxBackupDue -StoreHome $StoreHome -Since $due.since -Id ([guid]::NewGuid()) -Starting ($begin ? $mark : $due.starting) -Once
+        } catch {
+            # Without the mark a run at work would not learn of this write.
+            $begin = $true
+        } finally { if ($lock) { Exit-StrongboxLock -Lock $lock } }
+        if (-not $begin) { return }
+
+        $starting = $null
+        try {
+            $starting = "$(Start-StrongboxBackupRun -StoreHome $StoreHome) $(Get-StrongboxNow)"
+        } catch {
+            Set-StrongboxBackupState -StoreHome $StoreHome -Milliseconds 500 -Change @{ lastError = "The backup could not be started: $($_.Exception.GetBaseException().Message)" }
+        }
+        $lock = Enter-StrongboxLock -StoreHome $StoreHome -Suffix due -Milliseconds 500
+        if ($lock) {
+            try {
+                $due = Read-StrongboxBackupDue -StoreHome $StoreHome -Once
+                # The run takes the mark away once it is at work.
+                if ($due.starting -ceq $mark) { Write-StrongboxBackupDue -StoreHome $StoreHome -Since $due.since -Id $due.id -Starting $starting -Once }
+            } finally { Exit-StrongboxLock -Lock $lock }
+        }
+    } catch { }
+}
+
+function Enter-StrongboxBackupRound {
+    # Returns the id of what is owed as this round starts, or nothing. Only for the holder of the lock 'backup'.
+    param([Parameter(Mandatory)][string] $StoreHome)
+    $lock = Enter-StrongboxLock -StoreHome $StoreHome -Suffix due
+    try {
+        try {
+            $due = Read-StrongboxBackupDue -StoreHome $StoreHome
+        } catch {
+            if ($_.FullyQualifiedErrorId -notlike 'StrongboxFileDamaged*') { throw }
+            $due = @{ id = "$([guid]::NewGuid())"; starting = 'unknown' }
+        }
+        if ($due.starting) { Write-StrongboxBackupDue -StoreHome $StoreHome -Since $due.since -Id $due.id }
+        $due.id
+    } finally { Exit-StrongboxLock -Lock $lock }
+}
+
+function Complete-StrongboxBackupDue {
+    # True when nothing is owed any more: only the mark this round started with is removed.
+    param([Parameter(Mandatory)][string] $StoreHome, [AllowNull()][string] $Id)
+    $lock = Enter-StrongboxLock -StoreHome $StoreHome -Suffix due
+    try {
+        $due = Read-StrongboxBackupDue -StoreHome $StoreHome
+        if (-not $due) { return $true }
+        if ($due.id -cne $Id) { return $false }
+        Invoke-StrongboxFileAction { [IO.File]::Delete([IO.Path]::Combine($StoreHome, 'backup-due')) }
+        $true
+    } finally { Exit-StrongboxLock -Lock $lock }
+}
+
+$script:StrongboxStateFields = 'lastGoodFile', 'lastGoodAt', 'piFile', 'piAt', 'piPlace', 'lastDailyAt', 'lastError'
+
+function Read-StrongboxBackupState {
+    # A damaged file counts as an empty one, so that a run starts from nothing and writes it anew.
+    param([Parameter(Mandatory)][string] $StoreHome)
+    $state = $null
+    try {
+        $state = Read-StrongboxNoteFile -Path ([IO.Path]::Combine($StoreHome, 'backup-state.json')) -Fields $script:StrongboxStateFields
+    } catch { if ($_.FullyQualifiedErrorId -notlike 'StrongboxFileDamaged*') { throw } }
+    $state ?? @{}
+}
+
+function Set-StrongboxBackupState {
+    param([Parameter(Mandatory)][string] $StoreHome, [Parameter(Mandatory)][hashtable] $Change, [int] $Milliseconds = -1)
+    $lock = Enter-StrongboxLock -StoreHome $StoreHome -Suffix due -Milliseconds $Milliseconds
+    if (-not $lock) { return }
+    try {
+        $state = Read-StrongboxBackupState -StoreHome $StoreHome
+        $new = [ordered]@{}
+        foreach ($field in $script:StrongboxStateFields) { $new[$field] = $Change.ContainsKey($field) ? $Change[$field] : $state[$field] }
+        Write-StrongboxFile -Path ([IO.Path]::Combine($StoreHome, 'backup-state.json')) -Bytes $script:StrongboxUtf8.GetBytes(($new | ConvertTo-Json))
+    } finally { Exit-StrongboxLock -Lock $lock }
+}
+
+function Set-StrongboxBackupFault {
+    # Leaves the trace of a failed run. Returns the id of the mark it had to make, when nothing was owed.
+    param([Parameter(Mandatory)][string] $StoreHome, [Parameter(Mandatory)][string] $Message)
+    # Each is tried, because the first fault may be a file that cannot be written.
+    try { Set-StrongboxBackupState -StoreHome $StoreHome -Change @{ lastError = $Message } } catch { }
+    try {
+        $lock = Enter-StrongboxLock -StoreHome $StoreHome -Suffix due
+        try {
+            if (Read-StrongboxBackupDue -StoreHome $StoreHome) { return }
+            $id = "$([guid]::NewGuid())"
+            Write-StrongboxBackupDue -StoreHome $StoreHome -Id $id
+            $id
+        } finally { Exit-StrongboxLock -Lock $lock }
+    } catch { }
+}
+
+# A backup of this name sorts by the time it was made.
+$script:StrongboxBackupName = '\Astrongbox-\d{8}T\d{13}Z\.age\z'
+
+function Get-StrongboxBackupFile {
+    # Returns the names of the backups in this home, oldest first.
+    param([Parameter(Mandatory)][string] $StoreHome)
+    try { $paths = [IO.Directory]::GetFiles([IO.Path]::Combine($StoreHome, 'backups'), 'strongbox-*.age') } catch [IO.DirectoryNotFoundException] { return }
+    $names = [string[]]@($paths | ForEach-Object { [IO.Path]::GetFileName($_) } | Where-Object { $_ -cmatch $script:StrongboxBackupName })
+    [Array]::Sort($names, [StringComparer]::Ordinal)
+    $names
+}
+
+function New-StrongboxBackupName {
+    # Later than Newest also after the clock was set back, because the newest file is found by its name.
+    param([string] $Newest)
+    $format = 'yyyyMMdd\THHmmssfffffff\Z'
+    $time = [datetime]::UtcNow
+    if ($Newest) {
+        $last = [datetime]::MinValue
+        if ([datetime]::TryParseExact($Newest.Substring(10, 23), $format, [cultureinfo]::InvariantCulture, 'AssumeUniversal, AdjustToUniversal', [ref] $last) -and $last -ge $time) { $time = $last.AddTicks(1) }
+    }
+    "strongbox-$($time.ToString($format, [cultureinfo]::InvariantCulture)).age"
+}
+
+function Get-StrongboxBackupPicture {
+    # Everything a backup or the store holds, as two texts to compare: Records and Sent. Records have plain values.
+    param([Parameter(Mandatory)][AllowEmptyCollection()][object[]] $Records, [Parameter(Mandatory)][AllowEmptyCollection()][object[]] $Sent)
+    $time = { param($Value) $Value.ToString('o', [cultureinfo]::InvariantCulture) }
+    $lines = [string[]]@(foreach ($record in $Records) {
+            ConvertTo-Json -Compress @($record.Name, $record.Project, $record.Purpose, $record.Owner, (& $time $record.Created), (& $time $record.Changed), $record.ValueId, $record.Value)
+        })
+    $sentLines = [string[]]@(foreach ($item in $Sent) { ConvertTo-StrongboxSentItem -Project $item.Project -Target $item.Target -Entries $item.Entries -Unknown $item.Unknown | ConvertTo-Json -Depth 6 -Compress })
+    foreach ($list in $lines, $sentLines) { [Array]::Sort($list, [StringComparer]::Ordinal) }
+    [pscustomobject]@{ Records = $lines -join "`n"; Sent = $sentLines -join "`n" }
+}
+
+function Test-StrongboxSamePicture {
+    param([Parameter(Mandatory)][object] $First, [Parameter(Mandatory)][object] $Second, [switch] $RecordsOnly)
+    # Ordinal, because -ceq ignores some characters.
+    [string]::Equals($First.Records, $Second.Records, [StringComparison]::Ordinal) -and
+    ($RecordsOnly -or [string]::Equals($First.Sent, $Second.Sent, [StringComparison]::Ordinal))
+}
+
+function Test-StrongboxBackupFile {
+    <#
+    .SYNOPSIS
+        Opens a backup with the restore-check key and compares it with the store.
+    .DESCRIPTION
+        -Held is the picture of the store as this round read it. True when the file holds exactly that and the store still
+        has those records. False when the store was changed meanwhile, and then the round starts again. Throws when the
+        file cannot be opened or holds anything else.
+        A send changes the sent records only, and asks for no backup, so the store may be ahead of the file in those.
+    #>
+    param([Parameter(Mandatory)][string] $Path, [Parameter(Mandatory)][string] $Key, [Parameter(Mandatory)][object] $Held, [Parameter(Mandatory)][string] $StoreHome)
+    $opened = Read-StrongboxBackup -Path $Path -Key $Key
+    $isSame = Test-StrongboxSamePicture (Get-StrongboxBackupPicture -Records $opened.Records -Sent $opened.Sent) $Held
+    $records = @(Get-StrongboxRecord -StoreHome $StoreHome)
+    $values = @($records | Read-StrongboxValue -Use check)
+    for ($i = 0; $i -lt $records.Count; $i++) { $records[$i].Value = $values[$i] }
+    if (-not (Test-StrongboxSamePicture (Get-StrongboxBackupPicture -Records $records -Sent @()) $Held -RecordsOnly)) { return $false }
+    if (-not $isSame) {
+        throw (New-StrongboxError -Id 'StrongboxBackupUnusable' -Category InvalidData -Message 'It opens, but it does not hold what the store holds.')
+    }
+    $true
+}
+
+function Assert-StrongboxBackupPlace {
+    # Both become arguments of ssh, which would read a leading dash as an option.
+    param([AllowEmptyString()][string] $HostName, [AllowEmptyString()][string] $Folder)
+    if ($HostName -notmatch '\A[^-\s\x00-\x1f\x7f][^\s\x00-\x1f\x7f]*\z') {
+        throw (New-StrongboxError -Id 'StrongboxHostRefused' -Category InvalidArgument -Message 'The backup host is refused: it must be a name that ssh knows, without blanks and not starting with a dash.')
+    }
+    if (-not $Folder.Trim() -or $Folder -match '\A[\s~-]|[\x00-\x1f\x7f\\]|\.\.|\A/+\z') {
+        throw (New-StrongboxError -Id 'StrongboxHostRefused' -Category InvalidArgument -Message "The backup folder is refused: it must be a folder on the host, seen from the login's home, without '..', '~' or a backslash.")
+    }
+}
+
+function Read-StrongboxBackupHost {
+    # Returns HostName, Folder and Place, which is both in one text.
+    param([Parameter(Mandatory)][string] $StoreHome)
+    $path = [IO.Path]::Combine($StoreHome, 'config.json')
+    try {
+        $config = Read-StrongboxNoteFile -Path $path -Fields 'backupHost', 'backupFolder'
+    } catch {
+        throw (New-StrongboxError -Id 'StrongboxHostUnusable' -Category InvalidData -Message "The backup host is unknown, because '$path' is damaged or cannot be opened. 'strongbox backup host <host>' writes it anew.")
+    }
+    if (-not $config) {
+        throw (New-StrongboxError -Id 'StrongboxHostAbsent' -Category ResourceUnavailable -Message "No backup leaves this PC, because no host is set for it. Run 'strongbox backup host <host>'.")
+    }
+    Assert-StrongboxBackupPlace -HostName "$($config.backupHost)" -Folder "$($config.backupFolder)"
+    [pscustomobject]@{ HostName = $config.backupHost; Folder = $config.backupFolder; Place = "$($config.backupHost):$($config.backupFolder)" }
+}
+
+# What the host runs as: sh -c '<one of these>' strongbox '<folder>' '<file name>' '<SHA-256>'. None holds a single quote.
+# Each check is written '[ good ] || fail', because a test that ends in an error counts as false.
+$script:StrongboxHostScripts = @{}
+foreach ($entry in @{
+        # The copy gets its name only once all of it is there, so no part of a file is ever taken for a backup.
+        put  = @'
+new=;
+clean() { [ -z "$new" ] || rm -f "$new"; new=; };
+trap clean EXIT;
+trap "exit 1" HUP INT PIPE TERM;
+mkdir -p "$folder" || exit 1;
+rm -f "$folder"/.strongbox-*.age.??????;
+[ ! -d "$folder/$2" ] || fail "The name of the backup is a folder on the host.";
+new=$(mktemp "$folder/.$2.XXXXXX") && [ -f "$new" ] || fail "The temporary file could not be made.";
+cat > "$new" || fail "The copy could not be written.";
+sum=$(sha256sum < "$new") && [ "${sum%% *}" = "$3" ] || fail "The copy arrived incomplete or changed, so it was not kept.";
+sync "$new" || fail "The copy could not be saved to disk, so it was not kept.";
+mv -f "$new" "$folder/$2" || fail "The copy could not be moved into place.";
+sync "$folder" || fail "The copy is in place, but that could not be saved to disk."
+'@
+        list = @'
+[ -e "$folder" ] || exit 0;
+[ -d "$folder" ] && [ -r "$folder" ] && [ -x "$folder" ] || fail "The backup folder cannot be read.";
+for file in "$folder"/strongbox-*.age; do
+  [ ! -f "$file" ] || echo "${file##*/}";
+done
+'@
+        get  = @'
+sum=$(sha256sum < "$folder/$2") || fail "The backup cannot be read.";
+echo "strongbox-file ${sum%% *}";
+cat "$folder/$2" || fail "The backup cannot be read."
+'@
+    }.GetEnumerator()) {
+    $script:StrongboxHostScripts[$entry.Key] = @'
+umask 077;
+fail() { echo "$1" >&2; exit 1; };
+cd || exit 1;
+case "$1" in /*) folder=$1;; *) folder=./$1;; esac;
+'@, $entry.Value -join "`n" -split '\r?\n\s*' -join ' '
+}
+
+function Invoke-StrongboxHostScript {
+    # Returns what the script printed, as bytes, or throws.
+    param(
+        [Parameter(Mandatory)][object] $Place,
+        [Parameter(Mandatory)][ValidateSet('put', 'list', 'get')][string] $Script,
+        [string] $Name,
+        [string] $Hash,
+        [byte[]] $InputBytes
+    )
+    $values = @($Place.Folder, $Name, $Hash | ForEach-Object { "'$($_.Replace("'", "'\''"))'" }) -join ' '
+    # ServerAliveInterval ends a call whose connection died; without it the run would wait on.
+    $result = Invoke-StrongboxTool -Tool ssh -InputBytes $InputBytes -Arguments '-T', '-o', 'ServerAliveInterval=15', $Place.HostName, "sh -c '$($script:StrongboxHostScripts[$Script])' strongbox $values"
+    if ($result.ExitCode -ne 0) {
+        throw (New-StrongboxError -Id 'StrongboxHostFailed' -Category ConnectionError -Message "The backup host '$($Place.HostName)' did not do what was asked: ssh ended with exit code $($result.ExitCode). $($result.ErrorText)".Trim())
+    }
+    , $result.Output
+}
+
+function Send-StrongboxBackupFile {
+    # The host keeps the copy only when its SHA-256 is that of the bytes read here.
+    param([Parameter(Mandatory)][object] $Place, [Parameter(Mandatory)][string] $Name, [Parameter(Mandatory)][string] $StoreHome)
+    $bytes = Read-StrongboxFile -Path ([IO.Path]::Combine($StoreHome, 'backups', $Name))
+    if (-not $bytes) { throw (New-StrongboxError -Id 'StrongboxBackupUnusable' -Category InvalidData -Message "The backup '$Name' is empty or gone from this PC.") }
+    $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
+    $null = Invoke-StrongboxHostScript -Place $Place -Script put -Name $Name -Hash $hash -InputBytes $bytes
+}
+
+function Get-StrongboxHostBackupName {
+    # Returns the names of the backups on the host, oldest first.
+    param([Parameter(Mandatory)][object] $Place)
+    $text = [Text.Encoding]::UTF8.GetString((Invoke-StrongboxHostScript -Place $Place -Script list))
+    $names = [string[]]@(@($text.Split("`n").Trim()) -cmatch $script:StrongboxBackupName)
+    [Array]::Sort($names, [StringComparer]::Ordinal)
+    $names
+}
+
+function Read-StrongboxHostBackup {
+    # Returns the bytes of a backup on the host. Throws when they arrive changed.
+    param([Parameter(Mandatory)][object] $Place, [Parameter(Mandatory)][string] $Name)
+    $output = Invoke-StrongboxHostScript -Place $Place -Script get -Name $Name
+    # One character for each byte. A login's start-up files may print something before the first line that counts.
+    $text = [Text.Encoding]::Latin1.GetString($output)
+    if ($text -cmatch '(?:\A|\n)strongbox-file ([0-9a-f]{64})\n') {
+        $hash = $Matches[1]
+        $bytes = [byte[]]::new($output.Length - $text.IndexOf($Matches[0], [StringComparison]::Ordinal) - $Matches[0].Length)
+        [Array]::Copy($output, $output.Length - $bytes.Length, $bytes, 0, $bytes.Length)
+        if ($bytes.Length -and [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)) -eq $hash) { return , $bytes }
+    }
+    throw (New-StrongboxError -Id 'StrongboxHostFailed' -Category ConnectionError -Message "The backup '$Name' arrived from '$($Place.HostName)' incomplete or changed.")
+}
+
+function Invoke-StrongboxBackupRound {
+    <#
+    .SYNOPSIS
+        Makes sure that the store as it is now has a good backup here and on the host. The work of Invoke-StrongboxBackup.
+    .DESCRIPTION
+        Returns true when that is so, and false when the store was changed meanwhile. Throws when a step fails.
+        A file has the name of a backup only once it has been opened and compared.
+    #>
+    param([Parameter(Mandatory)][string] $StoreHome, [switch] $Daily)
+    $ErrorActionPreference = 'Stop'
+    $keys = Read-StrongboxBackupKeys
+    $folder = [IO.Path]::Combine($StoreHome, 'backups')
+    $state = Read-StrongboxBackupState -StoreHome $StoreHome
+    # Writers do not wait for this. Test-StrongboxBackupFile notices one that came between.
+    $payload = Get-StrongboxBackupPayload -NoLock
+    $read = ConvertFrom-StrongboxBackupPayload -Bytes $payload
+    $held = Get-StrongboxBackupPicture -Records $read.Records -Sent $read.Sent
+    $check = @{ Key = $keys.CheckKey; Held = $held; StoreHome = $StoreHome }
+
+    $newest = @(Get-StrongboxBackupFile -StoreHome $StoreHome)[-1]
+    $good = $null
+    if ($newest -and $newest -ceq $state.lastGoodFile) {
+        # One that does not open, or holds another state of the store, is followed by a new one.
+        try { if (Test-StrongboxBackupFile -Path ([IO.Path]::Combine($folder, $newest)) @check) { $good = $newest } } catch { }
+    }
+    if (-not $good) {
+        $name = New-StrongboxBackupName -Newest $newest
+        $unchecked = [IO.Path]::Combine($folder, "$name.unchecked")
+        try {
+            Write-StrongboxBackup -Path $unchecked -Recipients $keys.RecoveryRecipient, (Get-StrongboxRecipient -Key $keys.CheckKey) -MakeFolder -Payload $payload
+            try {
+                if (-not (Test-StrongboxBackupFile -Path $unchecked @check)) { return $false }
+            } catch {
+                throw (New-StrongboxError -Id 'StrongboxBackupUnusable' -Category InvalidData -Message "The new backup was not kept, because the check of it failed. $($_.Exception.Message)")
+            }
+            Invoke-StrongboxFileAction { [IO.File]::Move($unchecked, [IO.Path]::Combine($folder, $name)) }
+        } finally { try { [IO.File]::Delete($unchecked) } catch { } }
+        $good = $name
+    }
+    Set-StrongboxBackupState -StoreHome $StoreHome -Change @{ lastGoodFile = $good; lastGoodAt = Get-StrongboxNow }
+
+    $place = Read-StrongboxBackupHost -StoreHome $StoreHome
+    if ($state.piFile -cne $good -or $state.piPlace -cne $place.Place) {
+        Send-StrongboxBackupFile -Place $place -Name $good -StoreHome $StoreHome
+        Set-StrongboxBackupState -StoreHome $StoreHome -Change @{ piFile = $good; piAt = Get-StrongboxNow; piPlace = $place.Place }
+    }
+    if ($Daily) {
+        $there = @(Get-StrongboxHostBackupName -Place $place)
+        foreach ($name in Get-StrongboxBackupFile -StoreHome $StoreHome) {
+            if ($name -cnotin $there) { Send-StrongboxBackupFile -Place $place -Name $name -StoreHome $StoreHome }
+        }
+        $last = @(Get-StrongboxHostBackupName -Place $place)[-1]
+        if (-not $last) { throw (New-StrongboxError -Id 'StrongboxHostFailed' -Category ConnectionError -Message "The backups sent to '$($place.HostName)' are not listed there.") }
+        $bytes = Read-StrongboxHostBackup -Place $place -Name $last
+        $fetched = [IO.Path]::Combine($folder, "$last.unchecked")
+        try {
+            Write-StrongboxFile -Path $fetched -Bytes $bytes
+            if (-not (Test-StrongboxBackupFile -Path $fetched @check)) { return $false }
+        } catch {
+            # Without piFile the next run sends the good file again, over this one if it has the same name.
+            Set-StrongboxBackupState -StoreHome $StoreHome -Change @{ piFile = $null; piAt = $null }
+            throw (New-StrongboxError -Id 'StrongboxBackupUnusable' -Category InvalidData -Message "The newest backup on '$($place.HostName)', '$last', is no good copy. $($_.Exception.Message)")
+        } finally { try { [IO.File]::Delete($fetched) } catch { } }
+        Set-StrongboxBackupState -StoreHome $StoreHome -Change @{ lastDailyAt = Get-StrongboxNow }
+    }
+    $true
 }

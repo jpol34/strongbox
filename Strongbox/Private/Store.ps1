@@ -72,16 +72,26 @@ function Get-StrongboxLockName {
 }
 
 function Enter-StrongboxLock {
-    param([Parameter(Mandatory)][string] $StoreHome)
+    # The lock on the records, or with -Suffix another lock of the same home. With -Milliseconds it returns null when
+    # another thread still holds the lock after that time.
+    param([Parameter(Mandatory)][string] $StoreHome, [string] $Suffix, [int] $Milliseconds = -1)
     # The explicit rule lets elevated and ordinary processes of this user share the mutex.
     $security = [Security.AccessControl.MutexSecurity]::new()
     $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
     $security.AddAccessRule([Security.AccessControl.MutexAccessRule]::new($user, 'FullControl', 'Allow'))
     $createdNew = $false
-    $mutex = [Threading.MutexAcl]::Create($false, (Get-StrongboxLockName -StoreHome $StoreHome), [ref] $createdNew, $security)
+    $name = "$(Get-StrongboxLockName -StoreHome $StoreHome)$($Suffix ? "-$Suffix" : '')"
+    $mutex = [Threading.MutexAcl]::Create($false, $name, [ref] $createdNew, $security)
     try {
-        # Short waits keep Ctrl+C working.
-        while (-not $mutex.WaitOne(250)) { }
+        if ($Milliseconds -ge 0) {
+            if (-not $mutex.WaitOne($Milliseconds)) {
+                $mutex.Dispose()
+                return $null
+            }
+        } else {
+            # Short waits keep Ctrl+C working.
+            while (-not $mutex.WaitOne(250)) { }
+        }
     } catch [Threading.AbandonedMutexException] {
         # The owner died, and this process now holds the mutex. Records are replaced whole, so none is half written.
     } catch {
@@ -98,10 +108,10 @@ function Exit-StrongboxLock {
 
 function Invoke-StrongboxFileAction {
     <#
-    Runs a file operation, and retries for up to two seconds while another process blocks the file.
+    Runs a file operation, and retries for up to two seconds while another process blocks the file. -Once does not retry.
     The last IOException or UnauthorizedAccessException goes to the caller.
     #>
-    param([Parameter(Mandatory)][scriptblock] $Action)
+    param([Parameter(Mandatory)][scriptblock] $Action, [switch] $Once)
     $clock = [Diagnostics.Stopwatch]::StartNew()
     while ($true) {
         try {
@@ -110,7 +120,7 @@ function Invoke-StrongboxFileAction {
             $fault = $_.Exception.GetBaseException()
             $blocked = $fault -is [UnauthorizedAccessException] -or
                 ($fault -is [IO.IOException] -and $fault -isnot [IO.FileNotFoundException] -and $fault -isnot [IO.DirectoryNotFoundException])
-            if (-not $blocked -or $clock.Elapsed.TotalSeconds -ge 2) { throw $fault }
+            if ($Once -or -not $blocked -or $clock.Elapsed.TotalSeconds -ge 2) { throw $fault }
         }
         Start-Sleep -Milliseconds 20
     }
@@ -123,7 +133,7 @@ function Move-StrongboxFile {
 
 function Write-StrongboxFile {
     # Readers see the old file or the new one, never part of either.
-    param([Parameter(Mandatory)][string] $Path, [Parameter(Mandatory)][AllowEmptyCollection()][byte[]] $Bytes)
+    param([Parameter(Mandatory)][string] $Path, [Parameter(Mandatory)][AllowEmptyCollection()][byte[]] $Bytes, [switch] $Once)
     $temporary = [IO.Path]::Combine([IO.Path]::GetDirectoryName($Path), "$([guid]::NewGuid().ToString('N')).tmp")
     try {
         $stream = [IO.File]::Open($temporary, 'CreateNew', 'Write', 'None')
@@ -131,7 +141,7 @@ function Write-StrongboxFile {
             $stream.Write($Bytes, 0, $Bytes.Length)
             $stream.Flush($true)
         } finally { $stream.Dispose() }
-        Invoke-StrongboxFileAction { Move-StrongboxFile -Source $temporary -Destination $Path }
+        Invoke-StrongboxFileAction -Once:$Once { Move-StrongboxFile -Source $temporary -Destination $Path }
     } finally {
         # Best effort: readers ignore a leftover, and a failed clean-up must not hide the first error.
         try { [IO.File]::Delete($temporary) } catch { }
@@ -146,9 +156,9 @@ function Open-StrongboxFile {
 
 function Read-StrongboxFile {
     # Returns the file's bytes, or null when there is no such file. An absent folder throws.
-    param([Parameter(Mandatory)][string] $Path)
+    param([Parameter(Mandatory)][string] $Path, [switch] $Once)
     try {
-        $stream = Invoke-StrongboxFileAction { Open-StrongboxFile -Path $Path }
+        $stream = Invoke-StrongboxFileAction -Once:$Once { Open-StrongboxFile -Path $Path }
     } catch [IO.FileNotFoundException] {
         return $null
     }
@@ -299,7 +309,8 @@ function Save-StrongboxRecord {
         Writes one record, changing only what is passed. The only writer of records.
     .DESCRIPTION
         A project inside -Name ('NAME::owner/repo') wins over -Project. An empty -Purpose or -Owner clears that note.
-        -Created, -Changed, -ValueId and -StoreHome are for import and the move tool.
+        -Created, -Changed, -ValueId, -StoreHome and -NoBackup are for import and the move tool. Without -NoBackup a
+        backup of the change is asked for, and nothing that goes wrong with that reaches the caller.
         Throws when there is no store folder, and never creates it.
     #>
     param(
@@ -313,7 +324,8 @@ function Save-StrongboxRecord {
         [datetime] $Created,
         [datetime] $Changed,
         [string] $ValueId,
-        [string] $StoreHome = (Get-StrongboxHome)
+        [string] $StoreHome = (Get-StrongboxHome),
+        [switch] $NoBackup
     )
     $ErrorActionPreference = 'Stop'
     $given = $PSBoundParameters
@@ -334,6 +346,7 @@ function Save-StrongboxRecord {
     }
 
     $lock = $null
+    $written = $false
     try {
         $lock = Enter-StrongboxLock -StoreHome $StoreHome
 
@@ -384,12 +397,15 @@ function Save-StrongboxRecord {
         # Set aside as a copy, so that the name never lacks a file and never reads as absent.
         if ($damaged) { Write-StrongboxFile -Path "$path.damaged" -Bytes (Read-StrongboxFile -Path $path) }
         Write-StrongboxFile -Path $path -Bytes $script:StrongboxUtf8.GetBytes($json)
+        $written = $true
     } catch {
         $fault = $_.Exception.GetBaseException()
         if ($fault -isnot [IO.IOException] -and $fault -isnot [UnauthorizedAccessException]) { throw }
         throw (New-StrongboxError -Id 'StrongboxWriteFailed' -Category WriteError -Name $Name -Message "Secret '$Name' was not saved, and any earlier record is unchanged: its file could not be written or replaced ($($fault.GetType().Name)).")
     } finally {
         if ($lock) { Exit-StrongboxLock -Lock $lock }
+        # Here, so that Ctrl+C after the write does not skip it.
+        if ($written -and -not $NoBackup) { Request-StrongboxBackup -StoreHome $StoreHome }
     }
 }
 
@@ -399,11 +415,13 @@ function Remove-StrongboxRecord {
     $storeHome = Get-StrongboxHome
     $path = Get-StrongboxRecordPath -Name $Name -StoreHome $storeHome
     $lock = $null
+    $removed = $false
     try {
         $lock = Enter-StrongboxLock -StoreHome $storeHome
         # File.Delete says nothing about a file that is not there, and GetAttributes throws.
         $null = [IO.File]::GetAttributes($path)
         Invoke-StrongboxFileAction { [IO.File]::Delete($path) }
+        $removed = $true
     } catch [IO.FileNotFoundException] {
         throw (New-StrongboxError -Id 'GetSecretNotFound' -Category ObjectNotFound -Name $Name -Message "Secret '$Name' was not found.")
     } catch [IO.DirectoryNotFoundException] {
@@ -414,5 +432,6 @@ function Remove-StrongboxRecord {
         throw (New-StrongboxError -Id 'StrongboxWriteFailed' -Category WriteError -Name $Name -Message "Secret '$Name' was not removed: its file could not be deleted ($($fault.GetType().Name)).")
     } finally {
         if ($lock) { Exit-StrongboxLock -Lock $lock }
+        if ($removed) { Request-StrongboxBackup -StoreHome $storeHome }
     }
 }
