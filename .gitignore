@@ -2,3 +2,5 @@
 manifest.json
 ui/.token
 ui/audit.log
+ui/.certs
+migration/*.csv

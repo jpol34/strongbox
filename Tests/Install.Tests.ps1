@@ -209,7 +209,7 @@ foreach (`$command in `$standIns.Keys) { if ((Get-Command `$command).Definition 
         "profile $((Test-Path -LiteralPath $PROFILE) ? (Get-FileHash -LiteralPath $PROFILE).Hash : 'none')"
         $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment')
         try { foreach ($name in $key.GetValueNames() | Sort-Object) { "$name $($key.GetValueKind($name)) $(& $hash $key.GetValue($name, $null, 'DoNotExpandEnvironmentNames'))" } } finally { $key.Dispose() }
-        foreach ($folder in "$HOME\Documents\PowerShell\Modules", (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'PowerShell\Modules')) {
+        foreach ($folder in "$HOME\Documents\PowerShell\Modules", (Join-Path ([Environment]::GetFolderPath('MyDocuments', 'DoNotVerify')) 'PowerShell\Modules')) {
             foreach ($name in 'Strongbox', 'Pode') { "$folder\$name $(& $hash ((Get-Tree "$folder\$name") -join "`n"))" }
         }
         Get-ScheduledTask | Where-Object TaskName -Like '*Strongbox*' | ForEach-Object { "task $($_.TaskPath)$($_.TaskName)" }

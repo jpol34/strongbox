@@ -325,8 +325,8 @@ Install-Pode
 $profileProblem = $null
 try { Set-ProfileBlock $cli } catch { $profileProblem = $_.Exception.GetBaseException().Message }
 Add-UserFolder 'Path' (Join-Path $folder 'bin')
-# PowerShell looks in this one folder without being told.
-if ($ModulesPath.TrimEnd('\') -ne (Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'PowerShell\Modules')) { Add-UserFolder 'PSModulePath' $ModulesPath }
+# PowerShell looks in this one folder without being told. Without DoNotVerify, Windows names no folder that does not exist yet.
+if ($ModulesPath.TrimEnd('\') -ne (Join-Path ([Environment]::GetFolderPath('MyDocuments', 'DoNotVerify')) 'PowerShell\Modules')) { Add-UserFolder 'PSModulePath' $ModulesPath }
 Install-DailyTask $cli
 if ($profileProblem) { throw "Strongbox $version is installed, but the command 'strongbox' could not be put in the profile. Run this again once that is solved: $profileProblem" }
 Write-Host "Done. Open a new shell to use the command 'strongbox'."
