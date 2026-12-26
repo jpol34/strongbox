@@ -1,0 +1,3 @@
+# sh reads no CRLF.
+strongbox text eol=lf
+strongbox.cmd text eol=crlf

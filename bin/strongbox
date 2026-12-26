@@ -1,0 +1,8 @@
+#!/bin/sh
+# Git Bash rewrites words that look like paths, such as /abc, before it starts a Windows program. A name, a note or a
+# value must arrive as typed; only a program to run or a file to restore is better off with a Windows path.
+case "$1" in
+  run | backup) ;;
+  *) export MSYS2_ARG_CONV_EXCL='*' ;;
+esac
+exec pwsh -NoProfile -File "$(cygpath -w "$(dirname "$0")/strongbox.ps1")" "$@"
