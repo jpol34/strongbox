@@ -2,7 +2,7 @@ name: Rehearse cutover
 
 on:
   push:
-    branches: [redesign, ws/SB-T4.6]
+    branches: [redesign, ws/SB-T4.8]
   workflow_dispatch:
 
 permissions:
@@ -65,3 +65,60 @@ jobs:
         shell: pwsh
         timeout-minutes: 15
         run: ./Tests/rehearsal/Invoke-CutoverRehearsal.ps1
+
+  rehearse-page:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The tag v1-secretstore holds 1.0.0.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 'AC5: without GITHUB_ACTIONS the script exits non-zero before doing anything'
+        shell: pwsh
+        run: |
+          $info = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))
+          foreach ($word in '-NoProfile', '-NonInteractive', '-File', 'Tests/rehearsal/Invoke-PageRehearsal.ps1') { $info.ArgumentList.Add($word) }
+          $info.WorkingDirectory = $PWD.Path
+          $null = $info.Environment.Remove('GITHUB_ACTIONS')
+          $process = [Diagnostics.Process]::Start($info)
+          if (-not $process.WaitForExit(60000)) { $process.Kill($true); throw 'The script did not end within a minute.' }
+          if ($process.ExitCode -eq 0) { throw 'The script ran without GITHUB_ACTIONS.' }
+          if (Test-Path -LiteralPath (Join-Path $env:RUNNER_TEMP 'page-rehearsal')) { throw 'The script made its work folder before it refused.' }
+          "PASS: AC5, exit code $($process.ExitCode)"
+          exit 0
+
+      # Windows names no Documents folder until it exists, and a shell started before then installs elsewhere.
+      - name: Make the Documents folder
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force -Path ([Environment]::GetFolderPath('MyDocuments', 'DoNotVerify'))
+
+      - name: Install SecretManagement, SecretStore and Pode
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Install-Module -Name Microsoft.PowerShell.SecretManagement -RequiredVersion 1.1.2 -Force -Scope CurrentUser
+          Install-Module -Name Microsoft.PowerShell.SecretStore -RequiredVersion 1.0.6 -Force -Scope CurrentUser
+          Install-Module -Name Pode -RequiredVersion 2.14.1 -Force -Scope CurrentUser
+
+      - name: Install age
+        shell: pwsh
+        env:
+          AGE_VERSION: v1.4.0
+          AGE_SHA256: 127128b0b996b289f83515cf623665c720260cbfbb3546fbf5954e5f50b7b45f
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'age.zip'
+          Invoke-WebRequest -Uri "https://github.com/FiloSottile/age/releases/download/$env:AGE_VERSION/age-$env:AGE_VERSION-windows-amd64.zip" -OutFile $zip
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $env:AGE_SHA256) { throw 'The age download does not match its pinned hash.' }
+          Expand-Archive -LiteralPath $zip -DestinationPath $env:RUNNER_TEMP
+          $folder = Join-Path $env:RUNNER_TEMP 'age'
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $folder
+          & (Join-Path $folder 'age.exe') --version
+
+      - name: Rehearse the web page across the switch (AC1 to AC4), then over HTTPS
+        shell: pwsh
+        timeout-minutes: 15
+        run: ./Tests/rehearsal/Invoke-PageRehearsal.ps1
