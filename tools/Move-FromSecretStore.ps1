@@ -244,7 +244,7 @@ function Get-VaultCopy($Note) {
     # Returns the copies since the freeze, oldest first: Path, Number and what each one is. A repeat's name ends in its number.
     $first = Get-CopyPath $Note
     if (-not $first) { return }
-    if ([IO.File]::Exists($first)) { [pscustomobject]@{ Path = $first; Number = 1; Is = "The old vault's file as it was before the first write" } }
+    if ([IO.File]::Exists($first)) { [pscustomobject]@{ Path = $first; Number = 1; Is = "The old vault's file as it was before the first write since it was last frozen" } }
     if (-not [IO.Directory]::Exists($storeHome)) { return }
     @(foreach ($path in [IO.Directory]::EnumerateFiles($storeHome, "$([IO.Path]::GetFileName($first))-*")) {
         if ($path.Substring($first.Length) -match '\A-([0-9]{1,9})\z') {
@@ -309,15 +309,16 @@ function Invoke-Freeze {
         $null = [IO.Directory]::CreateDirectory($storeHome)
         Write-FreezeNote ([datetime]::UtcNow)
     }
+    # Said first, because a repeat after a kill finds the file frozen and cannot know it.
+    if (-not $isFrozen) {
+        Write-Host "The old vault could be written until now. -Reverse would write the new store's value over each one that differs. Run -CompareOnly, which names them, and save any newer value in the new store before -Reverse."
+    }
     Set-StoreFileFrozen $true
     $refused = $false
     try { [IO.File]::Open($StoreFile, 'Open', 'Write', 'ReadWrite').Dispose() }
     catch { $refused = $_.Exception.GetBaseException() -is [UnauthorizedAccessException] }
     if (-not $refused) { throw (New-MoveError "'$StoreFile' is not frozen: Windows does not refuse to open it for writing.") }
     Write-Host "Frozen since $((Read-FreezeNote).FrozenAt.ToString('u'))."
-    if (-not $isFrozen) {
-        Write-Host "The old vault could be written until now. -Reverse would write the new store's value over each one that differs. Run -CompareOnly, which names them, and save any newer value in the new store before -Reverse."
-    }
     $true
 }
 
@@ -408,6 +409,8 @@ function Invoke-Reverse {
     $isRepeat = $copies -or $note.ReverseBegun
     $ownCopy = Get-CopyPath $note
     if ($isRepeat) { $ownCopy += "-$($copies ? $copies[-1].Number + 1 : 2)" }
+    # After a run that was cut off the file is writable: a save between the copy and the first write would be in no copy.
+    if ($note.ReverseBegun) { Set-StoreFileFrozen $true }
     New-VaultCopy $ownCopy
     Write-Host "The old vault's file as it is before this run writes to it: $ownCopy"
     if ($isRepeat) {
