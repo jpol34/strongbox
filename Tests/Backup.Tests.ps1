@@ -534,7 +534,7 @@ Describe 'Importing into a store that is there' {
     }
 
     It 'adds what only the backup has to a healthy sent record, as may hold<Case>' -ForEach @(
-        @{ Case = ''; Options = @{}; States = 'a=current', 'a=out of date', 'b=may hold' }
+        @{ Case = ''; Options = @{}; States = 'a=may hold', 'a=out of date', 'b=may hold' }
         @{ Case = ', with -Force'; Options = @{ Force = $true }; States = 'a=out of date', 'a=may hold', 'b=may hold' }
     ) {
         $monday = $script:file
@@ -591,12 +591,50 @@ Describe 'Importing into a store that is there' {
         (InModuleScope Strongbox { Get-StrongboxSentRecord }).Entries.ValueId | Should -Contain $one.ValueId
     }
 
+    It 'does not call a value current that it brings back after a send of a later one began, <Case>' -ForEach @(
+        @{ Case = 'with a backup that knows of an earlier send'; Empty = $false }, @{ Case = 'with a backup that knows of none'; Empty = $true }
+    ) {
+        if ($Empty) {
+            [IO.File]::Delete((Get-SentFile))
+            $script:file = Join-Path $TestDrive "$([guid]::NewGuid().ToString('N')).age"
+            $null = Export-StrongboxBackup -Path $script:file
+            Send 'a'
+        }
+        Save @{ Name = 'a'; Value = 'made-up-later' }
+        Send 'a' -State 'may-hold'
+        $null = Import @{ Force = $true }
+        Get-States | Should -Be 'a=may hold', 'a=out of date'
+    }
+
+    It 'names the real path of a damaged sent record made by hand, in an import and in an export: <File>' -ForEach @(
+        @{ File = 't_owner%2Frepo=api - Copy.json' }, @{ File = 't_x.json' }, @{ File = 't_owner%2Frepo=a%70i.json' }
+    ) {
+        $path = Join-Path $script:sent $File
+        Break-File $path
+        Import | Should -Match ([regex]::Escape("'$path'"))
+        Get-States | Should -Contain 'a=current'
+        Assert-Refused (Get-ThrownError { Export-StrongboxBackup }) 'StrongboxBackupRefused' "'$path'"
+    }
+
+    It 'gives the time where the known part ends, when the backup has unknown sends itself' {
+        Break-File (Get-SentFile)
+        $null = Import
+        $since = (Get-StrongboxSentList | Where-Object { -not $_.Name }).Time
+        # The message gives whole seconds.
+        Start-Sleep -Milliseconds 1100
+        $script:file = Join-Path $TestDrive "$([guid]::NewGuid().ToString('N')).age"
+        $null = Export-StrongboxBackup -Path $script:file
+        Break-File (Get-SentFile)
+        Import | Should -Match "sent to it after $([regex]::Escape($since.ToString('u')))"
+        (Get-StrongboxSentList | Where-Object { -not $_.Name }).Time | Should -Be $since
+    }
+
     It 'says that sends since the backup are unknown when it replaces a damaged sent record' {
         Send 'b'
         Break-File (Get-SentFile)
         $said = Import
         $said | Should -Match "'api' of 'owner/repo'"
-        $said | Should -Match 'sent to it after \d{4}-'
+        $said | Should -Match 'sent to it after \d{4}-.*learned from other backups may be older.*may hold any secret'
         Get-States | Should -Be 'a=may hold', '=unknown'
         $row = Get-StrongboxSentList | Where-Object { -not $_.Name }
         $row.Time | Should -Be (Open-Backup $script:check.Secret).Made
@@ -676,7 +714,7 @@ Describe 'Importing into a store that is there' {
 Describe 'Any order of sends, backups, damage and imports' {
     BeforeAll { $script:cases = [Collections.Generic.HashSet[string]]::new() }
 
-    It 'leaves out no value that a target may hold (seed <_>)' -ForEach (1..24) {
+    It 'leaves out no value that a target may hold, and calls none current that a known send replaced (seed <_>)' -ForEach (1..24 + 100, 133) {
         Use-NewStore
         InModuleScope Strongbox -Parameters @{ Seed = $_; Cases = $script:cases } {
             $random = [Random]::new($Seed)
@@ -689,6 +727,7 @@ Describe 'Any order of sends, backups, damage and imports' {
             # The model: each send whose value the target may still hold, and the numbers of the sends this home was told
             # of, by the send itself or by a backup. Deleting the file loses those, and only a backup brings them back.
             $held = @()
+            $sends = [Collections.Generic.List[object]]::new()
             $known = [Collections.Generic.HashSet[int]]::new()
             $backups = [Collections.Generic.List[object]]::new()
             $number = 0
@@ -713,12 +752,16 @@ Describe 'Any order of sends, backups, damage and imports' {
                         Save-StrongboxSent @to -Place $place -Records $records -State may-hold -Replace:$replace
                         if ($ends) {
                             Save-StrongboxSent @to -Place $place -Records $records -State sent -Replace:$replace
-                            $held = @($held | Where-Object { $_.Place -ne $place -or -not ($replace -or $_.Name -in $records.Name) })
+                            $gone, $held = $held.Where({ $_.Place -eq $place -and ($replace -or $_.Name -in $records.Name) }, 'Split')
+                            # The first number of the send that replaced it. A send of no secret leaves no trace, so it has none.
+                            foreach ($item in $gone) { $item.ReplacedBy = $records ? $number + 1 : $null }
                         }
-                        $held += @(foreach ($record in $records) {
-                                $null = $known.Add(++$number)
-                                [pscustomobject]@{ Number = $number; Name = $record.Name; Place = $place; ValueId = $record.ValueId }
-                            })
+                        foreach ($record in $records) {
+                            $null = $known.Add(++$number)
+                            $item = [pscustomobject]@{ Number = $number; Name = $record.Name; Place = $place; ValueId = $record.ValueId; ReplacedBy = $null }
+                            $held = @($held) + $item
+                            $sends.Add($item)
+                        }
                         $log.Add("send $($records.Name) to $place, replace $replace, ends $ends")
                     }
                     'export' {
@@ -753,6 +796,11 @@ Describe 'Any order of sends, backups, damage and imports' {
                     $shown = $entries | Where-Object { $_.Name -eq $item.Name -and $_.Place -ceq $item.Place -and $_.ValueId -ceq $item.ValueId }
                     $any = $rows | Where-Object { -not $_.Name -and ($_.Damaged -or $item.Place -cnotin $_.Settled) }
                     if (-not $shown -and -not $any) { throw "Send $($item.Number) of $($item.Name) to $($item.Place) is not listed after:`n$($log -join "`n")" }
+                }
+                foreach ($row in $rows | Where-Object State -EQ 'current') {
+                    $id = (Get-StrongboxRecord -Name $row.Name).ValueId
+                    $there = $sends | Where-Object { $_.Name -eq $row.Name -and $_.Place -ceq $row.Place -and $_.ValueId -ceq $id -and -not ($_.ReplacedBy -and $known.Contains($_.ReplacedBy)) }
+                    if (-not $there) { throw "$($row.Name) at $($row.Place) is called current after:`n$($log -join "`n")" }
                 }
             }
         }

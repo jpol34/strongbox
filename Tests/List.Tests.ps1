@@ -191,6 +191,19 @@ Describe 'Get-StrongboxSecretList' {
             $list.Lines[0] | Should -Match "'api' of 'owner/repo'.*$([regex]::Escape((Get-SentFile 'api')))' $Says.*'strongbox sent'"
         }
 
+        It 'returns nothing, and names on stderr the real path of a file made by hand: <File>' -ForEach @(
+            @{ File = 't_owner%2Frepo=api - Copy.json' }, @{ File = 't_x.json' }
+        ) {
+            $path = Join-Path $env:STRONGBOX_HOME 'sent' $File
+            [IO.File]::Copy((Get-SentFile 'api'), $path)
+            Remove-StrongboxSecret -Name 'x' 6>$null
+            $list = Invoke-Captured { Get-StrongboxSecretList }
+            $list.Thrown | Should -BeNullOrEmpty
+            $list.Output | Should -BeNullOrEmpty
+            $list.Lines | Should -HaveCount 1
+            $list.Lines[0] | Should -Match ([regex]::Escape("'$path' is damaged"))
+        }
+
         It 'returns nothing, and names on stderr a target that is unknown for another reason' {
             Remove-StrongboxSecret -Name 'x' 6>$null
             Mock -ModuleName Strongbox Get-StrongboxSentList { [pscustomobject]@{ Project = 'owner/repo'; Target = 'pi'; Name = $null; State = 'unknown'; Damaged = $false; Blocked = $false } }
