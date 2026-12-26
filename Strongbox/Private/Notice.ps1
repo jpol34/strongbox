@@ -37,16 +37,25 @@ function Get-StrongboxBackupProblem {
         } catch { $state = $null }
         if (-not $state) { "How the last backups went is unknown, because '$statePath' is damaged or cannot be opened." }
 
-        $note = $null
-        $dailyError = $state.lastDailyError
         $errorPath = [IO.Path]::Combine($storeHome, $script:StrongboxDailyErrorFile)
         try {
-            $note = Read-StrongboxNoteFile -Path $errorPath -Fields 'lastDailyError'
-            if ($note) { $dailyError = $note.lastDailyError ? $note.lastDailyError : $(throw 'No reason.') }
+            $note = Read-StrongboxNoteFile -Path $errorPath -Fields 'at', 'lastDailyError', 'olderDailyError', 'olderError'
+            if ($note -and -not $note.lastDailyError) { throw 'No reason.' }
         } catch {
-            $note = @{}
-            $dailyError = "The reason is unknown, because '$errorPath' is damaged or cannot be opened."
+            $note = @{
+                lastDailyError = "The reason is unknown, because '$errorPath' is damaged or cannot be opened."
+                olderDailyError = $state.lastDailyError
+                olderError = $state.lastError
+            }
         }
+        if ($note) {
+            # A note that could not be removed must not hide a later good run or a later error. Windows tells the time of a
+            # file that cannot be read too. A good run noted in the future says nothing about what came later.
+            $at = (ConvertTo-StrongboxTime $note.at) ?? [IO.File]::GetLastWriteTimeUtc($errorPath)
+            $isOld = $lastDaily -and $lastDaily -le $now -and $at -le $lastDaily
+            if ($isOld -or ($state.lastDailyError -and $state.lastDailyError -cne $note.olderDailyError)) { $note = $null }
+        }
+        $dailyError = $note ? $note.lastDailyError : $state.lastDailyError
         if ($dailyError) { "The last daily backup run failed: $dailyError" }
 
         $noted = @($since, $lastDaily) -ne $null
@@ -67,7 +76,8 @@ function Get-StrongboxBackupProblem {
                 if (-not $owed) { throw 'No time.' }
                 if ([Math]::Abs(($now - $owed).TotalDays) -gt 1) {
                     "A backup has been owed since $(& $show $owed)."
-                    $lastError = $state.lastError ? $state.lastError : ($note ? $dailyError : $null)
+                    $lastError = $state.lastError
+                    if ($note -and (-not $lastError -or $lastError -ceq $note.olderError)) { $lastError = $dailyError }
                     if ($state -and -not $lastError) {
                         'No run has reported a failure, so one may be stuck. Restarting Windows ends it.'
                     } elseif ($lastError -cne $dailyError) {

@@ -47,7 +47,8 @@ function Invoke-StrongboxBackup {
                         # A daily run has its daily round behind it here, whichever round this was.
                         if ($Daily) { $change.lastDailyError = $null }
                         Set-StrongboxBackupState -StoreHome $storeHome -Change $change
-                        if ($Daily) { Clear-StrongboxDailyError -StoreHome $storeHome }
+                        # The check passes over one that stays, because it is older than this run.
+                        if ($Daily) { try { Clear-StrongboxDailyError -StoreHome $storeHome } catch { } }
                         $isDone = Complete-StrongboxBackupDue -StoreHome $storeHome -Id $id
                     } else {
                         # A writer or an import is at work.

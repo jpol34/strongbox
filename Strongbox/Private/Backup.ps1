@@ -537,12 +537,14 @@ function Set-StrongboxDailyError {
         $StoreHome = [IO.Path]::Combine($local, 'Strongbox')
     }
     if (-not [IO.File]::Exists([IO.Path]::Combine($StoreHome, 'config.json'))) { return }
-    $noted = $null
-    try { $noted = (Read-StrongboxBackupState -StoreHome $StoreHome).lastDailyError } catch { }
-    if ($noted -ceq $Message) {
+    $state = $null
+    try { $state = Read-StrongboxBackupState -StoreHome $StoreHome } catch { }
+    if ($state.lastDailyError -ceq $Message) {
         Clear-StrongboxDailyError -StoreHome $StoreHome
     } else {
-        Write-StrongboxFile -Path ([IO.Path]::Combine($StoreHome, $script:StrongboxDailyErrorFile)) -Bytes $script:StrongboxUtf8.GetBytes((@{ lastDailyError = $Message } | ConvertTo-Json))
+        # The errors in backup-state.json have no time. Those it holds now are older than this one, and any other is newer.
+        $note = [ordered]@{ at = Get-StrongboxNow; lastDailyError = $Message; olderDailyError = $state.lastDailyError; olderError = $state.lastError }
+        Write-StrongboxFile -Path ([IO.Path]::Combine($StoreHome, $script:StrongboxDailyErrorFile)) -Bytes $script:StrongboxUtf8.GetBytes(($note | ConvertTo-Json))
     }
 }
 
