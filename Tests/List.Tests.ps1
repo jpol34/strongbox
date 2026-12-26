@@ -55,15 +55,16 @@ BeforeAll {
         Set-Location -LiteralPath $repo
     }
     function Get-List([string] $Name) { Get-StrongboxSecretList | Where-Object Name -EQ $Name }
-    function Invoke-Check {
-        # What the check returned, the error it threw, and the lines it wrote to stderr.
+    function Invoke-Captured([scriptblock] $Action) {
+        # What the action returned, the error it threw, and the lines it wrote to stderr.
         $saved = [Console]::Error
         $writer = [IO.StringWriter]::new()
         [Console]::SetError($writer)
         $output = $thrown = $null
-        try { $output = Test-Strongbox *>&1 } catch { $thrown = $_ } finally { [Console]::SetError($saved) }
+        try { $output = & $Action *>&1 } catch { $thrown = $_ } finally { [Console]::SetError($saved) }
         [pscustomobject]@{ Output = $output; Thrown = $thrown; Lines = @($writer.ToString() -split '\r?\n' | Where-Object { $_ }) }
     }
+    function Invoke-Check { Invoke-Captured { Test-Strongbox } }
     function Assert-Problems($Check, [string[]] $Patterns) {
         $Check.Output | Should -BeNullOrEmpty
         $Check.Thrown | Should -Not -BeNullOrEmpty
@@ -165,6 +166,51 @@ Describe 'Get-StrongboxSecretList' {
         (Get-List 'y').Targets.$Case | Should -BeTrue
     }
 
+    It 'keeps the targets of a global secret and a project''s one of the same name apart' {
+        Save @{ Name = 'KEY'; Value = 'made-up' }
+        Save @{ Name = 'KEY::owner/repo'; Value = 'made-up' }
+        Send 'KEY' 'api'
+        Send 'KEY::owner/repo' 'pi'
+        Get-StrongboxSecretList | ForEach-Object { "$($_.Name) [$($_.Project)] $($_.Targets.Target -join ',')" } | Sort-Object |
+            Should -Be 'KEY [] api', 'KEY::owner/repo [owner/repo] pi'
+    }
+
+    Context 'when no secret is left to show an unknown target beside' {
+        BeforeEach { Save @{ Name = 'x'; Value = 'made-up' }; Send 'x' 'api'; Send 'x' 'pi' }
+
+        It 'returns nothing, and names on stderr the file that is <Case>' -ForEach @(
+            @{ Case = 'damaged'; Break = { [IO.File]::WriteAllText((Get-SentFile 'api'), '{') }; Says = 'is damaged' }
+            @{ Case = 'blocked'; Break = { Lock-File (Get-SentFile 'api') }; Says = 'cannot be opened' }
+        ) {
+            Remove-StrongboxSecret -Name 'x' 6>$null
+            . $Break
+            $list = Invoke-Captured { Get-StrongboxSecretList }
+            $list.Thrown | Should -BeNullOrEmpty
+            $list.Output | Should -BeNullOrEmpty
+            $list.Lines | Should -HaveCount 1
+            $list.Lines[0] | Should -Match "'api' of 'owner/repo'.*$([regex]::Escape((Get-SentFile 'api')))' $Says.*'strongbox sent'"
+        }
+
+        It 'returns nothing, and names on stderr a target that is unknown for another reason' {
+            Remove-StrongboxSecret -Name 'x' 6>$null
+            Mock -ModuleName Strongbox Get-StrongboxSentList { [pscustomobject]@{ Project = 'owner/repo'; Target = 'pi'; Name = $null; State = 'unknown'; Damaged = $false; Blocked = $false } }
+            $list = Invoke-Captured { Get-StrongboxSecretList }
+            $list.Output | Should -BeNullOrEmpty
+            $list.Lines | Should -HaveCount 1
+            $list.Lines[0] | Should -Match "'pi' of 'owner/repo'.*unknown.*'strongbox sent'"
+        }
+
+        It 'writes nothing when every target file can be read, or when a secret shows the unknown target' {
+            [IO.File]::WriteAllText((Get-SentFile 'api'), '{')
+            (Invoke-Captured { Get-StrongboxSecretList }).Lines | Should -HaveCount 0
+            Remove-StrongboxSecret -Name 'x' 6>$null
+            [IO.File]::Delete((Get-SentFile 'api'))
+            $list = Invoke-Captured { Get-StrongboxSecretList }
+            $list.Output | Should -BeNullOrEmpty
+            $list.Lines | Should -HaveCount 0
+        }
+    }
+
     It 'marks a damaged record and a blocked one, and still lists the others' {
         foreach ($name in 'a', 'b', 'c') { Save @{ Name = $name; Value = 'made-up' } }
         Set-Damage 'a'
@@ -240,14 +286,19 @@ Describe 'Test-Strongbox' {
         $shown | Should -HaveCount 0
         $thrown.FullyQualifiedErrorId | Should -Match '^StrongboxCheckFailed(,|$)'
         $thrown.Exception.Message | Should -Not -Match "'bad'|\n"
+        $thrown.Exception.Message | Should -BeLike "*Run 'strongbox check' to see*"
     }
 
-    It 'throws also when the caller silences errors' {
+    It 'never calls a broken store healthy when the caller silences errors' {
         Save @{ Name = 'bad'; Value = 'made-up' }
         Set-Damage 'bad'
-        $saved = [Console]::Error
-        [Console]::SetError([IO.TextWriter]::Null)
-        try { { Test-Strongbox -ErrorAction SilentlyContinue } | Should -Throw -ErrorId 'StrongboxCheckFailed*' } finally { [Console]::SetError($saved) }
+        # In a process of its own: a try around the call, such as Pester's, makes the throw end the function either way.
+        $errors = Join-Path $TestDrive 'silenced.txt'
+        $script = "Import-Module '$($script:modulePath.Replace("'", "''"))'; Test-Strongbox -ErrorAction SilentlyContinue; 'went on'"
+        $output = & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -NonInteractive -Command $script 2>$errors
+        $output | Should -BeNullOrEmpty
+        $LASTEXITCODE | Should -Be 1
+        [IO.File]::ReadAllText($errors) | Should -Match "'bad' is damaged"
     }
 
     Context 'when the check cannot be logged' {
@@ -284,6 +335,15 @@ Describe 'Test-Strongbox' {
             Enter-Repo '{"secrets":[{"name":"SCOPED"},{"name":"GLOBAL"},{"name":"other::other/repo"}]}'
             $check = Invoke-Check
             Assert-Passed $check 3
+            $check.Lines | Should -HaveCount 0
+        }
+
+        It 'counts a global secret and the project''s one of the same name as two' {
+            Save @{ Name = 'KEY'; Value = 'made-up' }
+            Save @{ Name = 'KEY::owner/repo'; Value = 'made-up' }
+            Enter-Repo '{"secrets":[{"name":"KEY"}]}'
+            $check = Invoke-Check
+            Assert-Passed $check 2
             $check.Lines | Should -HaveCount 0
         }
 

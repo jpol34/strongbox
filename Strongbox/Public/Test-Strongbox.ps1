@@ -57,7 +57,7 @@ function Test-Strongbox {
 
     if ($problems.Count) {
         foreach ($problem in $problems) { [Console]::Error.WriteLine("Strongbox: $problem") }
-        throw (New-StrongboxError -Id 'StrongboxCheckFailed' -Category InvalidResult -Message "The Strongbox check found $($problems.Count) $($problems.Count -eq 1 ? 'problem' : 'problems').")
+        throw (New-StrongboxError -Id 'StrongboxCheckFailed' -Category InvalidResult -Message "The Strongbox check found $($problems.Count) $($problems.Count -eq 1 ? 'problem' : 'problems'). Run 'strongbox check' to see $($problems.Count -eq 1 ? 'it' : 'each one').")
     }
     "The Strongbox check found no problems in $($records.Count) $($records.Count -eq 1 ? 'secret' : 'secrets')."
 }
