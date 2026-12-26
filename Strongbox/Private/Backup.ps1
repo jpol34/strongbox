@@ -64,6 +64,8 @@ function Get-StrongboxBackupPayload {
     # Writers wait while the files are read, so that a backup holds one state of the store.
     $lock = $NoLock ? $null : (Enter-StrongboxLock -StoreHome $storeHome)
     try {
+        # Taken before the files are read, so that whatever the backup lacks is later than the time it gives.
+        $made = [datetime]::UtcNow
         $records = @(Get-StrongboxRecord -StoreHome $storeHome)
         $sent = @(Get-StrongboxSentRecord -StoreHome $storeHome)
     } finally { if ($lock) { Exit-StrongboxLock -Lock $lock } }
@@ -91,7 +93,7 @@ function Get-StrongboxBackupPayload {
     $time = { param($Value) $Value.ToString('o', [cultureinfo]::InvariantCulture) }
     $json = [ordered]@{
         format  = 3
-        made    = & $time ([datetime]::UtcNow)
+        made    = & $time $made
         records = @(for ($i = 0; $i -lt $records.Count; $i++) {
                 $record = $records[$i]
                 [ordered]@{
@@ -305,7 +307,7 @@ function Restore-StrongboxBackup {
         foreach ($item in $Backup.Sent) {
             $current = $sentThere[(Get-StrongboxSentPath -Project $item.Project -Target $item.Target -StoreHome $StoreHome)]
             $knownUntil = $item.Unknown -and $item.Unknown.Since -lt $Backup.Made ? $item.Unknown.Since : $Backup.Made
-            Restore-StrongboxSent -Sent $item -Current $current -KnownUntil $knownUntil -StoreHome $StoreHome
+            Restore-StrongboxSent -Sent $item -Current $current -KnownUntil $knownUntil -StoreHome $StoreHome -Made $Backup.Made
             if ($current.Damaged) {
                 Write-Host "The record of what target '$($item.Target)' of '$($item.Project)' holds was damaged. What this backup has of it is back as 'may hold'. Secrets sent to it after $($knownUntil.ToString('u')) are not known, and unknown sends that were learned from other backups may be older, so it is listed as one that may hold any secret."
             }

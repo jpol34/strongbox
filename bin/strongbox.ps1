@@ -348,6 +348,9 @@ function Show-SentList {
                 Place   = $row.Place
             }
         })
+    foreach ($row in $Rows) {
+        if ($row.Note) { "Target '$($row.Target)' of '$($row.Project)', at $(Format-Time $row.Time): $($row.Note)" }
+    }
 }
 
 function Show-BackupStatus {

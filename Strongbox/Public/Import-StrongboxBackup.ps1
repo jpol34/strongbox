@@ -7,8 +7,8 @@ function Import-StrongboxBackup {
         stay as they are. A record that another program holds open stops the import before anything is written.
         Other writes to the store wait until the import has ended. One new backup is then asked for.
         The records of what each target holds are merged with the backup's, and what only the backup has shows as may
-        hold in Get-StrongboxSentList. Where such a record was damaged, the target is also listed as one that may hold
-        any secret.
+        hold in Get-StrongboxSentList. So does an entry of this home that a send known only to the backup may have
+        replaced. Where such a record was damaged, the target is also listed as one that may hold any secret.
     .PARAMETER Path
         The backup file.
     .PARAMETER Into

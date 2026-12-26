@@ -476,9 +476,12 @@ Describe 'Merging the entries of a home and a backup' {
     It 'keeps the home''s sent entry as <Expected> when <Case>' -ForEach @(
         @{ Case = 'the backup has the same'; Theirs = @{ n = 'a'; s = 'sent'; t = 2 }; Expected = 'sent' }
         @{ Case = 'the backup has the same, and a later send of another secret there'; Theirs = @{ n = 'a'; s = 'sent'; t = 2 }, @{ n = 'b'; s = 'sent'; t = 3 }; Expected = 'sent' }
-        @{ Case = 'the backup has a later send to another place only'; Theirs = @{ n = 'b'; s = 'sent'; t = 3; p = 'q' }; Expected = 'sent' }
-        @{ Case = 'the backup has an earlier send only'; Theirs = @{ n = 'b'; s = 'sent'; t = 1 }; Expected = 'sent' }
-        @{ Case = 'the unknown sends of the backup ended before it'; Theirs = @(); Until = 1; Expected = 'sent' }
+        @{ Case = 'the backup was made before it and has an earlier send to another place'; Theirs = @{ n = 'b'; s = 'sent'; t = 1; p = 'q' }; Made = 1; Expected = 'sent' }
+        @{ Case = 'the backup has an earlier send only'; Theirs = @{ n = 'b'; s = 'sent'; t = 1 }; Made = 1; Expected = 'sent' }
+        @{ Case = 'the backup was made before it and has no entries'; Theirs = @(); Made = 1; Expected = 'sent' }
+        @{ Case = 'the unknown sends of the backup ended before it'; Theirs = @(); Until = 1; Made = 1; Expected = 'sent' }
+        @{ Case = 'the backup was made after it and has no entries'; Theirs = @(); Expected = 'may-hold' }
+        @{ Case = 'the backup was made after it and has entries at another place only'; Theirs = @{ n = 'b'; s = 'sent'; t = 3; p = 'q' }; Expected = 'may-hold' }
         @{ Case = 'the backup has a later value there'; Theirs = @{ n = 'A'; v = 'v2'; s = 'sent'; t = 3 }; Expected = 'may-hold' }
         @{ Case = 'the backup has a later send there and not this entry'; Theirs = @{ n = 'b'; s = 'sent'; t = 3 }; Expected = 'may-hold' }
         @{ Case = 'the backup has a later send there and an older may-hold of this entry'; Theirs = @{ n = 'a'; s = 'may-hold'; t = 1 }, @{ n = 'b'; s = 'sent'; t = 3 }; Expected = 'may-hold' }
@@ -487,7 +490,7 @@ Describe 'Merging the entries of a home and a backup' {
     ) {
         $day = [datetime]::new(2026, 12, 25, 0, 0, 0, [DateTimeKind]::Utc)
         $make = { [pscustomobject]@{ Name = $_.n; Place = $_.p ?? 'p'; ValueId = $_.v ?? 'v1'; State = $_.s; Time = $day.AddHours($_.t) } }
-        $sides = @{ Mine = @(@{ n = 'a'; s = 'sent'; t = 2 } | ForEach-Object $make); Theirs = @($Theirs | ForEach-Object $make) }
+        $sides = @{ Mine = @(@{ n = 'a'; s = 'sent'; t = 2 } | ForEach-Object $make); Theirs = @($Theirs | ForEach-Object $make); Made = $day.AddHours($Made ?? 3) }
         if ($Until) { $sides.UnknownUntil = $day.AddHours($Until) }
         $merged = @(InModuleScope Strongbox -Parameters @{ S = $sides } { Merge-StrongboxSentEntry @S })
         $merged[0].State | Should -BeExactly $Expected
