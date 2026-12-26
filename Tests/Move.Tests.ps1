@@ -647,6 +647,57 @@ Describe 'The way back' {
         Get-WriteCount | Should -Be 0
     }
 
+    It 'keeps what was saved after -Reverse was killed during its writes and then -Unfreeze was killed' {
+        (Invoke-Tool $script:back @{ killAfter = 1 }).Code | Should -Not -Be 0
+        Test-ReadOnly | Should -BeFalse
+        Get-Mark | Should -Not -BeNullOrEmpty
+        $thaw = @{ Unfreeze = $true; WindowsStarted = Get-LaterStart }
+        $killed = Invoke-Tool $thaw @{ killAtLine = Get-ToolLine 'Invoke-Unfreeze' '[IO.File]::Delete($freezePath)' }
+        $killed.Code | Should -Not -Be 0
+        $script:freeze | Should -Exist
+
+        $vault = Get-Vault
+        $vault['changed'].value = 'made-up-newest'
+        Set-Vault @($vault.Values)
+        $result = Invoke-Tool $script:back
+        Assert-Code $result 1
+        $result.Text | Should -Match 'not read-only'
+        (Get-Vault)['changed'].value | Should -BeExactly 'made-up-newest'
+        Get-WriteCount | Should -Be 1
+
+        Assert-Code (Invoke-Tool $thaw) 0
+        (Get-Vault)['changed'].value | Should -BeExactly 'made-up-newest'
+        $script:freeze | Should -Not -Exist
+        $killed.Text | Should -Match "-Reverse was cut off.*$([regex]::Escape((Get-Copy)[0].FullName))"
+    }
+
+    It 'says at -Freeze that a -Reverse was cut off, and names its copy' {
+        (Invoke-Tool $script:back @{ killAfter = 1 }).Code | Should -Not -Be 0
+        $copy = Get-Copy
+        $copy | Should -HaveCount 1
+        $result = Invoke-Tool @{ Freeze = $true }
+        Assert-Code $result 0
+        $result.Text | Should -Match "-Reverse was cut off.*$([regex]::Escape($copy[0].FullName))"
+        Test-ReadOnly | Should -BeTrue
+        Get-Mark | Should -BeNullOrEmpty
+
+        $again = Invoke-Tool @{ Freeze = $true }
+        Assert-Code $again 0
+        $again.Text | Should -Not -Match 'cut off'
+        Assert-Code (Invoke-Tool $script:back) 0
+        (Get-FileHash $copy[0].FullName).Hash | Should -Be $script:print
+    }
+
+    It 'does not say that a new secret has old notes in the copy' {
+        $line = Get-ToolLine 'Invoke-Reverse' 'Set-StoreFileFrozen $false'
+        (Invoke-Tool $script:back @{ killAtLine = $line }).Code | Should -Not -Be 0
+        $result = Invoke-Tool $script:back
+        Assert-Code $result 0
+        $result.Text | Should -Match 'Absent from the old vault.*: tools\.Added\r?\n'
+        $result.Text | Should -Not -Match 'Their old notes'
+        $result.Text | Should -Match 'Any of these that the old vault held before.*Do not put the copy back'
+    }
+
     It 'does not touch the file when the mark cannot be written' {
         $time = [IO.File]::GetLastWriteTimeUtc($script:vaultFile)
         $reader = [IO.File]::Open($script:freeze, 'Open', 'Read', 'Read')
@@ -669,7 +720,7 @@ Describe 'The way back' {
         Assert-Code $second 0
         $second.Text | Should -Match 'Absent from the old vault.*: changed\r?\n'
         $second.Text | Should -Not -Match 'Absent from the old vault.*: (same|removed)\r?\n'
-        $second.Text | Should -Match "old notes are in the copy: .*$([regex]::Escape((Get-Copy)[0].Name))"
+        $second.Text | Should -Match "old notes only in the copy: .*$([regex]::Escape((Get-Copy)[0].Name))\. Do not put the copy back"
         (Get-Vault)['changed'].metadata.Keys | Should -Not -Contain 'RotationDays'
     }
 
