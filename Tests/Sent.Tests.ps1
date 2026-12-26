@@ -484,6 +484,10 @@ Describe 'Merging the entries of a home and a backup' {
         @{ Case = 'the backup was made after it and has entries at another place only'; Theirs = @{ n = 'b'; s = 'sent'; t = 3; p = 'q' }; Expected = 'may-hold' }
         @{ Case = 'the backup has a later value there'; Theirs = @{ n = 'A'; v = 'v2'; s = 'sent'; t = 3 }; Expected = 'may-hold' }
         @{ Case = 'the backup has a later send there and not this entry'; Theirs = @{ n = 'b'; s = 'sent'; t = 3 }; Expected = 'may-hold' }
+        @{ Case = 'the backup has a later send there, and a clock set back has its time before this entry'; Theirs = @{ n = 'b'; s = 'sent'; t = 3 }; Made = 1; Expected = 'may-hold' }
+        @{ Case = 'the backup has a later unended send there, and a clock set back has its time before this entry'; Theirs = @{ n = 'b'; s = 'may-hold'; t = 3 }; Made = 1; Expected = 'may-hold' }
+        @{ Case = 'the backup has a later send to another place only, and a clock set back has its time before this entry'; Theirs = @{ n = 'b'; s = 'sent'; t = 3; p = 'q' }; Made = 1; Expected = 'sent' }
+        @{ Case = 'the backup has the same and a later send there, and a clock set back has its time before both'; Theirs = @{ n = 'a'; s = 'sent'; t = 2 }, @{ n = 'b'; s = 'sent'; t = 3 }; Made = 1; Expected = 'sent' }
         @{ Case = 'the backup has a later send there and an older may-hold of this entry'; Theirs = @{ n = 'a'; s = 'may-hold'; t = 1 }, @{ n = 'b'; s = 'sent'; t = 3 }; Expected = 'may-hold' }
         @{ Case = 'the backup says may-hold for the same send'; Theirs = @{ n = 'a'; s = 'may-hold'; t = 2 }; Expected = 'may-hold' }
         @{ Case = 'the unknown sends of the backup ended after it'; Theirs = @(); Until = 3; Expected = 'may-hold' }

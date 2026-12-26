@@ -216,9 +216,10 @@ function Merge-StrongboxSentEntry {
         One that both have takes the later time, because that comparison relies on it. When the backup's is the later
         and says may-hold, so does the result.
         A sent entry of this home becomes may-hold when a send that only the backup knows of may have replaced it. That is
-        so when the backup says may-hold for the same send, when it was -Made no earlier than this entry and does not list
-        it as sent, and when it has unknown sends, the last of them at -UnknownUntil, no earlier than this entry. A send
-        that emptied a place leaves no entry there, so the entries alone cannot show it.
+        so when the backup says may-hold for the same send, and when it has unknown sends, the last of them at
+        -UnknownUntil, no earlier than this entry. It is also so when the backup does not list this entry as sent and was
+        -Made no earlier than it, or has a later entry at that place. A send that emptied a place leaves no entry there, so
+        only -Made can show it. A clock set back can make -Made too early, and then only the later entry shows the send.
     #>
     param(
         [Parameter(Mandatory)][AllowEmptyCollection()][object[]] $Mine,
@@ -229,7 +230,8 @@ function Merge-StrongboxSentEntry {
     $entries = [Collections.Generic.List[object]]::new()
     $byKey = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
     $sentAt = [Collections.Generic.Dictionary[string, datetime]]::new([StringComparer]::Ordinal)
-    # The entries that the backup lists as sent.
+    # Of the backup: the last time at each place, and the entries it lists as sent.
+    $lastAt = [Collections.Generic.Dictionary[string, datetime]]::new([StringComparer]::Ordinal)
     $confirmed = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($entry in $Mine) {
         $entry = $entry.PSObject.Copy()
@@ -241,6 +243,7 @@ function Merge-StrongboxSentEntry {
     foreach ($entry in $Theirs) {
         $spot = "$($entry.Name.ToLowerInvariant())`n$($entry.Place)"
         $key = "$spot`n$($entry.ValueId)"
+        if (-not $lastAt.ContainsKey($entry.Place) -or $entry.Time -gt $lastAt[$entry.Place]) { $lastAt[$entry.Place] = $entry.Time }
         if ($entry.State -eq 'sent') { $null = $confirmed.Add($key) }
         $same = $byKey[$key]
         if ($same) {
@@ -257,7 +260,8 @@ function Merge-StrongboxSentEntry {
     }
     foreach ($key in $byKey.Keys) {
         $entry = $byKey[$key]
-        $isReplaced = -not $confirmed.Contains($key) -and $Made -ge $entry.Time
+        $hasLater = $lastAt.ContainsKey($entry.Place) -and $lastAt[$entry.Place] -gt $entry.Time
+        $isReplaced = -not $confirmed.Contains($key) -and ($Made -ge $entry.Time -or $hasLater)
         if ($isReplaced -or ($UnknownUntil -and $UnknownUntil -ge $entry.Time)) { $entry.State = 'may-hold' }
     }
     $entries
