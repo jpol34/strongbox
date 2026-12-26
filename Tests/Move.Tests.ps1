@@ -77,6 +77,7 @@ $parameters = $StandIn.parameters
 if ($parameters.WindowsStarted) { $parameters.WindowsStarted = [datetime]::Parse($parameters.WindowsStarted, $null, 'RoundtripKind') }
 if (-not $parameters.StoreFile) { throw 'Every test names its own file to freeze.' }
 if ($StandIn.killAtLine) { $null = Set-PSBreakpoint -Script $Tool -Line $StandIn.killAtLine -Action { [Diagnostics.Process]::GetCurrentProcess().Kill() } }
+if ($StandIn.saveAtLine) { $null = Set-PSBreakpoint -Script $Tool -Line $StandIn.saveAtLine -Action { [IO.File]::AppendAllText($StandIn.file, "`n") } }
 & $Tool @parameters
 exit $LASTEXITCODE
 '@)
@@ -146,12 +147,12 @@ exit $LASTEXITCODE
     function Test-ReadOnly { [IO.File]::GetAttributes($script:vaultFile).HasFlag([IO.FileAttributes]::ReadOnly) }
     function Get-FreezeTime { ([IO.File]::ReadAllText($script:freeze) | ConvertFrom-Json -DateKind String).frozenAt }
     function Get-Mark { ([IO.File]::ReadAllText($script:freeze) | ConvertFrom-Json -DateKind String).reverseBegun }
-    function Get-Copy { @(Get-ChildItem -LiteralPath $env:STRONGBOX_HOME -File -Filter 'storefile-*') }
+    function Get-Copy { @(Get-ChildItem -LiteralPath $env:STRONGBOX_HOME -Filter 'storefile-*' | Sort-Object Name) }
     function Get-ToolLine([string] $Function, [string] $Statement) {
-        # The line of the one statement with this text in a function of the tool, for a kill just before it runs.
+        # The line of the one statement with this text in a function of the tool, to act just before it runs.
         $source = [Management.Automation.Language.Parser]::ParseFile($script:tool, [ref] $null, [ref] $null)
         $body = $source.Find({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq $Function }, $true)
-        $found = @($body.FindAll({ $args[0] -is [Management.Automation.Language.PipelineAst] -and $args[0].Extent.Text -eq $Statement }, $true))
+        $found = @($body.FindAll({ $args[0] -is [Management.Automation.Language.StatementAst] -and $args[0] -isnot [Management.Automation.Language.CommandBaseAst] -and $args[0].Extent.Text -eq $Statement }, $true))
         $found | Should -HaveCount 1
         $found[0].Extent.StartLineNumber
     }
@@ -618,7 +619,7 @@ Describe 'The way back' {
         $second = Invoke-Tool $script:back
         Assert-Code $second 0
         $copy = Get-Copy
-        $copy | Should -HaveCount 1
+        $copy | Should -HaveCount 2
         (Get-FileHash $copy[0].FullName).Hash | Should -Be $script:print -Because 'the copy is from before the first write'
         $second.Text | Should -Match ([regex]::Escape($copy[0].FullName))
         Get-WriteCount | Should -Be 10
@@ -671,19 +672,83 @@ Describe 'The way back' {
         $killed.Text | Should -Match "-Reverse was cut off.*$([regex]::Escape((Get-Copy)[0].FullName))"
     }
 
-    It 'says at -Freeze that a -Reverse was cut off, and names its copy' {
+    It 'names a value saved since a killed run before it replaces it, and holds it in a copy of its own' {
+        $first = Invoke-Tool $script:back @{ killAfter = 2 }
+        $first.Code | Should -Not -Be 0
+        $first.Text | Should -Match 'Save nothing in the old vault until'
+        $first.Text | Should -Not -Match 'about to be replaced'
+        $vault = Get-Vault
+        $vault['changed'].value = 'made-up-newest'
+        Set-Vault @($vault.Values)
+        $between = (Get-FileHash $script:vaultFile).Hash
+
+        $second = Invoke-Tool $script:back @{ killAtLine = Get-ToolLine 'Invoke-Reverse' 'Write-FreezeNote $note.FrozenAt -ReverseBegun' }
+        $second.Code | Should -Not -Be 0
+        (Get-FileHash $script:vaultFile).Hash | Should -Be $between -Because 'the run was killed before its first write'
+        $second.Text | Should -Match 'about to be replaced.*: changed\r?\n'
+        $second.Text | Should -Not -Match 'about to be replaced.*: (same|removed|tools\.Added)\r?\n'
+        $copy = Get-Copy
+        $copy | Should -HaveCount 2
+        $second.Text | Should -Match "before this run writes to it: $([regex]::Escape($copy[1].FullName))\r?\n"
+
+        $third = Invoke-Tool $script:back
+        Assert-Code $third 0
+        (Get-Vault)['changed'].value | Should -BeExactly 'made-up-newer'
+        $all = Get-Copy
+        $all | Should -HaveCount 3
+        foreach ($path in $all.FullName) { $third.Text | Should -Match "$([regex]::Escape($path))\r?\n" }
+        (Get-FileHash $all[0].FullName).Hash | Should -Be $script:print
+        foreach ($later in $all[1..2]) {
+            (Get-FileHash $later.FullName).Hash | Should -Be $between
+            (Get-Acl $later.FullName).Sddl | Should -Be (Get-Acl $all[0].FullName).Sddl
+        }
+        ([IO.File]::ReadAllText($all[1].FullName) | ConvertFrom-Json -AsHashtable).Where({ $_.name -eq 'changed' })[0].value | Should -BeExactly 'made-up-newest'
+        (Invoke-Tool @{ CompareOnly = $true } @{ file = $all[1].FullName }).Text | Should -Match 'Value differs: changed'
+    }
+
+    It 'writes nothing on a repeat when <Case>' -ForEach @(
+        @{ Case = 'the copy cannot be made'; Said = 'Stopped: '; Break = { $null = New-Item -ItemType Directory -Path "$($args[0])-2"; @{} } }
+        @{ Case = 'the copy does not match the file'; Said = 'does not match'; Break = { @{ saveAtLine = Get-ToolLine 'New-VaultCopy' '$now = & $module { Read-StrongboxFile -Path $args[0] } $StoreFile' } } }
+    ) {
+        (Invoke-Tool $script:back @{ killAfter = 1 }).Code | Should -Not -Be 0
+        $first = (Get-Copy)[0].FullName
+        $mark = Get-Mark
+        $vault = [IO.File]::ReadAllText($script:vaultFile)
+        $result = Invoke-Tool $script:back (& $Break $first)
+        Assert-Code $result 1
+        $result.Text | Should -Match $Said
+        [IO.File]::ReadAllText($script:vaultFile).TrimEnd() | Should -BeExactly $vault
+        Get-WriteCount | Should -Be 1
+        Get-Mark | Should -Be $mark
+        @(Get-Copy | Where-Object { $_ -is [IO.FileInfo] }).FullName | Should -Be $first
+        (Get-FileHash $first).Hash | Should -Be $script:print
+    }
+
+    It 'does not call a copy the first one when the first is gone' {
+        (Invoke-Tool $script:back @{ killAfter = 1 }).Code | Should -Not -Be 0
+        $first = (Get-Copy)[0].FullName
+        [IO.File]::Delete($first)
+        $result = Invoke-Tool $script:back
+        Assert-Code $result 0
+        (Get-Copy).FullName | Should -Be "$first-2"
+        $result.Text | Should -Not -Match 'as it was before the first write'
+    }
+
+    It 'says at -Freeze that a -Reverse was cut off, and names its copies' {
+        (Invoke-Tool $script:back @{ killAfter = 1 }).Code | Should -Not -Be 0
         (Invoke-Tool $script:back @{ killAfter = 1 }).Code | Should -Not -Be 0
         $copy = Get-Copy
-        $copy | Should -HaveCount 1
+        $copy | Should -HaveCount 2
         $result = Invoke-Tool @{ Freeze = $true }
         Assert-Code $result 0
-        $result.Text | Should -Match "-Reverse was cut off.*$([regex]::Escape($copy[0].FullName))"
+        $result.Text | Should -Match "-Reverse was cut off.*$([regex]::Escape($copy[0].FullName)).*$([regex]::Escape($copy[1].FullName)).*-CompareOnly"
+        $result.Text | Should -Match 'could be written until now.*-CompareOnly'
         Test-ReadOnly | Should -BeTrue
         Get-Mark | Should -BeNullOrEmpty
 
         $again = Invoke-Tool @{ Freeze = $true }
         Assert-Code $again 0
-        $again.Text | Should -Not -Match 'cut off'
+        $again.Text | Should -Not -Match 'cut off|until now'
         Assert-Code (Invoke-Tool $script:back) 0
         (Get-FileHash $copy[0].FullName).Hash | Should -Be $script:print
     }
@@ -695,7 +760,7 @@ Describe 'The way back' {
         Assert-Code $result 0
         $result.Text | Should -Match 'Absent from the old vault.*: tools\.Added\r?\n'
         $result.Text | Should -Not -Match 'Their old notes'
-        $result.Text | Should -Match 'Any of these that the old vault held before.*Do not put the copy back'
+        $result.Text | Should -Match 'Any of these that the old vault held before.*Do not put a copy back'
     }
 
     It 'does not touch the file when the mark cannot be written' {
@@ -720,7 +785,7 @@ Describe 'The way back' {
         Assert-Code $second 0
         $second.Text | Should -Match 'Absent from the old vault.*: changed\r?\n'
         $second.Text | Should -Not -Match 'Absent from the old vault.*: (same|removed)\r?\n'
-        $second.Text | Should -Match "old notes only in the copy: .*$([regex]::Escape((Get-Copy)[0].Name))\. Do not put the copy back"
+        $second.Text | Should -Match "old notes only in a copy from an earlier run: \S*$([regex]::Escape((Get-Copy)[0].Name))\. Do not put a copy back"
         (Get-Vault)['changed'].metadata.Keys | Should -Not -Contain 'RotationDays'
     }
 
@@ -760,7 +825,7 @@ Describe 'The way back' {
         $copy = Get-Copy
         $result.Text | Should -Match ([regex]::Escape($copy[0].FullName))
         Assert-Code (Invoke-Tool $script:back) 0
-        Get-Copy | Should -HaveCount 1
+        Get-Copy | Should -HaveCount 2
         (Get-FileHash $copy[0].FullName).Hash | Should -Be $script:print
     }
 

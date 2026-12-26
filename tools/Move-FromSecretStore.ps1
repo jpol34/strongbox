@@ -16,7 +16,7 @@
 .PARAMETER Reverse
     Writes every secret that is new or changed in the store back into the frozen vault, and makes it writable again.
     Under the same restart rule, and only when the file is still read-only or an earlier -Reverse was cut off. Removes
-    nothing from the vault, and first copies its file into the Strongbox home folder.
+    nothing from the vault. Each run first copies its file into the Strongbox home folder, under a new name.
 .PARAMETER ManifestPath
     The 1.0.0 manifest, which holds the purposes. The move and -Reverse need it.
 .PARAMETER StoreFile
@@ -236,17 +236,50 @@ function Write-FreezeNote([datetime] $FrozenAt, [switch] $ReverseBegun) {
 }
 
 function Get-CopyPath($Note) {
-    # One copy for each freeze, so that a repeated run keeps the one from before the first write.
+    # Where the first run after a freeze puts its copy.
     if ($Note.FrozenAt) { [IO.Path]::Combine($storeHome, "storefile-$($Note.FrozenAt.ToString('yyyyMMdd-HHmmssfffffff', [cultureinfo]::InvariantCulture))") }
+}
+
+function Get-VaultCopy($Note) {
+    # Returns the copies since the freeze, oldest first: Path, Number and what each one is. A repeat's name ends in its number.
+    $first = Get-CopyPath $Note
+    if (-not $first) { return }
+    if ([IO.File]::Exists($first)) { [pscustomobject]@{ Path = $first; Number = 1; Is = "The old vault's file as it was before the first write" } }
+    if (-not [IO.Directory]::Exists($storeHome)) { return }
+    @(foreach ($path in [IO.Directory]::EnumerateFiles($storeHome, "$([IO.Path]::GetFileName($first))-*")) {
+        if ($path.Substring($first.Length) -match '\A-([0-9]{1,9})\z') {
+            [pscustomobject]@{ Path = $path; Number = [int] $Matches[1]; Is = "The old vault's file as it was before a repeat of -Reverse" }
+        }
+    }) | Sort-Object Number
+}
+
+function New-VaultCopy([string] $Path) {
+    # It gets its name only after it was read back, and never replaces a file.
+    $temporary = "$Path.$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+        $bytes = & $module { Read-StrongboxFile -Path $args[0] } $StoreFile
+        if ($null -eq $bytes) { throw (New-MoveError "There is no file '$StoreFile'. Nothing was written to the old vault.") }
+        & $module { Write-StrongboxFile -Path $args[0] -Bytes $args[1] } $temporary $bytes
+        $copied = & $module { Read-StrongboxFile -Path $args[0] } $temporary
+        $now = & $module { Read-StrongboxFile -Path $args[0] } $StoreFile
+        if (-not [Linq.Enumerable]::SequenceEqual([byte[]] $copied, [byte[]] $now)) {
+            throw (New-MoveError "The copy of the old vault's file does not match it, so nothing was written to the old vault. Close what uses the vault, and run this once more.")
+        }
+        & $module { param($From, $To) Invoke-StrongboxFileAction { [IO.File]::Move($From, $To) } } $temporary $Path
+    } finally {
+        # A failed clean-up must not hide the first error.
+        try { [IO.File]::Delete($temporary) } catch { }
+    }
 }
 
 function Write-CutOffLine($Note) {
     # Said before the mark is dropped, because no later run can know it.
     if (-not $Note.ReverseBegun) { return }
     $line = 'An earlier -Reverse was cut off, so the old vault may lack a secret or the notes of one.'
-    $copy = Get-CopyPath $Note
-    if ($copy -and [IO.File]::Exists($copy)) { $line += " Its file as it was before the first write: $copy. Putting that back would undo everything saved since." }
-    Write-Host $line
+    $copies = @(Get-VaultCopy $Note)
+    foreach ($copy in $copies) { $line += " $($copy.Is): $($copy.Path)." }
+    if ($copies) { $line += ' Putting a copy back would undo everything saved since it was made.' }
+    Write-Host "$line -CompareOnly names each secret that is missing or differs. The new store has the value that -Reverse would have written."
 }
 
 function Get-ThawRefusal($Note) {
@@ -282,6 +315,9 @@ function Invoke-Freeze {
     catch { $refused = $_.Exception.GetBaseException() -is [UnauthorizedAccessException] }
     if (-not $refused) { throw (New-MoveError "'$StoreFile' is not frozen: Windows does not refuse to open it for writing.") }
     Write-Host "Frozen since $((Read-FreezeNote).FrozenAt.ToString('u'))."
+    if (-not $isFrozen) {
+        Write-Host "The old vault could be written until now. -Reverse would write the new store's value over each one that differs. Run -CompareOnly, which names them, and save any newer value in the new store before -Reverse."
+    }
     $true
 }
 
@@ -339,11 +375,9 @@ function Invoke-Reverse {
         throw (New-MoveError 'Nothing was written to the old vault. Restore these records from a backup, or remove them.')
     }
     $note = Read-FreezeNote
-    $copy = Get-CopyPath $note
-    $hasCopy = $copy -and [IO.File]::Exists($copy)
-    $copyLine = "The old vault's file as it was before the first write: $copy"
+    $copies = @(Get-VaultCopy $note)
     # Said before the vault is read, because a run that was cut off may have left a file that cannot be read.
-    if ($hasCopy) { Write-Host $copyLine }
+    foreach ($copy in $copies) { Write-Host "$($copy.Is): $($copy.Path)" }
     $old = @(Read-OldVault)
     $refusal = Get-ThawRefusal $note
     if (-not $refusal -and -not $note.ReverseBegun -and -not (Test-StoreFileFrozen)) {
@@ -369,19 +403,27 @@ function Invoke-Reverse {
         throw (New-MoveError "Nothing was written to the old vault, because of the $($problems.Count) listed above.")
     }
 
-    if (-not $hasCopy) {
-        # SecretStore overwrites its file in place, so a write that is cut off can leave it unreadable.
-        & $module { Write-StrongboxFile -Path $args[1] -Bytes (Read-StrongboxFile -Path $args[0]) } $StoreFile $copy
-        Write-Host $copyLine
+    # Every run makes one: SecretStore overwrites its file in place, so a write that is cut off can leave it unreadable, and
+    # after such a run the file may hold newer values.
+    $isRepeat = $copies -or $note.ReverseBegun
+    $ownCopy = Get-CopyPath $note
+    if ($isRepeat) { $ownCopy += "-$($copies ? $copies[-1].Number + 1 : 2)" }
+    New-VaultCopy $ownCopy
+    Write-Host "The old vault's file as it is before this run writes to it: $ownCopy"
+    if ($isRepeat) {
+        foreach ($write in $writes) {
+            if ($inVault.ContainsKey($write.Name.ToLowerInvariant())) { Write-Host "Differs in the old vault, and is about to be replaced there with the new store's value: $($write.Name)" }
+        }
     }
     if ($note.ReverseBegun) {
         # SecretStore replaces an entry in two writes. A kill between them loses the entry with its notes.
         $absent = @(foreach ($write in $writes) { if (-not $inVault.ContainsKey($write.Name.ToLowerInvariant())) { $write.Name } })
         foreach ($name in $absent) { Write-Host "Absent from the old vault after a run that was cut off, so written without any old notes: $name" }
-        if ($absent -and $hasCopy) {
-            Write-Host "Any of these that the old vault held before has its old notes only in the copy: $copy. Do not put the copy back over the vault's file: that would undo this run and anything saved since."
+        if ($absent -and $copies) {
+            Write-Host "Any of these that the old vault held before has its old notes only in a copy from an earlier run: $($copies.Path -join ', '). Do not put a copy back over the vault's file: that would undo this run and anything saved since."
         }
     }
+    Write-Host 'Save nothing in the old vault until this says that it can be written again. If this is cut off, run -Reverse again before anything else: it copies the file, names each value that differs, and writes over it. To keep something saved in between, run -Unfreeze instead.'
     $done = $false
     try {
         Write-FreezeNote $note.FrozenAt -ReverseBegun
