@@ -183,10 +183,16 @@ Describe 'A running page server' {
         $page.Text | Should -Match '<html'
         $page.Headers | Should -Match 'X-Content-Type-Options: nosniff'
         $page.Headers | Should -Match "Content-Security-Policy: default-src 'self'"
-        (Send-Request $script:server '/app.js' -Method GET -Headers @{}).Status | Should -Be 200
-        foreach ($path in '/Start-StrongboxUi.ps1', '/%2e%2e/Start-StrongboxUi.ps1', '/..%5cStart-StrongboxUi.ps1') {
+        foreach ($file in Get-ChildItem -LiteralPath (Join-Path $script:tree 'ui' 'public') -File) {
+            $served = Send-Request $script:server "/$($file.Name)" -Method GET -Headers @{}
+            $served.Status | Should -Be 200
+            $served.Text | Should -BeExactly ([IO.File]::ReadAllText($file.FullName))
+        }
+        $drive = [uri]::EscapeDataString((Join-Path $script:tree 'ui' 'Start-StrongboxUi.ps1'))
+        foreach ($path in '/Start-StrongboxUi.ps1', '/%2e%2e/Start-StrongboxUi.ps1', '/..%5cStart-StrongboxUi.ps1', '/..%2fStart-StrongboxUi.ps1',
+            '/%2e%2e%5cStart-StrongboxUi.ps1', '/x%5c..%5c..%5cStart-StrongboxUi.ps1', '/..%5c..%5cStrongbox%5cStrongbox.psm1', '/public%5c..%5c..%5cStart-StrongboxUi.ps1', "/$drive") {
             $other = Send-Request $script:server $path -Method GET -Headers @{}
-            $other.Status | Should -BeGreaterOrEqual 400
+            $other.Status | Should -Be 404 -Because $path
             # The error page is Pode's own, so its name alone shows nothing.
             $other.Text | Should -Not -Match 'Start-PodeServer'
         }

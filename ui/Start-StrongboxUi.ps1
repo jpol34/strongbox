@@ -262,13 +262,20 @@ $server = {
         Write-PageAnswer 410 @{ error = $Reload }
     }
 
-    Add-PodeStaticRoute -Path '/' -Source $page.Files -EndpointName main -FileBrowser:$false
+    # One route for each file. Pode's static routes would also serve files outside the folder, for a path with '..\' in it.
+    foreach ($file in Get-ChildItem -LiteralPath $page.Files -Recurse -File) {
+        $path = '/' + [IO.Path]::GetRelativePath($page.Files, $file.FullName).Replace('\', '/')
+        foreach ($at in $path, ($path -eq '/index.html' ? '/' : $null)) {
+            if ($at) { Add-PodeRoute -Method Get -Path $at -EndpointName main -ArgumentList $file.FullName -ScriptBlock { param($File) Write-PodeFileResponse -Path $File } }
+        }
+    }
 }
 
 Write-Host "The web page is starting on $displayUrl (or $fallbackUrl)." -ForegroundColor Cyan
 try {
     # One thread: each has its own copy of the module, and a copy to the clipboard must know the one before it.
-    Start-PodeServer -Threads 1 -ScriptBlock $server
+    # The root is a folder without a 'public' in it, because Pode serves that one by itself, in the same unsafe way.
+    Start-PodeServer -Threads 1 -RootPath $page.Files -ScriptBlock $server
 } finally {
     if ([AppDomain]::CurrentDomain.GetData('StrongboxPageCopy')) {
         Import-Module $modulePath
