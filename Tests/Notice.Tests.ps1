@@ -4,7 +4,7 @@
 BeforeAll {
     Import-Module (Resolve-Path (Join-Path $PSScriptRoot '..' 'Strongbox' 'Strongbox.psd1')).Path -Force
     $script:saved = @{}
-    foreach ($name in 'STRONGBOX_HOME', 'CLAUDECODE', 'NOTICE_OUT') { $script:saved[$name] = [Environment]::GetEnvironmentVariable($name) }
+    foreach ($name in 'STRONGBOX_HOME', 'CLAUDECODE', 'NOTICE_OUT', 'LOCALAPPDATA', 'USERPROFILE') { $script:saved[$name] = [Environment]::GetEnvironmentVariable($name) }
 
     function Get-Ago([double] $Days) { [datetime]::UtcNow.AddDays(-$Days).ToString('o', [cultureinfo]::InvariantCulture) }
     function Set-Json([string] $Name, $Content) {
@@ -50,6 +50,8 @@ Describe 'Get-StrongboxBackupProblem' {
         @{ Case = 'owed a backup for some hours'; Change = { Set-Json 'backup-due' @{ since = Get-Ago 0.9; id = 'x' } } }
         @{ Case = 'without a daily run for almost three days'; Change = { Set-Json 'backup-state.json' @{ lastDailyAt = Get-Ago 2.9 } } }
         @{ Case = 'left with the error of an ordinary run'; Change = { Set-Json 'backup-state.json' @{ lastDailyAt = Get-Ago 0; lastError = 'Offline.' } } }
+        @{ Case = 'left with the note of a daily run from before the last good one'; Change = { Set-Json 'backup-daily-error.json' @{ at = Get-Ago 0.05; lastDailyError = 'No lock.' } } }
+        @{ Case = 'left with such a note, damaged'; Change = { Set-Json 'backup-daily-error.json' '{'; [IO.File]::SetLastWriteTimeUtc((Get-Path 'backup-daily-error.json'), [datetime]::UtcNow.AddDays(-0.05)) } }
     ) {
         . $Change
         Get-Problem | Should -BeNullOrEmpty
@@ -62,7 +64,27 @@ Describe 'Get-StrongboxBackupProblem' {
         @{ Case = 'the last daily run is over three days ago'; Says = 'No daily backup run has gone well since \d{4}-'; Change = { Set-Json 'backup-state.json' @{ lastDailyAt = Get-Ago 3.1 } } }
         @{ Case = 'no daily run came in the four days since the set-up'; Says = 'No daily backup run has gone well since backups were set up'; Change = { Set-Config 4; Remove-Item (Get-Path 'backup-state.json') } }
         @{ Case = 'the last daily run failed'; Says = 'last daily backup run failed: Offline\.$'; Change = { Set-Json 'backup-state.json' @{ lastDailyAt = Get-Ago 0.5; lastDailyError = 'Offline.' } } }
-        @{ Case = 'the backup keys are gone'; Says = 'no backup keys'; Change = { Remove-Item (Get-Path 'backup-keys.json') } }
+        @{ Case = 'a daily run could not start'; Says = 'last daily backup run failed: No lock\.$'; Change = { Set-Json 'backup-daily-error.json' @{ lastDailyError = 'No lock.' } } }
+        @{ Case = 'a daily run could not start and a backup is owed'; Says = 'run failed: No lock\. A backup has been owed since [-\d: ]+\.$'; Not = 'stuck'
+            Change = { Set-Json 'backup-daily-error.json' @{ lastDailyError = 'No lock.' }; Set-Json 'backup-due' @{ since = Get-Ago 1.1; id = 'x' } } }
+        @{ Case = 'the note of a daily run that could not start is damaged'; Says = 'last daily backup run failed.*backup-daily-error\.json.*damaged'; Change = { Set-Json 'backup-daily-error.json' '{' } }
+        @{ Case = 'that note and the state file are damaged and a backup is owed'; Says = 'backup-daily-error\.json.*damaged.*owed since [-\d: ]+\.$'
+            Change = { 'backup-daily-error.json', 'backup-state.json' | ForEach-Object { Set-Json $_ '{' }; Set-Json 'backup-due' @{ since = Get-Ago 1.1; id = 'x' } } }
+        @{ Case = 'a daily run could not start and the last good one is noted in the future'; Says = 'run failed: No lock\.$'
+            Change = { Set-Json 'backup-daily-error.json' @{ at = Get-Ago 0.01; lastDailyError = 'No lock.' }; Set-Json 'backup-state.json' @{ lastDailyAt = Get-Ago -1 } } }
+        @{ Case = 'a daily run could not start after another try had failed'; Says = 'run failed: No lock\. A backup has been owed since [-\d: ]+\.$'; Not = 'Offline'
+            Change = {
+                Set-Json 'backup-daily-error.json' @{ at = Get-Ago 0.01; lastDailyError = 'No lock.'; olderDailyError = 'Offline.'; olderError = 'Offline.' }
+                Set-Json 'backup-state.json' @{ lastDailyAt = Get-Ago 2; lastDailyError = 'Offline.'; lastError = 'Offline.' }
+                Set-Json 'backup-due' @{ since = Get-Ago 1.1; id = 'x' }
+            } }
+        @{ Case = 'another try failed after a daily run that could not start'; Says = 'run failed: No lock\. A backup has been owed since [-\d: ]+\. The last try failed: Offline\.$'
+            Change = {
+                Set-Json 'backup-daily-error.json' @{ at = Get-Ago 0.01; lastDailyError = 'No lock.' }
+                Set-Json 'backup-state.json' @{ lastDailyAt = Get-Ago 2; lastError = 'Offline.' }
+                Set-Json 'backup-due' @{ since = Get-Ago 1.1; id = 'x' }
+            } }
+        @{ Case = 'the backup keys are gone';Says = 'no backup keys'; Change = { Remove-Item (Get-Path 'backup-keys.json') } }
         @{ Case = 'the state file is damaged'; Says = 'backup-state\.json.*damaged'; Change = { Set-Json 'backup-state.json' '{"lastDai' } }
         @{ Case = 'the state file holds no time where one belongs'; Says = 'backup-state\.json.*damaged'; Change = { Set-Json 'backup-state.json' @{ lastDailyAt = 'made-up' } } }
         @{ Case = 'the config file is damaged'; Says = 'config\.json.*damaged'; Change = { Set-Json 'config.json' '' } }
@@ -130,6 +152,127 @@ Describe 'A daily run' {
         Mock -ModuleName Strongbox Enter-StrongboxLock { throw 'No lock.' }
         { Invoke-StrongboxBackup -Daily } | Should -Throw 'No lock.'
         Should -Invoke -ModuleName Strongbox Show-StrongboxNotification -Times 1 -Exactly
+    }
+
+    Context 'that cannot start' {
+        BeforeEach {
+            # Windows refuses a mutex whose name another kind of object has.
+            function Block-Lock([string] $Suffix) {
+                $name = InModuleScope Strongbox { Get-StrongboxLockName -StoreHome (Get-StrongboxHome) }
+                $script:block = [Threading.EventWaitHandle]::new($false, 'ManualReset', "$name-$Suffix")
+            }
+            function Unblock-Lock { if ($script:block) { $script:block.Dispose(); $script:block = $null } }
+            function Get-Failure { try { Invoke-StrongboxBackup -Daily } catch { return $_.Exception.Message }; throw 'The run did not fail.' }
+            $script:block = $null
+        }
+        AfterEach {
+            Unblock-Lock
+            foreach ($name in 'LOCALAPPDATA', 'USERPROFILE') { [Environment]::SetEnvironmentVariable($name, $script:saved[$name]) }
+        }
+
+        It 'leaves its reason in the line when Windows refuses the lock <_>, until a daily run goes well' -ForEach 'backup', 'due' {
+            $before = [IO.File]::ReadAllText((Get-Path 'backup-state.json'))
+            Block-Lock $_
+            $why = Get-Failure
+            $why | Should -Match 'handle'
+            Get-Problem | Should -Match "daily backup run failed: $([regex]::Escape($why))$"
+            [IO.File]::ReadAllText((Get-Path 'backup-state.json')) | Should -BeExactly $before
+            Should -Invoke -ModuleName Strongbox Show-StrongboxNotification -Times 1 -Exactly
+            Unblock-Lock
+            Invoke-StrongboxBackup
+            Get-Problem | Should -Match 'daily backup run failed: '
+            Invoke-StrongboxBackup -Daily
+            Get-Problem | Should -BeNullOrEmpty
+            Get-Path 'backup-daily-error.json' | Should -Not -Exist
+        }
+
+        It 'gives way to the reason of a later daily run' {
+            Block-Lock backup
+            $null = Get-Failure
+            Unblock-Lock
+            $script:away = $true
+            $null = Get-Failure
+            Get-Problem | Should -Match 'daily backup run failed: The host is away\.$'
+        }
+
+        It 'leaves a note that cannot be removed and does not fail a good daily run (shared for: <_>)' -ForEach 'Read', 'None' {
+            $culture = [cultureinfo]::CurrentCulture
+            $held = $null
+            try {
+                # Its calendar counts other years.
+                [cultureinfo]::CurrentCulture = 'th-TH'
+                Block-Lock backup
+                $null = Get-Failure
+                Unblock-Lock
+                $note = Get-Path 'backup-daily-error.json'
+                Set-Json 'backup-due' @{ since = Get-Ago 0; id = 'x' }
+                $held = [IO.File]::Open($note, 'Open', 'Read', $_)
+                { Invoke-StrongboxBackup -Daily } | Should -Not -Throw
+                Get-Path 'backup-due' | Should -Not -Exist
+                Should -Invoke -ModuleName Strongbox Show-StrongboxNotification -Times 1 -Exactly
+                Get-Problem | Should -BeNullOrEmpty
+                $held.Dispose()
+                $note | Should -Exist
+                Get-Problem | Should -BeNullOrEmpty
+                [IO.File]::ReadAllText($note) | Should -Match "`"at`": *`"$([datetime]::UtcNow.Year)-"
+            } finally {
+                if ($held) { $held.Dispose() }
+                [cultureinfo]::CurrentCulture = $culture
+            }
+        }
+
+        It 'gives way to the reason of a later daily run also when its note cannot be removed' {
+            Block-Lock backup
+            $null = Get-Failure
+            Unblock-Lock
+            $script:away = $true
+            $held = [IO.File]::Open((Get-Path 'backup-daily-error.json'), 'Open', 'Read', 'Read')
+            try { $null = Get-Failure } finally { $held.Dispose() }
+            Get-Problem | Should -Match 'daily backup run failed: The host is away\.$'
+        }
+
+        It 'does not name an older try as the last one' {
+            $script:away = $true
+            $null = Get-Failure
+            Set-Json 'backup-due' @{ since = Get-Ago 1.1; id = 'x' }
+            Block-Lock backup
+            $why = Get-Failure
+            Get-Problem | Should -Match "daily backup run failed: $([regex]::Escape($why)) A backup has been owed since [-\d: ]+\.$"
+        }
+
+        It 'leaves its reason in the usual home when <Case>' -ForEach @(
+            @{ Case = 'no variable names the home'; Break = { $env:STRONGBOX_HOME = $null; $env:LOCALAPPDATA = $null } }
+            @{ Case = 'STRONGBOX_HOME is no full path'; Break = { $env:STRONGBOX_HOME = 'made-up' } }
+        ) {
+            $env:USERPROFILE = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+            $env:LOCALAPPDATA = Join-Path $env:USERPROFILE 'AppData\Local'
+            $usual = Join-Path $env:LOCALAPPDATA 'Strongbox'
+            $null = [IO.Directory]::CreateDirectory($env:LOCALAPPDATA)
+            [IO.Directory]::Move($env:STRONGBOX_HOME, $usual)
+            . $Break
+            $why = Get-Failure
+            $why | Should -Match 'home folder'
+            $env:STRONGBOX_HOME = $usual
+            Get-Problem | Should -Match "daily backup run failed: $([regex]::Escape($why))$"
+            Invoke-StrongboxBackup -Daily
+            Get-Problem | Should -BeNullOrEmpty
+        }
+
+        It 'keeps its error and notifies when the reason cannot be kept either' {
+            Block-Lock backup
+            Mock -ModuleName Strongbox Write-StrongboxFile { throw 'Disk full.' }
+            Get-Failure | Should -Match 'handle'
+            Should -Invoke -ModuleName Strongbox Write-StrongboxFile -Times 1 -Exactly
+            Should -Invoke -ModuleName Strongbox Show-StrongboxNotification -Times 1 -Exactly
+        }
+
+        It 'leaves nothing in a home without backups set up, or after an ordinary run' {
+            Block-Lock backup
+            { Invoke-StrongboxBackup } | Should -Throw
+            Remove-Item (Get-Path 'config.json')
+            $null = Get-Failure
+            Get-Path 'backup-daily-error.json' | Should -Not -Exist
+        }
     }
 
     It 'keeps its failure and its error when no notification can be shown' {
