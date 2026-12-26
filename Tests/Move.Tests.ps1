@@ -77,7 +77,19 @@ $parameters = $StandIn.parameters
 if ($parameters.WindowsStarted) { $parameters.WindowsStarted = [datetime]::Parse($parameters.WindowsStarted, $null, 'RoundtripKind') }
 if (-not $parameters.StoreFile) { throw 'Every test names its own file to freeze.' }
 if ($StandIn.killAtLine) { $null = Set-PSBreakpoint -Script $Tool -Line $StandIn.killAtLine -Action { [Diagnostics.Process]::GetCurrentProcess().Kill() } }
-if ($StandIn.saveAtLine) { $null = Set-PSBreakpoint -Script $Tool -Line $StandIn.saveAtLine -Action { [IO.File]::AppendAllText($StandIn.file, "`n") } }
+if ($StandIn.saveAtLine) {
+    $null = Set-PSBreakpoint -Script $Tool -Line $StandIn.saveAtLine -Action {
+        # Without the attribute this stands for a program that had the file open for writing before it was set.
+        if ($StandIn.saveAnyway) { [IO.File]::SetAttributes($StandIn.file, 'Normal') }
+        $start = [Diagnostics.ProcessStartInfo]::new($env:ComSpec, "/d /c echo.>>`"$($StandIn.file)`"")
+        $start.RedirectStandardError = $true
+        $other = [Diagnostics.Process]::Start($start)
+        $null = $other.StandardError.ReadToEnd()
+        $other.WaitForExit()
+        [IO.File]::WriteAllText("$($StandIn.file).save", $other.ExitCode -eq 0 ? 'saved' : 'refused')
+        if ($StandIn.saveAnyway) { [IO.File]::SetAttributes($StandIn.file, 'ReadOnly') }
+    }
+}
 & $Tool @parameters
 exit $LASTEXITCODE
 '@)
@@ -408,6 +420,13 @@ Describe 'Freezing' {
         Test-ReadOnly | Should -BeTrue
     }
 
+    It 'warns about values saved until now before it makes the file read-only' {
+        $killed = Invoke-Tool @{ Freeze = $true } @{ killAtLine = Get-ToolLine 'Invoke-Freeze' 'Set-StoreFileFrozen $true' }
+        $killed.Code | Should -Not -Be 0
+        Test-ReadOnly | Should -BeFalse
+        $killed.Text | Should -Match 'could be written until now.*-CompareOnly'
+    }
+
     It 'gives a time to a frozen file whose time is <Case>' -ForEach @(@{ Case = 'absent'; Text = $null }, @{ Case = 'damaged'; Text = '{"fro' }, @{ Case = 'no time'; Text = '{"frozenAt":"soon"}' }) {
         [IO.File]::SetAttributes($script:vaultFile, 'ReadOnly')
         if ($Text) {
@@ -681,10 +700,14 @@ Describe 'The way back' {
         $vault['changed'].value = 'made-up-newest'
         Set-Vault @($vault.Values)
         $between = (Get-FileHash $script:vaultFile).Hash
+        $mark = Get-Mark
+        $mark | Should -Not -BeNullOrEmpty
 
         $second = Invoke-Tool $script:back @{ killAtLine = Get-ToolLine 'Invoke-Reverse' 'Write-FreezeNote $note.FrozenAt -ReverseBegun' }
         $second.Code | Should -Not -Be 0
         (Get-FileHash $script:vaultFile).Hash | Should -Be $between -Because 'the run was killed before its first write'
+        Test-ReadOnly | Should -BeTrue -Because 'nothing may be saved between the copy and the first write'
+        Get-Mark | Should -Be $mark
         $second.Text | Should -Match 'about to be replaced.*: changed\r?\n'
         $second.Text | Should -Not -Match 'about to be replaced.*: (same|removed|tools\.Added)\r?\n'
         $copy = Get-Copy
@@ -706,9 +729,21 @@ Describe 'The way back' {
         (Invoke-Tool @{ CompareOnly = $true } @{ file = $all[1].FullName }).Text | Should -Match 'Value differs: changed'
     }
 
+    It 'has a save by another program refused <Case> of a repeat' -ForEach @(
+        @{ Case = 'during the copy'; In = 'New-VaultCopy'; At = '$now = & $module { Read-StrongboxFile -Path $args[0] } $StoreFile' }
+        @{ Case = 'between the copy and the mark'; In = 'Invoke-Reverse'; At = 'Write-FreezeNote $note.FrozenAt -ReverseBegun' }
+    ) {
+        (Invoke-Tool $script:back @{ killAfter = 1 }).Code | Should -Not -Be 0
+        Test-ReadOnly | Should -BeFalse
+        $result = Invoke-Tool $script:back @{ saveAtLine = Get-ToolLine $In $At }
+        [IO.File]::ReadAllText("$script:vaultFile.save") | Should -Be 'refused'
+        Assert-Code $result 0
+        Test-ReadOnly | Should -BeFalse
+    }
+
     It 'writes nothing on a repeat when <Case>' -ForEach @(
         @{ Case = 'the copy cannot be made'; Said = 'Stopped: '; Break = { $null = New-Item -ItemType Directory -Path "$($args[0])-2"; @{} } }
-        @{ Case = 'the copy does not match the file'; Said = 'does not match'; Break = { @{ saveAtLine = Get-ToolLine 'New-VaultCopy' '$now = & $module { Read-StrongboxFile -Path $args[0] } $StoreFile' } } }
+        @{ Case = 'the copy does not match the file'; Said = 'does not match'; Break = { @{ saveAnyway = $true; saveAtLine = Get-ToolLine 'New-VaultCopy' '$now = & $module { Read-StrongboxFile -Path $args[0] } $StoreFile' } } }
     ) {
         (Invoke-Tool $script:back @{ killAfter = 1 }).Code | Should -Not -Be 0
         $first = (Get-Copy)[0].FullName
@@ -717,6 +752,7 @@ Describe 'The way back' {
         $result = Invoke-Tool $script:back (& $Break $first)
         Assert-Code $result 1
         $result.Text | Should -Match $Said
+        Test-ReadOnly | Should -BeTrue
         [IO.File]::ReadAllText($script:vaultFile).TrimEnd() | Should -BeExactly $vault
         Get-WriteCount | Should -Be 1
         Get-Mark | Should -Be $mark
@@ -732,6 +768,19 @@ Describe 'The way back' {
         Assert-Code $result 0
         (Get-Copy).FullName | Should -Be "$first-2"
         $result.Text | Should -Not -Match 'as it was before the first write'
+    }
+
+    It 'says of the copy after a new freeze that it is from before the first write since then' {
+        (Invoke-Tool $script:back @{ killAfter = 1 }).Code | Should -Not -Be 0
+        $older = (Get-Copy)[0].FullName
+        Assert-Code (Invoke-Tool @{ Freeze = $true }) 0
+        $script:back.WindowsStarted = Get-LaterStart
+        (Invoke-Tool $script:back @{ killAfter = 1 }).Code | Should -Not -Be 0
+        $newer = @((Get-Copy).FullName -ne $older)
+        $newer | Should -HaveCount 1
+        $result = Invoke-Tool $script:back
+        Assert-Code $result 0
+        $result.Text | Should -Match "as it was before the first write since it was last frozen: $([regex]::Escape($newer[0]))\r?\n"
     }
 
     It 'says at -Freeze that a -Reverse was cut off, and names its copies' {
