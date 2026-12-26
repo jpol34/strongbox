@@ -621,7 +621,7 @@ Describe 'Sent copies that a write puts out of date' {
                     $backup = Get-StrongboxSentRecord | Where-Object Target -EQ $T
                     [IO.File]::WriteAllText((Get-StrongboxSentPath -Project 'owner/repo' -Target $T -StoreHome (Get-StrongboxHome)), '{')
                     $current = Get-StrongboxSentRecord | Where-Object Target -EQ $T
-                    Restore-StrongboxSent -Sent $backup -Current $current -Made $made -StoreHome (Get-StrongboxHome)
+                    Restore-StrongboxSent $backup $current $made (Get-StrongboxHome)
                 }
             }
             function Send-Whole([string] $Name, [string] $Target, [string] $Place) {
@@ -634,7 +634,7 @@ Describe 'Sent copies that a write puts out of date' {
             function Get-Notice([string] $Target, [scriptblock] $Write = { Set-StrongboxSecret -Name 'x' -Value 'made-up-2' }) {
                 @(& $Write 6>&1 | ForEach-Object { "$_" }) -match "^Target '$Target' "
             }
-            $script:because = 'not every send to it is known, because a record of them was damaged and replaced from a backup.'
+            $script:because = 'a list of what was sent to it was damaged and restored from a backup, so some sends may be missing from it.'
         }
 
         It 'a target with unknown sends only is said to have them, by <Call>' -ForEach @(
@@ -642,22 +642,31 @@ Describe 'Sent copies that a write puts out of date' {
             @{ Call = 'Remove-StrongboxSecret'; Write = { Remove-StrongboxSecret -Name 'x' } }
         ) {
             Restore-Damaged 'unrelated'
-            Get-Notice 'unrelated' $Write | Should -BeExactly @("Target 'unrelated' of 'owner/repo' may hold a copy of 'x': $script:because")
+            Get-Notice 'unrelated' $Write | Should -BeExactly @("Target 'unrelated' of 'owner/repo' may hold an old copy of 'x': $script:because")
         }
 
         It 'a known place is named beside the unknown sends' {
             Restore-Damaged 'api'
             Get-Notice 'api' | Should -BeExactly @(
                 "Target 'api' of 'owner/repo' at made/up/place holds, or may hold, an out-of-date copy of 'x'."
-                "Target 'api' of 'owner/repo' may hold a copy of 'x': $script:because"
+                "Target 'api' of 'owner/repo' may hold an old copy of 'x': $script:because"
             )
         }
 
-        It 'a place that a send has replaced whole since is not named, and other places may still hold a copy' {
+        It 'a place that a send has replaced whole since is ruled out, and other places may still hold a copy' {
             Restore-Damaged 'api'
             Send-Whole 'y' 'api' 'made/up/place'
             Get-Notice 'api' | Should -BeExactly @(
-                "Target 'api' of 'owner/repo' may hold a copy of 'x' at a place that no send has replaced whole since: $script:because"
+                "Target 'api' of 'owner/repo' may hold an old copy of 'x' somewhere other than made/up/place: $script:because"
+            )
+        }
+
+        It 'every place that a send has replaced whole since is ruled out' {
+            Restore-Damaged 'api'
+            Send-Whole 'y' 'api' 'made/up/place'
+            Send-Whole 'y' 'api' 'elsewhere'
+            Get-Notice 'api' | Should -BeExactly @(
+                "Target 'api' of 'owner/repo' may hold an old copy of 'x' somewhere other than elsewhere or made/up/place: $script:because"
             )
         }
 
@@ -666,7 +675,7 @@ Describe 'Sent copies that a write puts out of date' {
             Send-Whole 'x' 'api' 'made/up/place'
             Get-Notice 'api' | Should -BeExactly @(
                 "Target 'api' of 'owner/repo' at made/up/place holds, or may hold, an out-of-date copy of 'x'."
-                "Target 'api' of 'owner/repo' may hold a copy of 'x' at a place that no send has replaced whole since: $script:because"
+                "Target 'api' of 'owner/repo' may hold an old copy of 'x' somewhere other than made/up/place: $script:because"
             )
         }
     }
