@@ -291,10 +291,10 @@ Add-Content -Path "$env:WINDIR\System32\drivers\etc\hosts" -Value "127.0.0.1 str
 pwsh -NoProfile -File ui/New-StrongboxCert.ps1
 ```
 
-The script makes a certificate for that one name and makes Windows trust it for your account. If Windows asks whether to
-install the certificate, answer Yes. Then stop the page and start it again. Port 80 then leads to the HTTPS address.
+The script makes a certificate for that one name and makes Windows trust it for your account. Windows asks whether to
+install the certificate: answer Yes. Then stop the page and start it again. Port 80 then leads to the HTTPS address.
 
-HTTPS has not been tried with this version of the page, and no test covers it.
+`Tests/rehearsal/Invoke-PageRehearsal.ps1` checks HTTPS on GitHub, with a client of its own and not with a browser.
 
 ## Backups
 
