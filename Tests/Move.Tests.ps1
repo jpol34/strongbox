@@ -76,6 +76,7 @@ if (Get-Module Microsoft.PowerShell.Secret*) { throw 'A real vault module is loa
 $parameters = $StandIn.parameters
 if ($parameters.WindowsStarted) { $parameters.WindowsStarted = [datetime]::Parse($parameters.WindowsStarted, $null, 'RoundtripKind') }
 if (-not $parameters.StoreFile) { throw 'Every test names its own file to freeze.' }
+if ($StandIn.killAtLine) { $null = Set-PSBreakpoint -Script $Tool -Line $StandIn.killAtLine -Action { [Diagnostics.Process]::GetCurrentProcess().Kill() } }
 & $Tool @parameters
 exit $LASTEXITCODE
 '@)
@@ -146,6 +147,14 @@ exit $LASTEXITCODE
     function Get-FreezeTime { ([IO.File]::ReadAllText($script:freeze) | ConvertFrom-Json -DateKind String).frozenAt }
     function Get-Mark { ([IO.File]::ReadAllText($script:freeze) | ConvertFrom-Json -DateKind String).reverseBegun }
     function Get-Copy { @(Get-ChildItem -LiteralPath $env:STRONGBOX_HOME -File -Filter 'storefile-*') }
+    function Get-ToolLine([string] $Function, [string] $Statement) {
+        # The line of the one statement with this text in a function of the tool, for a kill just before it runs.
+        $source = [Management.Automation.Language.Parser]::ParseFile($script:tool, [ref] $null, [ref] $null)
+        $body = $source.Find({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq $Function }, $true)
+        $found = @($body.FindAll({ $args[0] -is [Management.Automation.Language.PipelineAst] -and $args[0].Extent.Text -eq $Statement }, $true))
+        $found | Should -HaveCount 1
+        $found[0].Extent.StartLineNumber
+    }
     function Get-LaterStart { [datetime]::UtcNow.AddMinutes(1).ToString('o') }
     function Assert-NoNameLogged {
         if (-not [IO.File]::Exists($script:log)) { return }
@@ -616,6 +625,59 @@ Describe 'The way back' {
         $vault = Get-Vault
         foreach ($name in (Get-NewRecord).Keys) { $vault[$name].value | Should -BeExactly (Get-NewValue $name) }
         $script:freeze | Should -Not -Exist
+    }
+
+    It 'keeps what was saved after -Reverse and then -Unfreeze were killed' {
+        $line = Get-ToolLine 'Invoke-Reverse' 'Set-StoreFileFrozen $false'
+        (Invoke-Tool $script:back @{ killAtLine = $line }).Code | Should -Not -Be 0
+        Test-ReadOnly | Should -BeTrue
+        Get-Mark | Should -Not -BeNullOrEmpty
+        $line = Get-ToolLine 'Invoke-Unfreeze' '[IO.File]::Delete($freezePath)'
+        (Invoke-Tool @{ Unfreeze = $true; WindowsStarted = Get-LaterStart } @{ killAtLine = $line }).Code | Should -Not -Be 0
+        Test-ReadOnly | Should -BeFalse
+        $script:freeze | Should -Exist
+
+        $vault = Get-Vault
+        $vault['changed'].value = 'made-up-newest'
+        Set-Vault @($vault.Values)
+        $result = Invoke-Tool $script:back
+        Assert-Code $result 1
+        $result.Text | Should -Match 'not read-only'
+        (Get-Vault)['changed'].value | Should -BeExactly 'made-up-newest'
+        Get-WriteCount | Should -Be 0
+    }
+
+    It 'does not touch the file when the mark cannot be written' {
+        $time = [IO.File]::GetLastWriteTimeUtc($script:vaultFile)
+        $reader = [IO.File]::Open($script:freeze, 'Open', 'Read', 'Read')
+        try { Assert-Code (Invoke-Tool $script:back) 1 } finally { $reader.Dispose() }
+        Get-Copy | Should -HaveCount 1 -Because 'the run got as far as the mark'
+        Get-WriteCount | Should -Be 0
+        (Get-FileHash $script:vaultFile).Hash | Should -Be $script:print
+        Test-ReadOnly | Should -BeTrue
+        [IO.File]::GetLastWriteTimeUtc($script:vaultFile) | Should -Be $time
+    }
+
+    It 'names each secret that a killed run may have cost its old notes' {
+        $first = Invoke-Tool $script:back @{ killAfter = 1 }
+        $first.Code | Should -Not -Be 0
+        $first.Text | Should -Not -Match 'Absent from the old vault'
+        $vault = Get-Vault
+        $vault.Remove('changed')
+        Set-Vault @($vault.Values)
+        $second = Invoke-Tool $script:back
+        Assert-Code $second 0
+        $second.Text | Should -Match 'Absent from the old vault.*: changed\r?\n'
+        $second.Text | Should -Not -Match 'Absent from the old vault.*: (same|removed)\r?\n'
+        $second.Text | Should -Match "old notes are in the copy: .*$([regex]::Escape((Get-Copy)[0].Name))"
+        (Get-Vault)['changed'].metadata.Keys | Should -Not -Contain 'RotationDays'
+    }
+
+    It 'names no secret as absent when the run before it ended by itself' {
+        Assert-Code (Invoke-Tool $script:back @{ failOn = 'changed' }) 1
+        $result = Invoke-Tool $script:back
+        Assert-Code $result 0
+        $result.Text | Should -Not -Match 'Absent from the old vault'
     }
 
     It 'writes nothing when a new record is <Case>, and names it' -ForEach @(
