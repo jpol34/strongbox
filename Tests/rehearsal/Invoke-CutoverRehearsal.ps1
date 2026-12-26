@@ -48,8 +48,8 @@ function Assert([bool] $Condition, [string] $Message) {
 }
 
 function Start-Shell {
-    # A new pwsh process that runs $Code, with $in holding $In. It gets the user's PATH as it is now, builds its own
-    # PSModulePath, and has nothing on stdin, so that nothing can answer a prompt.
+    # A new pwsh process that runs $Code, with $in holding $In. It gets the user's PATH as it is now, and has
+    # nothing on stdin, so that nothing can answer a prompt.
     param([string] $Code, [hashtable] $In = @{}, [switch] $NoProfile, [string] $Directory = $plain)
     $script:count++
     $base = Join-Path $work "shell-$script:count"
@@ -64,7 +64,8 @@ function Start-Shell {
     $info.RedirectStandardInput = $info.RedirectStandardOutput = $info.RedirectStandardError = $true
     $info.Environment['Path'] = "$env:Path;$([Environment]::GetEnvironmentVariable('Path', 'User'))"
     $info.Environment['NO_COLOR'] = '1'
-    $null = $info.Environment.Remove('PSModulePath')
+    # Windows gives a new process the user's value, or the machine's when the user has none. pwsh adds the rest only then.
+    $info.Environment['PSModulePath'] = [Environment]::GetEnvironmentVariable('PSModulePath', 'User') ?? [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine')
     $process = [Diagnostics.Process]::Start($info)
     $null = $script:started.Add($process.Id)
     $process.StandardInput.Close()
