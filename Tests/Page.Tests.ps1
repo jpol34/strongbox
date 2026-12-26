@@ -191,9 +191,22 @@ Describe 'The page''s list' {
         Send 'KEY' 'pi'
         $targets = @((Invoke-Page list).Body.secrets[0].targets)
         $targets | Should -HaveCount 2
-        @($targets[0].Keys) | Should -Be @('name', 'outOfDate')
+        @($targets[0].Keys) | Should -Be @('name', 'project', 'outOfDate', 'unknown')
         ($targets | Where-Object { $_.name -eq 'api' }).outOfDate | Should -BeTrue
         ($targets | Where-Object { $_.name -eq 'pi' }).outOfDate | Should -BeFalse
+        $targets.unknown | Should -Be @($false, $false)
+    }
+
+    It 'tells two projects'' targets of one name apart, and marks the one whose file is damaged as unknown' {
+        Save @{ Name = 'KEY'; Value = 'made-up' }
+        Send 'KEY' 'api'
+        InModuleScope Strongbox { Save-StrongboxSent -Project 'owner/other' -Target 'api' -Place 'host:path' -Records @(Get-StrongboxRecord -Name KEY) -State sent }
+        [IO.File]::WriteAllText((InModuleScope Strongbox { Get-StrongboxSentPath -Project 'owner/other' -Target 'api' -StoreHome (Get-StrongboxHome) }), '{')
+        $targets = @((Invoke-Page list).Body.secrets[0].targets)
+        $targets | Should -HaveCount 2
+        $targets.name | Should -Be @('api', 'api')
+        ($targets | Where-Object { $_.project -eq 'owner/repo' }).unknown | Should -BeExactly $false
+        ($targets | Where-Object { $_.project -eq 'owner/other' }).unknown | Should -BeExactly $true
     }
 
     It 'has the line about stopped backups as its warning' {
@@ -255,6 +268,28 @@ Describe 'Revealing and copying' {
     It 'says so when the clipboard refuses the copy' {
         $script:fake.SetFails = $true
         Assert-Refused (Invoke-Page copy 'KEY') 500 'Nothing was copied'
+    }
+
+    It 'empties the clipboard at the end of the server: <Case>' -ForEach @(
+        @{ Case = 'the value is still there'; Change = { }; Left = '' }
+        @{ Case = 'something else was copied'; Change = { $script:fake.Clip = 'copied later' }; Left = 'copied later' }
+        @{ Case = 'the time of the copy is over'; Change = { [AppDomain]::CurrentDomain.GetData('StrongboxPageCopy').Time = [datetime]::UtcNow.AddSeconds(-41) }; Left = 'made-up-1' }
+    ) {
+        $null = Invoke-Page copy 'KEY'
+        . $Change
+        $run = Invoke-Captured { InModuleScope Strongbox { Clear-StrongboxPageCopy } }
+        $run.Error | Should -Be $null
+        $run.Stderr | Should -Be ''
+        $script:fake.Clip | Should -BeExactly $Left
+    }
+
+    It 'says so when the clipboard cannot be emptied at the end of the server' {
+        $null = Invoke-Page copy 'KEY'
+        Mock -ModuleName Strongbox Get-StrongboxClipboard { throw 'held' }
+        $run = Invoke-Captured { InModuleScope Strongbox { Clear-StrongboxPageCopy } }
+        $run.Error | Should -Be $null
+        $run.Stderr | Should -Match 'could not be cleared'
+        $run.Stderr | Should -Not -Match 'made-up'
     }
 }
 

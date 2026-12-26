@@ -63,7 +63,12 @@ function Get-StrongboxPageList {
             blocked = $secret.Blocked
             # A target has a row for each place and value it may hold.
             targets = @($secret.Targets | Group-Object -Property Project, Target | ForEach-Object {
-                    [ordered]@{ name = $_.Group[0].Target; outOfDate = $_.Group.State -contains 'out of date' }
+                    [ordered]@{
+                        name      = $_.Group[0].Target
+                        project   = $_.Group[0].Project
+                        outOfDate = $_.Group.State -contains 'out of date'
+                        unknown   = $_.Group.State -contains 'unknown'
+                    }
                 })
         }
     }
@@ -80,6 +85,30 @@ function Read-StrongboxPageSecret {
         throw (New-StrongboxError -Id 'GetSecretNotFound' -Category ObjectNotFound -Name $Name -Message "Secret '$Name' was not found.")
     }
     [pscustomobject]@{ Name = $record.Name; Value = $value }
+}
+
+function Copy-StrongboxPageSecret {
+    # Copies a value, and keeps its hash for the whole process, because the server stops in another runspace.
+    param([Parameter(Mandatory)][string] $Value)
+    [AppDomain]::CurrentDomain.SetData('StrongboxPageCopy', @{ Hash = Get-StrongboxPageTokenHash -Token $Value; Time = [datetime]::UtcNow })
+    Copy-StrongboxValue -Value $Value -MarksRequired
+}
+
+function Clear-StrongboxPageCopy {
+    # For the end of the server: empties the clipboard if it still holds what the page copied last.
+    $copy = [AppDomain]::CurrentDomain.GetData('StrongboxPageCopy')
+    # By then the ordinary clearing is over, its retries included, and the same text comes from somewhere else.
+    if (-not $copy -or [datetime]::UtcNow -gt $copy.Time.AddSeconds($script:StrongboxClipboardSeconds + 10)) { return }
+    $holds = { $text = Get-StrongboxClipboard; $text -and (Get-StrongboxPageTokenHash -Token $text) -ceq $copy.Hash }
+    for ($i = 0; $i -lt 20; $i++) {
+        try {
+            if (-not (& $holds)) { return }
+            Set-StrongboxClipboard -Value ''
+            if (-not (& $holds)) { return }
+        } catch { }
+        Start-Sleep -Milliseconds 500
+    }
+    [Console]::Error.WriteLine('Strongbox: the clipboard could not be cleared, so it may still hold the copied value.')
 }
 
 function Save-StrongboxPageSecret {
@@ -146,7 +175,7 @@ function Invoke-StrongboxPageAction {
             'reveal' { $secret = Read-StrongboxPageSecret -Name $Name; [ordered]@{ name = $secret.Name; value = $secret.Value } }
             'copy' {
                 $secret = Read-StrongboxPageSecret -Name $Name
-                Copy-StrongboxValue -Value $secret.Value -MarksRequired
+                Copy-StrongboxPageSecret -Value $secret.Value
                 [ordered]@{ name = $secret.Name }
             }
             'save' {
