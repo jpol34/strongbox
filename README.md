@@ -1,312 +1,439 @@
 # Strongbox
 
-A machine-level secrets vault for personal/small-team dev work: a thin PowerShell module over
-`Microsoft.PowerShell.SecretManagement` + `Microsoft.PowerShell.SecretStore`, plus a CLI and a
-local web UI on top of it. No account, no subscription, no third-party service - everything lives
-in your own user profile unless you opt into [cloud sync](#cloud-sync-byoc) against a server you
-run yourself.
+Strongbox keeps the secrets of your own projects on your Windows PC: API keys, tokens, database addresses. Each secret
+is one file with its notes beside it, and Windows encrypts the value for your account. A program gets a secret in its
+environment without anyone seeing it. Strongbox also sends secrets to the places that need them, and makes encrypted
+backups by itself.
 
-**Windows and Linux**, each a full local peer - not a sync-only client of the other. Windows uses
-the Windows certificate store, `Get-NetTCPConnection`, and the Windows hosts file path; Linux uses
-a PFX-based cert (with `update-ca-certificates` for trust), `ss`, `/etc/hosts`, and
-`xclip`/`wl-copy`/`xsel` for clipboard support. Both branch from the same `$IsWindows`/`$IsLinux`
-checks at each call site - no separate codebases to keep in sync.
-
-## Get started with an AI coding agent
-
-Paste this to an agent working on any project on a machine that has (or should have) Strongbox:
-
-> This machine may have Strongbox set up for secrets (PowerShell module + CLI + web UI over
-> Microsoft.PowerShell.SecretManagement/SecretStore). Check with `strongbox help` - if it's not
-> there, tell me rather than installing it yourself. Once it's available, get values via
-> `strongbox get <name>` or `Get-StrongboxSecret -Name <name>` - don't ask me to paste one in,
-> don't hardcode one. Use `tools.StrongboxSelfTest` to test commands; `get`/`reveal` refuse any
-> other name when run non-interactively unless I pass `--real`.
+It has three parts: the command `strongbox`, a PowerShell module and a web page on your own PC. Logins for ordinary
+websites belong in a password manager, not here.
 
 ## Contents
 
-- [Get started with an AI coding agent](#get-started-with-an-ai-coding-agent)
-- [Features](#features)
-- [Quick start](#quick-start)
+- [What it protects against, and what not](#what-it-protects-against-and-what-not)
+- [Install](#install)
+- [Text to paste to an agent](#text-to-paste-to-an-agent)
+- [Commands](#commands)
+- [Notes and project files](#notes-and-project-files)
+- [Sending to Railway, a host and pods](#sending-to-railway-a-host-and-pods)
+- [Web page](#web-page)
+- [Backups](#backups)
+- [Restoring on a new PC](#restoring-on-a-new-pc)
 - [PowerShell module](#powershell-module)
-- [CLI](#cli)
-- [Web UI](#web-ui)
-- [Naming convention & manifest.json](#naming-convention--manifestjson)
-- [Backup / restore](#backup--restore)
-- [Cloud sync (BYOC)](#cloud-sync-byoc)
-- [Uninstalling](#uninstalling)
+- [Where things are](#where-things-are)
+- [Uninstall](#uninstall)
 - [Tests](#tests)
-- [Known issues](#known-issues)
+- [License](#license)
 
-## Features
+## What it protects against, and what not
 
-- Get/set/remove secrets from any PowerShell session, on any repo on the machine
-- Windows and Linux, each a full local vault - not one syncing off the other
-- A `strongbox` CLI (`list`, `get`, `set`, `reveal`, `backup`, `serve`, `sync`, ...) for people who
-  don't want to remember cmdlet names
-- A local, bearer-token-gated web UI (optional HTTPS with a real "Secure" indicator) for browsing,
-  editing, and revealing secrets
-- Global and project-scoped secrets - a project can override a global secret with its own value
-- Opt-in, per-secret, zero-knowledge cloud sync against a server you host yourself (see
-  [Cloud sync (BYOC)](#cloud-sync-byoc)) - nothing syncs unless you turn it on for that secret
-- Drift checking (`Test-Strongbox`) - catches a manifest and vault that have quietly gone out of
-  sync
-- Rotation-policy tracking with a staleness check, in the CLI, the module, and the UI
-- Encrypted, passphrase-protected backup/restore - the one thing SecretStore doesn't provide on
-  its own
-- A safeguard specifically against scripts/AI agents grabbing a real secret by accident while
-  testing a command (see [CLI](#cli))
+**The guard rails prevent accidents. They do not stop an attacker.** Any program that runs under your Windows account
+can read the whole store.
 
-## Quick start
+What it does:
+
+- The values on disk can be opened only under your Windows account. A copy of the files is of no use elsewhere.
+- `strongbox run` gives a program its secrets and replaces them in the output with `[strongbox:NAME]`, whether the
+  program succeeds or fails.
+- Showing a secret is refused when nobody is at a terminal, unless `--real` is given. The made-up secret
+  `tools.StrongboxSelfTest` is always allowed.
+- Every read of a value by a program, a person or the web page is noted in `reads.log`, without the value.
+
+What it does not do:
+
+- **A program that has a secret can do anything with it.** `strongbox run` hides values in the output. It does not
+  control what the program sends or writes to a file.
+- **Masking finds a value only as it is.** These show:
+  - a value in another form, such as base64, or with characters escaped for JSON;
+  - a value cut short, as a table does with a long column: the part it prints is not masked;
+  - a value under four characters. A line that short in a longer value is masked only as part of the whole value.
+- **The Claude Code hook masks the output of successful commands only.** A command that fails, or a background command
+  whose output is read later, shows it unmasked. `strongbox run` masks in both cases. See
+  [the hooks](#the-claude-code-hooks).
+- **A copy that was sent is out of its hands.** A file on a host holds the values as plain text that the login there can
+  read. Assume that pod variables are visible to everyone who can open your RunPod account. That was not checked.
+- **A fire or theft at home could take the PC and the Pi together**, if the host for your backups is a Raspberry Pi in
+  the same home. See [Backups](#backups) for a copy elsewhere.
+- **Once the web page's token is saved in a browser, anyone or anything that controls that browser can reveal
+  secrets.** That includes an extension, or an agent that can use the browser.
+
+## Install
+
+You need Windows, PowerShell 7 and Git. Clone this repository, open PowerShell in its folder, and run:
 
 ```powershell
-pwsh -NoProfile -File Install-StrongboxPrerequisites.ps1
+pwsh -NoProfile -File Install-Strongbox.ps1
 ```
 
-One command, idempotent (safe to re-run if it fails partway). It installs every module this tool
-depends on (`Microsoft.PowerShell.SecretManagement`, `Microsoft.PowerShell.SecretStore`, `Pode`),
-bootstraps the NuGet provider and bypasses the PSGallery untrusted-repository prompt on a
-genuinely fresh machine (via `-Force` on each `Install-Module` call, not by permanently trusting
-PSGallery machine-wide), registers the vault, installs the `Strongbox` module, and registers the
-`strongbox` CLI command.
+This makes a complete copy for your account, so the folder you cloned is not needed to run it. It also:
 
-Open a new shell, then:
+- creates an empty store, with the made-up secret `tools.StrongboxSelfTest` in it;
+- installs `age`, which encrypts the backups, through winget, and the PowerShell module Pode, which the web page runs on;
+- puts the command `strongbox` in your PowerShell profile and on your PATH, for PowerShell, Git Bash and cmd;
+- registers a hidden task that makes a backup each day.
+
+Running it again repairs the copy, or changes nothing. If `age` or Pode cannot be installed, it says so and what to do,
+and the rest works.
+
+Open a new window, and try:
 
 ```powershell
 strongbox help
+strongbox check
+strongbox get tools.StrongboxSelfTest
 ```
 
-## PowerShell module
+Then set up the [backups](#backups). Until you do, the store exists on this PC only.
+
+## Text to paste to an agent
+
+```text
+This PC keeps secrets in Strongbox. Run `strongbox help` to see whether it is there. If it is not, tell me, and do not
+install it yourself.
+
+- Run a program that needs secrets with `strongbox run -- <command>`, from inside its repo. The program gets the secrets
+  that the repo's strongbox.json declares as environment variables, and they are masked in its output.
+- To see which secrets exist, use `strongbox list`. To see whether this repo has all it needs, use `strongbox check`.
+  Neither shows a value.
+- If a program needs a secret that strongbox.json does not declare, add it there: its name, the variable and what it is
+  for. Never write a value into a file, a command or the chat.
+- If a script of ours must read a secret itself, assign it and do not print it:
+  $env:EXAMPLE_API_KEY = Get-StrongboxSecret -Name 'EXAMPLE_API_KEY'
+- Do not print a secret with `strongbox get` or `strongbox reveal`, and do not use --real to get around a refusal.
+- If a secret is missing, ask me to run `strongbox set <name>` in my own terminal. For a new random password you can run
+  `strongbox generate <name>`, which does not show it.
+- To try out a command, use the made-up secret tools.StrongboxSelfTest.
+- Leave the web page, its token and the recovery key to me.
+```
+
+### The Claude Code hooks
+
+Two hooks add to this in Claude Code. They belong to your Claude Code settings and are not part of this repository, and
+`Install-Strongbox.ps1` does not install them. Without them, Claude Code has only the guard rails above.
+
+- One refuses a command that would show a value, and names the safe form to use. In a subagent it refuses every command
+  that reads, changes, sends or backs up a real secret.
+- The other masks values that were read during a command in the output that Claude sees. It covers successful commands
+  only, as described [above](#what-it-protects-against-and-what-not).
+
+## Commands
+
+`strongbox help` lists every command and option. The names in the examples are made up.
+
+Store a secret. Without a value, it asks for one and hides what you type:
 
 ```powershell
-Import-Module Strongbox
-Get-Command -Module Strongbox
+strongbox set example-app.database-url --purpose 'Database of the example app' --owner 'example-app'
+strongbox set EXAMPLE_API_KEY --from-clipboard
+Get-Content -Raw signing-key.pem | strongbox set example-app.signing-key -
+strongbox generate example-app.session-key --length 40
 ```
 
-| Function | What it does |
-|---|---|
-| `Get-StrongboxSecret -Name X [-Optional]` | Read a plaintext value (a project-scoped entry shadows a global one of the same name while inside that project) |
-| `Set-StrongboxSecret -Name X -Value Y [-Owner ...] [-RotationDays N] [-Scope Project [-Project slug]]` | Write a value; stamps `LastRotated` automatically. `-Scope Project` writes a project-scoped secret instead of global |
-| `New-StrongboxPassword -Name X [-Length 24] [-Owner ...] [-RotationDays N] [-Force]` | Store a new random password without returning it. Won't replace an existing secret unless `-Force` |
-| `Remove-StrongboxSecret -Name X` | Delete a value |
-| `Get-StrongboxSecretList` | Every tracked secret's name/owner/purpose/rotation/staleness/scope/sync state - never values |
-| `Get-StrongboxStaleSecrets` | Just the entries past their `RotationDays` policy |
-| `Test-Strongbox` | Drift check: confirms `manifest.json` and the vault agree on what secrets exist |
-| `Export-StrongboxBackup` / `Import-StrongboxBackup` | See [Backup / restore](#backup--restore) |
-| `Initialize-StrongboxSync` / `Push-StrongboxSecret` / `Pull-StrongboxSecret` / `Get-StrongboxSyncStatus` | See [Cloud sync (BYOC)](#cloud-sync-byoc) |
-| `Import-StrongboxSecretEnv -Map @{ENV_VAR='secret.name'}` | Set process-scoped env vars from the vault |
-| `Export-StrongboxSecretUserSecrets -Project <csproj> -Map @{ConfigKey='secret.name'}` | Fan vault secrets into `dotnet user-secrets` |
-| `Get-StrongboxSecretHeaders -Name X -Header Y [-Prefix 'Bearer ']` | JSON header object, for an MCP `headersHelper` |
+- `--from-clipboard` clears the clipboard afterwards. The program you copied from may have left a copy in the Windows
+  clipboard history, which opens with Win+V.
+- `-` takes the value from the pipeline or stdin.
+- `generate` stores a random password without showing it, and replaces an existing secret only with `--force`.
+- A value can also be the word after the name. It can then stay in the history of your shell. In PowerShell, put single
+  quotes around it, also around a number. PowerShell changes some words that have no quotes, and `set` refuses a value
+  that may have been changed.
 
-## CLI
-
-A subcommand wrapper over the module functions above - pure presentation layer, no new logic.
-
-```
-strongbox list [--json]                    List every tracked secret
-strongbox stale [--json]                   List only secrets past their rotation policy
-strongbox check                            Drift check: manifest vs. vault
-
-strongbox get <name> [--real]               Print a secret's value to stdout (for scripting)
-strongbox set <name> [<value>|-|--from-clipboard] [--rotation-days N] [--owner X]
-               [--scope project [--project X]]
-                                            Omit <value> for a masked interactive prompt (no
-                                            echo); '-' reads the value from stdin, for scripts;
-                                            --from-clipboard reads it off the OS clipboard and
-                                            clears it after (gated like get/reveal below).
-                                            --scope project writes a project-scoped secret that
-                                            shadows a global one of the same name inside that
-                                            project; --project defaults to the current repo
-strongbox generate <name> [--length N] [--rotation-days N] [--owner X] [--force]
-                                            Store a new random password without printing it;
-                                            won't replace an existing secret unless --force
-strongbox remove <name> [--force]          Prompts for confirmation unless --force
-strongbox reveal <name> [--stdout] [--real] Copies to clipboard (auto-clears in 30s) by default;
-                                             --stdout prints it instead
-
-strongbox backup export <path>             Prompts for a passphrase - never pass one as an
-strongbox backup import <path> [--force]   argument, it would land in shell history
-
-strongbox sync init <server-url> [--device-name X]
-                                            Register this device against a sync server (prompts
-                                            for the sync passphrase and the server's admin
-                                            bootstrap token)
-strongbox sync push [name]                 Push synced secrets (or just [name]) to the server
-strongbox sync pull [name] [--scope project --project X]
-                                            Pull synced secrets (or just [name]) from the server;
-                                            --scope is only needed the first time this device
-                                            pulls a project-scoped secret it has no local record
-                                            of yet
-strongbox sync status [--json]             Local vs. remote sync version drift, read-only
-
-strongbox serve start|stop|status          Manage the local web UI server
-```
-
-`reveal` defaults to clipboard-only (never printing the value), matching the web UI's reveal
-modal's threat model - `get` is the deliberate exception, since its whole purpose is scripting/
-piping the value somewhere.
-
-**Clipboard-history hardening (Windows).** Every clipboard write Strongbox itself performs
-(`reveal`'s copy, and `set --from-clipboard`'s post-ingest clear) is marked to be excluded from
-Windows Clipboard History (Win+V) and cloud clipboard sync. This only covers writes Strongbox
-itself makes - if you used your own Ctrl+C to get a value onto the clipboard before running
-`set --from-clipboard`, that original copy may already be sitting in your clipboard history or
-synced to another device; Strongbox has no way to retroactively remove it, which is why the
-command prints a reminder after every use. No equivalent history feature exists on Linux, so
-nothing changes there.
-
-**Safeguard against scripts/agents grabbing the wrong secret.** `get`/`reveal`/`set --from-clipboard`
-refuse to touch anything except the permanent sandbox secret `tools.StrongboxSelfTest`
-(auto-provisioned by `Register-StrongboxVault.ps1` with a harmless placeholder value) when run
-**non-interactively** (no real terminal attached - a script, or an AI coding agent's tool calls),
-unless you pass `--real`. A human typing at a real interactive prompt never sees this gate. It
-exists to prevent a script or automated agent from grabbing a real secret when it's only trying to
-verify a command works (or, for `set --from-clipboard`, from silently ingesting whatever happens to
-be sitting on the clipboard) - `tools.StrongboxSelfTest` removes any reason to reach for a real name
-just to test with. `set <name> <value>`/`set <name> -` are unaffected by this gate - writing a
-secret from a script or piped stdin is the normal, intended scripting use case.
-
-Registered as a bare `strongbox` command by `Install-StrongboxPrerequisites.ps1` (or run
-`Install-StrongboxCli.ps1` on its own) - this adds a small forwarding function to `$PROFILE`
-rather than adding `.ps1` to `$env:PATHEXT`, since the latter would make every `.ps1` file
-anywhere on `$env:Path` silently executable by bare name.
-
-## Web UI
+Look at what is there. None of these shows a value:
 
 ```powershell
-pwsh -NoProfile -File ui/Start-StrongboxUi.ps1
+strongbox list
+strongbox check
+strongbox sent
 ```
 
-Or `strongbox serve start` / `/strongbox` from Claude Code - either way it's idempotent (safe to
-run repeatedly) and won't print the bearer token unless one is freshly generated.
+`check` opens every secret, and looks whether the store has those that the current repo needs and whether the backups are
+well.
 
-Binds `127.0.0.1` only - no external network exposure either way. The auth token is generated
-once and persisted to `.token` (gitignored); the browser saves it to `localStorage` after first
-use, so you shouldn't need to paste it again. Delete `.token` to force a fresh one.
-
-Every reveal, add/update, and delete is appended to `ui/audit.log` (gitignored, local-only) -
-who/when/what, never values.
-
-### HTTPS + a friendly hostname
-
-By default the server serves plain HTTP on port 80 at `http://127.0.0.1` (Chrome shows a "Not
-secure" indicator for any hostname other than the literal `localhost` served over HTTP; this is
-purely cosmetic, since nothing ever leaves the loopback interface either way. For a friendlier
-hostname *and* a real "Secure" indicator, run this once per machine:
+Change the notes, copy a value to the clipboard for 30 seconds, or remove a secret:
 
 ```powershell
-# 1. Requires elevation (hosts file is a protected system file):
-Add-Content -Path "$env:WINDIR\System32\drivers\etc\hosts" -Value "127.0.0.1 strongbox.local"   # Windows
-echo '127.0.0.1 strongbox.local' | sudo tee -a /etc/hosts                                        # Linux
+strongbox note example-app.database-url --purpose 'Main database of the example app'
+strongbox reveal example-app.database-url
+strongbox remove example-app.session-key
+```
 
-# 2. Does NOT require elevation - generates a self-signed cert and trusts it for your user only:
+`strongbox get <name>` prints a value, for a person at a terminal or a script that catches it. In a script, prefer
+`strongbox run` or the [PowerShell module](#powershell-module).
+
+Git Bash's own window does not count as a terminal. To type a value, show one, or make a key or a token, use PowerShell
+or Windows Terminal.
+
+## Notes and project files
+
+Each secret has two notes, a purpose and an owner. They lie beside the value and are not encrypted, so never put a secret
+in them. The store is the only list of secrets.
+
+A repo declares what it needs in `strongbox.json` at its root. The file holds names and no values, so commit it:
+
+```json
+{
+  "secrets": [
+    { "name": "example-app.database-url", "env": "DATABASE_URL", "purpose": "Database of the example app" },
+    { "name": "EXAMPLE_API_KEY", "purpose": "Calls to the example service" },
+    { "name": "example-app.debug-token", "env": "DEBUG_TOKEN", "optional": true }
+  ],
+  "targets": {
+    "web": {
+      "kind": "railway",
+      "project": "00000000-0000-0000-0000-000000000000",
+      "environment": "production",
+      "service": "web",
+      "secrets": ["DATABASE_URL", "EXAMPLE_API_KEY"]
+    },
+    "pi": {
+      "kind": "ssh",
+      "host": "my-pi",
+      "path": ".config/strongbox/example-app.env",
+      "secrets": ["DATABASE_URL"]
+    },
+    "pod": {
+      "kind": "run",
+      "secrets": ["EXAMPLE_API_KEY"]
+    }
+  }
+}
+```
+
+- `env` is the variable a program gets. Without it, the name itself is used if it can be a variable name. If it cannot,
+  `check` still looks for the secret, and `run` and `send` skip it.
+- `optional` marks a secret that may be absent. If any other one is absent, nothing is started or sent.
+- `targets` are the places that get a copy. Each lists the variables it needs, by their `env`.
+
+Run a program from anywhere inside the repo:
+
+```powershell
+strongbox run -- npm test
+strongbox run --target pi -- npm start
+```
+
+Without `--target`, the program gets every secret of the file that has a variable. With it, the program gets those of one
+target. The exit code is that of the program. In PowerShell, a `--` that belongs to the program needs another one before
+it, as in `strongbox run -- npm test -- --watch`.
+
+The same works in Git Bash:
+
+```bash
+strongbox run -- npm test
+strongbox set example-app.signing-key - < signing-key.pem
+```
+
+A secret can belong to one project. Inside that repo it is used in place of a global secret of the same name:
+
+```powershell
+strongbox set EXAMPLE_API_KEY --scope project
+strongbox reveal 'EXAMPLE_API_KEY::example-owner/example-app'
+```
+
+Its full name is `NAME::owner/repo`, taken from the address of the repo's `origin`. The full name works in any folder.
+
+## Sending to Railway, a host and pods
+
+A target receives the secrets its entry in `strongbox.json` lists, and no others.
+
+```powershell
+strongbox send web
+strongbox send pi
+strongbox run --target pod -- python start_pod.py
+strongbox sent
+```
+
+- **Railway** (`railway`). Sets each variable through the Railway command line, which must be installed and signed in.
+  It never deploys, so redeploy the service yourself. It never deletes a variable: one that you take off the list stays
+  at Railway until you delete it there.
+- **A host such as a Raspberry Pi** (`ssh`). Replaces one file with lines of the form `NAME='value'`, which only the login
+  on the host can read. If the send is cut off, the old file stays whole. The path starts at the login's home. `ssh` must
+  be able to log in without asking anything. A value with a line break or a single quote is refused.
+- **A pod** (`run`). The values go to the command that starts the pod, and that command must pass them on.
+
+`strongbox sent` lists what each target received and whether it is still current. After you change a secret, its copies
+show as out of date until you send them again. A send that was cut off shows as "may hold".
+
+## Web page
+
+The page lists the secrets, and can search, reveal, copy, add, edit and delete them. Its server listens on 127.0.0.1
+only, so no other machine can reach it.
+
+```powershell
+strongbox serve start
+strongbox serve token
+```
+
+`start` takes about 7 to 13 seconds and shows the address. `token` makes a new token and copies it for 60 seconds. Paste
+it into the page under Settings and press Reload. The browser then remembers it. Anyone or anything that controls that
+browser can now reveal secrets.
+
+- `serve token` works only for a person at a terminal, and refuses a terminal that Claude Code started. Strongbox keeps
+  a hash of the token and not the token itself. A new token ends the old one, so make one if you think someone else has it.
+- A revealed value closes after 15 seconds. A copied one is taken off the clipboard after 30.
+- Each reveal and copy is noted in `reads.log`, and each save and delete in `page.log`. Neither holds a value.
+
+See whether it is running, or stop it:
+
+```powershell
+strongbox serve status
+strongbox serve stop
+```
+
+The page uses port 443 with a certificate and port 80 without one. Add `--port N` to `start`, `stop` and `status` for
+another port.
+
+### HTTPS and strongbox.local
+
+Without a certificate, the page is at `http://127.0.0.1`. For `https://strongbox.local`, do this once on each PC, in the
+folder you cloned. The first line needs PowerShell as administrator. The second does not:
+
+```powershell
+Add-Content -Path "$env:WINDIR\System32\drivers\etc\hosts" -Value "127.0.0.1 strongbox.local"
 pwsh -NoProfile -File ui/New-StrongboxCert.ps1
 ```
 
-Start (or restart) the server afterward - it auto-detects the trusted cert and switches to HTTPS
-on `https://strongbox.local` (no port needed); without the cert it falls back to plain HTTP.
+The script makes a certificate for that one name and makes Windows trust it for your account. Then stop the page and
+start it again. Port 80 then leads to the HTTPS address.
 
-At the default HTTPS port (443), it also binds a redirect-only listener on port 80, so a bare
-`strongbox.local` (which browsers default to `http://`) redirects to HTTPS instead of failing to
-connect. Skipped with a warning if port 80 isn't bindable, or if you pass an explicit `-Port`.
+HTTPS has not been tried with this version of the page, and no test covers it.
 
-Certificate trust is inherently per-machine, so there's no certificate (or private key) this repo
-could ship that would make *your* browser trust it too - everyone, including on a fresh clone,
-runs `New-StrongboxCert.ps1` once on their own machine.
+## Backups
 
-On Windows, it uses the built-in `New-SelfSignedCertificate` and trusts the cert in
-`Cert:\CurrentUser\Root` (no admin elevation needed, unlike `Cert:\LocalMachine\Root`) - scoped to
-exactly one cert, one hostname, one user. Linux has no cert store to use, so the cert is built
-directly via .NET's `CertificateRequest` API and exported as a password-protected PFX under
-`ui/.certs/` (gitignored) for Pode's HTTPS endpoint. Trusting it system-wide needs
-`update-ca-certificates`, which needs root - that command is printed, not run for you.
+A backup holds every secret with its notes, and the list of what was sent where. `age` encrypts it for two keys: the
+recovery key, which only you have, and a check key that stays on this PC.
 
-## Naming convention & manifest.json
-
-Secret names are prefixed by ownership: `relay.`, `yardi.`, `tools.`, `personal.` (change the
-regex in `ui/Start-StrongboxUi.ps1`'s POST/reveal/delete routes for different prefixes).
-
-`manifest.json` is your own local record of every secret's purpose, consumers, and rotation
-policy. It never contains secret *values*, but it does describe your own systems (internal
-hostnames, client names, etc.), so it's gitignored rather than committed. See
-`manifest.example.json` for the schema shape with fake placeholder data.
-
-Entries also carry `scope` (`"global"`, the default, or `"project"`), `project` (a repo slug, for
-project-scoped entries), and the sync fields `synced`/`syncVersion`/`syncedAt` (see
-[Cloud sync (BYOC)](#cloud-sync-byoc)). All optional - an entry with none of them is just an
-ordinary global, unsynced secret.
-
-## Backup / restore
-
-SecretStore has no documented backup path of its own - if the underlying vault store is lost (OS
-reinstall, corrupted profile), every secret goes with it.
+You need a host that `ssh` can log in to without asking anything, such as a Raspberry Pi. Set the backups up once, in a
+terminal:
 
 ```powershell
-$pass = Read-Host -AsSecureString "Backup passphrase"
-Export-StrongboxBackup -Path strongbox-backup.json -Passphrase $pass
+strongbox backup key
+strongbox backup host my-pi
+strongbox backup now
+strongbox backup status
 ```
+
+`backup key` makes the recovery key, copies it once for you to save in Google Password Manager, and has you paste it back.
+**Without the recovery key, nobody can open a backup on another PC.** It is not kept on this one.
+
+From then on this happens by itself:
+
+- Every change to the store is followed by a backup, here and on the host. It counts as good only after it was opened
+  and compared with the store.
+- A task runs each day at 12:00, or later if the PC was off. It also fetches the newest copy from the host, opens it and
+  compares it. You must be signed in to Windows for it to run.
+- If backups fail or are overdue, most `strongbox` commands and the web page say so in one line. A failed daily run also
+  shows a Windows notification. Do not go by Task Scheduler, which shows success for a failed run too. Use
+  `strongbox backup status`.
+
+No backup is ever deleted, so old ones still hold secrets that you removed. The files are in
+`%LOCALAPPDATA%\Strongbox\backups`, and in the folder `strongbox-backups` on the host.
+
+A fire or theft at home could take the PC and the Pi together. Now and then, copy the newest `.age` file to a place
+outside your home. It is encrypted, and it opens with the recovery key.
+
+Try a restore without touching the store. It asks for the recovery key:
 
 ```powershell
-$pass = Read-Host -AsSecureString "Backup passphrase"
-Import-StrongboxBackup -Path strongbox-backup.json -Passphrase $pass   # add -Force to overwrite existing entries
+$file = Get-ChildItem "$env:LOCALAPPDATA\Strongbox\backups\*.age" | Sort-Object Name | Select-Object -Last 1
+strongbox backup restore $file.FullName --into "$env:TEMP\strongbox-trial"
+Remove-Item "$env:TEMP\strongbox-trial" -Recurse
 ```
 
-The backup file is AES-256-GCM encrypted with a key derived from your passphrase (PBKDF2, 210,000
-iterations, random per-file salt) - deliberately *not* Windows DPAPI, since a DPAPI-"protected"
-file would only ever be restorable on the exact same Windows profile, defeating the point of a
-disaster-recovery backup. There is no recovery if you lose the passphrase.
+It says how many secrets it restored.
 
-## Cloud sync (BYOC)
+## Restoring on a new PC
 
-Opt-in, per-secret, zero-knowledge sync against a self-hosted reference server (see
-[`server/README.md`](server/README.md) and [`docs/SYNC-API.md`](docs/SYNC-API.md)). Nothing syncs
-until a manifest entry is explicitly marked `synced: true` - most secrets stay purely local.
+You need the recovery key from Google Password Manager, and a backup.
+
+1. Install PowerShell 7 and Git. Set up `ssh` for the backup host, and log in once by hand, so that it no longer asks
+   anything.
+2. Clone this repository, open PowerShell in its folder, and install Strongbox:
+
+   ```powershell
+   pwsh -NoProfile -File Install-Strongbox.ps1
+   ```
+
+3. Open a new window. Fetch the newest backup and restore it. The last line asks for the recovery key:
+
+   ```powershell
+   strongbox backup host my-pi
+   $file = strongbox backup fetch
+   strongbox backup restore $file
+   ```
+
+   If the host is gone too, skip the first two lines, and give `restore` the path of a backup file that you kept elsewhere.
+   Until step 4 is done, commands say that there are no backup keys.
+
+4. Make a new recovery key for this PC, back up, and check:
+
+   ```powershell
+   strongbox backup key
+   strongbox backup now
+   strongbox check
+   ```
+
+   Keep the old recovery key as well. The older backups open with no other key.
+
+The web page needs a new token: run `strongbox serve token`.
+
+The same `restore` repairs a store on a PC you still have. It adds what is missing, replaces what is damaged, and leaves
+healthy secrets alone. With `--force` it replaces those too, and names each one that was changed after the backup.
+
+## PowerShell module
+
+For scripts that read a secret themselves:
 
 ```powershell
-strongbox sync init http://your-server:8080 --device-name my-laptop   # once per device
-strongbox sync push                                                   # push every synced secret
-strongbox sync pull                                                   # pull every synced secret
-strongbox sync status                                                 # local vs. remote version drift
+Import-Module Strongbox
+$env:EXAMPLE_API_KEY = Get-StrongboxSecret -Name 'EXAMPLE_API_KEY'
+$debugToken = Get-StrongboxSecret -Name 'example-app.debug-token' -Optional
+Import-StrongboxSecretEnv -Map @{ DATABASE_URL = 'example-app.database-url' }
+Test-StrongboxSecret -Name 'EXAMPLE_API_KEY'
 ```
 
-Sync uses the same AES-256-GCM/PBKDF2 encryption as backup, but a separate passphrase - the server
-only ever stores/serves ciphertext plus non-secret metadata (name, scope, project, version), and
-never sees the encryption key. A push against a stale local version is refused ("pull first"),
-never silently overwritten. Sync credentials (the passphrase and this device's server-issued
-token) are cached in `~/.strongbox/`, outside this repo, so they survive a re-clone.
+- A missing secret is an error whose id starts with `GetSecretNotFound`. Every other failure has another id, so a script
+  can tell "not there" from "cannot be read".
+- `-Optional` gives null for a missing secret, and still fails when the store cannot be read.
+- `Test-StrongboxSecret` gives false only when the store works and has no such secret.
 
-## Uninstalling
+See the other functions with:
+
+```powershell
+Get-Command -Module Strongbox
+Get-Help Send-StrongboxSecret -Full
+```
+
+## Where things are
+
+The program is in `Documents\PowerShell\Modules\Strongbox`. Your data is in `%LOCALAPPDATA%\Strongbox`, or in the folder
+that the variable `STRONGBOX_HOME` names.
+
+| In that folder | What it holds |
+|---|---|
+| `store` | One file for each secret. Only the value is encrypted |
+| `backups` | The encrypted backups |
+| `sent` | What each target received, without values |
+| `reads.log` | Each read: time, name, use, program and folder |
+| `page.log` | Each save and delete on the web page |
+
+## Uninstall
+
+In the folder you cloned:
 
 ```powershell
 pwsh -NoProfile -File Uninstall-Strongbox.ps1
 ```
 
-Stops any running UI server, removes the installed module copy (`~/Documents/PowerShell/Modules`
-on Windows, `~/.local/share/powershell/Modules` on Linux), the `strongbox` CLI function from
-`$PROFILE`, and unregisters the `Strongbox` vault *name* - every actual secret value is untouched
-(SecretStore has one physical store per user shared by every vault name registered against it, so
-unregistering a name never touches the data; re-running the install script re-registers the same
-name against the same store). Does not touch the HTTPS cert trust, the `strongbox.local` hosts
-entry, this repo directory, or `manifest.json` - remove those yourself if wanted.
+This stops the web page and removes the program, the command and the daily task. Your secrets and backups stay where they
+are. So do `age`, Pode, the page's certificate and its line in the hosts file.
 
 ## Tests
 
+The tests need Pester 5 or newer, Pode 2.14.1, `age` and Git. They use throwaway folders and never your store. Run one
+file, or leave out its name to run all of them, which takes much longer:
+
 ```powershell
-Install-Module Pester -MinimumVersion 5.0 -Scope CurrentUser -Force -SkipPublisherCheck
-Invoke-Pester -Path Tests/Strongbox.Tests.ps1
+pwsh -NoProfile -Command "Invoke-Pester -Path Tests/Surface.Tests.ps1"
 ```
-
-Covers the module's public functions against mocked `Get-Secret`/`Set-Secret`/`Get-SecretInfo`/
-`Set-SecretInfo` calls (never a real vault) and a temp-file manifest. No Pester coverage exists yet
-for the web UI backend (`ui/Start-StrongboxUi.ps1`).
-
-## Known issues
-
-`Set-SecretInfo` reliably succeeds for a call or two per PowerShell process, then starts failing
-with an opaque "cannot write metadata" error for the rest of that session - confirmed
-empirically while bulk-fixing metadata across 47 secrets. Each call works fine in its own fresh
-`pwsh` process. If you need to bulk-update metadata across many secrets, loop over separate `pwsh
--Command` invocations rather than one loop inside a single session.
 
 ## License
 
