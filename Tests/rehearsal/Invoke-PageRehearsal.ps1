@@ -515,16 +515,16 @@ Remove-Secret -Name tools.RehearsalRemoved -Vault Strongbox -ErrorAction Stop
     $trust = Invoke-Shell -NoProfile -Label 'New-StrongboxCert.ps1' -Seconds 90 -MayBeLate -In @{ repo = $repo } -Code @'
 try { & (Join-Path $in.repo 'ui\New-StrongboxCert.ps1') } catch { Write-Host "$_"; exit 1 }
 '@
+    Assert ($trust.Late -or $trust.Exit -eq 0) "New-StrongboxCert.ps1 ended with exit code $($trust.Exit)."
     $made = @(Get-Certificate My)
     Assert ($made.Count -eq 1) "$($made.Count) certificates for $hostName are in CurrentUser\My, not 1."
     $thumbprint = $made[0].Thumbprint
-    $isTrusted = -not $trust.Late -and $trust.Exit -eq 0
+    $isTrusted = -not $trust.Late
     if ($isTrusted) {
         Assert (@(Get-Certificate Root).Thumbprint -contains $thumbprint) 'New-StrongboxCert.ps1 ended well, and the certificate is not in CurrentUser\Root.'
         Write-Host 'REPORT: New-StrongboxCert.ps1 made and trusted the certificate without a question.'
     } else {
-        $why = $trust.Late ? 'it did not end in time, so Windows probably asked' : "it ended with exit code $($trust.Exit)"
-        Write-Host "::warning::Trusting the certificate without a question was not possible on this runner: $why. The certificate is in CurrentUser\My, and the page is checked against its thumbprint."
+        Write-Host "::warning::Trusting the certificate without a question was not possible on this runner: it did not end in time, so Windows probably asked. The certificate is in CurrentUser\My, and the page is checked against its thumbprint."
     }
     Complete-Step
 
