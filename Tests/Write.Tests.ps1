@@ -597,6 +597,80 @@ Describe 'Sent copies that a write puts out of date' {
         "$(Set-StrongboxSecret -Name 'x' -Value 'made-up-2' 6>&1)" | Should -Match "'unrelated' of 'owner/repo' may hold"
     }
 
+    It 'are worded in full for a changed secret, a removed one and a record that cannot be read' {
+        $file = InModuleScope Strongbox { Get-StrongboxSentPath -Project 'owner/repo' -Target 'unrelated' -StoreHome (Get-StrongboxHome) }
+        [IO.File]::WriteAllText($file, '{')
+        $unreadable = "Target 'unrelated' of 'owner/repo' may hold a copy of 'x': the record of what it holds cannot be read."
+        @(Set-StrongboxSecret -Name 'x' -Value 'made-up-2' 6>&1 | ForEach-Object { "$_" }) | Should -BeExactly @(
+            "Target 'api' of 'owner/repo' at made/up/place holds, or may hold, an out-of-date copy of 'x'."
+            $unreadable
+            "Target 'worker' of 'owner/repo' at made/up/place holds, or may hold, an out-of-date copy of 'x'."
+        )
+        @(Remove-StrongboxSecret -Name 'x' 6>&1 | ForEach-Object { "$_" }) | Should -BeExactly @(
+            "Target 'api' of 'owner/repo' at made/up/place holds, or may hold, a copy of 'x', which is no longer in the store."
+            $unreadable
+            "Target 'worker' of 'owner/repo' at made/up/place holds, or may hold, a copy of 'x', which is no longer in the store."
+        )
+    }
+
+    Context 'after a damaged sent record was replaced from a backup' {
+        BeforeAll {
+            function Restore-Damaged([string] $Target) {
+                InModuleScope Strongbox -Parameters @{ T = $Target } {
+                    $made = [datetime]::UtcNow
+                    $backup = Get-StrongboxSentRecord | Where-Object Target -EQ $T
+                    [IO.File]::WriteAllText((Get-StrongboxSentPath -Project 'owner/repo' -Target $T -StoreHome (Get-StrongboxHome)), '{')
+                    $current = Get-StrongboxSentRecord | Where-Object Target -EQ $T
+                    Restore-StrongboxSent -Sent $backup -Current $current -Made $made -StoreHome (Get-StrongboxHome)
+                }
+            }
+            function Send-Whole([string] $Name, [string] $Target, [string] $Place) {
+                InModuleScope Strongbox -Parameters @{ N = $Name; T = $Target; P = $Place } {
+                    foreach ($state in 'may-hold', 'sent') {
+                        Save-StrongboxSent -Project 'owner/repo' -Target $T -Place $P -Records @(Get-StrongboxRecord -Name $N) -State $state -Replace
+                    }
+                }
+            }
+            function Get-Notice([string] $Target, [scriptblock] $Write = { Set-StrongboxSecret -Name 'x' -Value 'made-up-2' }) {
+                @(& $Write 6>&1 | ForEach-Object { "$_" }) -match "^Target '$Target' "
+            }
+            $script:because = 'not every send to it is known, because a record of them was damaged and replaced from a backup.'
+        }
+
+        It 'a target with unknown sends only is said to have them, by <Call>' -ForEach @(
+            @{ Call = 'Set-StrongboxSecret'; Write = { Set-StrongboxSecret -Name 'x' -Value 'made-up-2' } }
+            @{ Call = 'Remove-StrongboxSecret'; Write = { Remove-StrongboxSecret -Name 'x' } }
+        ) {
+            Restore-Damaged 'unrelated'
+            Get-Notice 'unrelated' $Write | Should -BeExactly @("Target 'unrelated' of 'owner/repo' may hold a copy of 'x': $script:because")
+        }
+
+        It 'a known place is named beside the unknown sends' {
+            Restore-Damaged 'api'
+            Get-Notice 'api' | Should -BeExactly @(
+                "Target 'api' of 'owner/repo' at made/up/place holds, or may hold, an out-of-date copy of 'x'."
+                "Target 'api' of 'owner/repo' may hold a copy of 'x': $script:because"
+            )
+        }
+
+        It 'a place that a send has replaced whole since is not named, and other places may still hold a copy' {
+            Restore-Damaged 'api'
+            Send-Whole 'y' 'api' 'made/up/place'
+            Get-Notice 'api' | Should -BeExactly @(
+                "Target 'api' of 'owner/repo' may hold a copy of 'x' at a place that no send has replaced whole since: $script:because"
+            )
+        }
+
+        It 'a place that got the secret in such a send is named for that copy only' {
+            Restore-Damaged 'api'
+            Send-Whole 'x' 'api' 'made/up/place'
+            Get-Notice 'api' | Should -BeExactly @(
+                "Target 'api' of 'owner/repo' at made/up/place holds, or may hold, an out-of-date copy of 'x'."
+                "Target 'api' of 'owner/repo' may hold a copy of 'x' at a place that no send has replaced whole since: $script:because"
+            )
+        }
+    }
+
     It 'do not make a finished write fail when they cannot be listed' {
         Mock -ModuleName Strongbox Get-StrongboxSentRecord { throw 'cannot be listed' }
         "$(Set-StrongboxSecret -Name 'x' -Value 'made-up-2' 6>&1)" | Should -Match "'x'.*cannot be listed"
