@@ -92,13 +92,13 @@ static class Stub {
     function Invoke-Cli([string[]] $Words, [byte[]] $InputBytes = @()) {
         Start-Program (Join-Path $PSHOME 'pwsh.exe') (@('-NoProfile', '-File', $cli) + $Words) $InputBytes
     }
-    function Invoke-Typed([string] $Line, [string] $Shell) {
-        # The line as it would be typed at the prompt of that shell.
+    function Invoke-Typed([string] $Line, [string] $Shell, [string] $Before) {
+        # The line as it would be typed at the prompt of that shell. $Before is what stands before 'strongbox' in PowerShell.
         switch ($Shell) {
             'pwsh -File' { Start-Program (Join-Path $PSHOME 'pwsh.exe') (@('-NoProfile', '-File', $cli) + $Line.Split(' ')) }
             'profile function' {
                 $path = Join-Path $TestDrive "$([guid]::NewGuid().ToString('N')).ps1"
-                Set-Content -LiteralPath $path -Value "function strongbox { & '$cli' @args }`nstrongbox $Line`nexit `$LASTEXITCODE"
+                Set-Content -LiteralPath $path -Value "function strongbox { if (`$MyInvocation.ExpectingInput) { `$input | & '$cli' @args } else { & '$cli' @args } }`n$($Before)strongbox $Line`nexit `$LASTEXITCODE" -Encoding utf8BOM
                 Start-Program (Join-Path $PSHOME 'pwsh.exe') '-NoProfile', '-File', $path
             }
             'Bash' { Start-Program $bash '-c', "strongbox $Line" }
@@ -201,6 +201,15 @@ Describe 'The command line' {
             $reads | Should -HaveCount 1
             $reads[0].use | Should -Be 'print'
             $reads[0].name | Should -Be 'made.key'
+        }
+
+        It 'prints <Words> as UTF-8, so that set takes it back unchanged' -ForEach @(@{ Words = 'get', 'made.key', '--real' }, @{ Words = 'reveal', 'made.key', '--stdout', '--real' }) {
+            $text = "made-up $([char]0xE9)$([char]0x4E2D)`nline two"
+            Save 'made.key' $text
+            $result = Invoke-Cli $Words
+            $result.Out | Should -BeExactly "$text`n"
+            $null = Invoke-Cli 'set', 'other.key', '-' ([Text.Encoding]::UTF8.GetBytes($result.Out))
+            Get-Stored 'other.key' | Should -BeExactly $text
         }
 
         It 'prints the self-test secret without --real, from Bash and cmd too' {
@@ -324,6 +333,59 @@ function Get-StrongboxClipboard { [IO.File]::ReadAllText('$clipboardFile') }
             Get-Stored 'made.key' | Should -BeExactly $Value
         }
 
+        It 'keeps "<Typed>" from a PowerShell session as "<Value>"' -ForEach @(
+            @{ Typed = 'a,b'; Value = 'a,b' }, @{ Typed = '-tok:x,y'; Value = '-tok:x,y' }, @{ Typed = '-tok:007'; Value = '-tok:007' }
+            @{ Typed = "'0070,0123'"; Value = '0070,0123' }, @{ Typed = "'{abc}'"; Value = '{abc}' }, @{ Typed = '1.50'; Value = '1.50' }
+        ) {
+            (Invoke-Typed "set made.key $Typed" 'profile function').Code | Should -Be 0
+            Get-Stored 'made.key' | Should -BeExactly $Value
+        }
+
+        It 'refuses "<Line>", which PowerShell has changed, and stores nothing' -ForEach @(
+            foreach ($word in '0070,0123', 'abc,007', '1.50,2', '-tok:1,07', '--tok:a,07', 'a,(1,2)', '{0070}', '-tok:{0070}', '@{a=0070}', '(ConvertTo-SecureString 0070 -AsPlainText -Force)') { @{ Line = "set made.key $word" } }
+            @{ Line = 'set made.key made-up-value-1 --purpose 0070,0123' }
+            @{ Line = 'run stub 0070,0123' }
+        ) {
+            $result = Invoke-Typed $Line 'profile function'
+            $result.Code | Should -Be 1
+            $result.Out | Should -BeExactly ''
+            $result.Err | Should -Match 'Nothing was done: PowerShell has changed a word'
+            $result.Err | Should -Not -Match '0070|0123|70[ ,]|abc,|1\.5'
+            Get-Count | Should -Be 0
+        }
+
+        It 'passes a script block on to a program' {
+            Mock Invoke-StrongboxRun { $global:StrongboxCliTest.Given = $Command; 0 }
+            $null = Invoke-Here run prog -c { Get-Date }
+            $StrongboxCliTest.Given | Should -Be 'prog', '-c', ' Get-Date '
+        }
+
+        It 'takes what a PowerShell pipeline gives, for <Case>' -ForEach @(
+            @{ Case = 'one text'; Before = "'made-up $([char]0xE9)$([char]0x4E2D)' | "; Value = "made-up $([char]0xE9)$([char]0x4E2D)" }
+            @{ Case = 'several lines'; Before = "'one', '', 'two' | "; Value = "one`n`ntwo" }
+            @{ Case = 'a last line end'; Before = "`"one``r``n`" | "; Value = 'one' }
+        ) {
+            $result = Invoke-Typed 'set made.key -' 'profile function' $Before
+            $result.Err | Should -BeExactly ''
+            Get-Stored 'made.key' | Should -BeExactly $Value
+        }
+
+        It 'refuses <Case> from a PowerShell pipeline, and stores nothing' -ForEach @(
+            @{ Case = 'a number'; Before = '0070 | '; Says = 'not text' }, @{ Case = 'null'; Before = '$null | '; Says = 'not text' }, @{ Case = 'nothing'; Before = '@() | '; Says = 'it is empty' }
+        ) {
+            $result = Invoke-Typed 'set made.key -' 'profile function' $Before
+            $result.Code | Should -Be 1
+            $result.Err | Should -Match $Says
+            $result.Err | Should -Not -Match '\b0*70\b'
+            Get-Count | Should -Be 0
+        }
+
+        It 'refuses <Word>, an option of another command, as the value' -ForEach @('--force', '--json', '--stdout', '--length=30' | ForEach-Object { @{ Word = $_ } }) {
+            Save 'made.key' 'made-up-value-1'
+            (Invoke-Here set made.key $Word).Thrown | Should -Match '^Nothing was stored: .*pipe it in'
+            Get-Stored 'made.key' | Should -BeExactly 'made-up-value-1'
+        }
+
         It 'asks a person who gives no value, and hides it' {
             Set-Person $true
             Mock Read-Host { ConvertTo-SecureString -String 'typed-value' -AsPlainText -Force } -ParameterFilter { $AsSecureString }
@@ -349,6 +411,41 @@ function Get-StrongboxClipboard { [IO.File]::ReadAllText('$clipboardFile') }
             (Invoke-Here @Words).Thrown | Should -BeNullOrEmpty
             Get-Stored $Words[1] | Should -BeExactly 'made-up-copied'
             $StrongboxCliTest.Clipboard | Should -BeExactly ''
+        }
+
+        It 'clears the clipboard again when the first time fails' {
+            Set-Person $true
+            Use-MadeUpClipboard ' made-up-copied '
+            $global:StrongboxCliTest.Tries = 0
+            Mock -ModuleName Strongbox Start-Sleep { }
+            Mock -ModuleName Strongbox Set-StrongboxClipboard { if (++$global:StrongboxCliTest.Tries -eq 3) { $global:StrongboxCliTest.Clipboard = '' } }
+            $result = Invoke-Here set made.key --from-clipboard
+            $StrongboxCliTest.Clipboard | Should -BeExactly ''
+            $result.Err | Should -Not -Match 'could not be cleared'
+        }
+
+        It 'says so when the clipboard <Case>' -ForEach @(@{ Case = 'keeps the value'; Held = $false }, @{ Case = 'is held by another program' ; Held = $true }) {
+            Set-Person $true
+            Use-MadeUpClipboard 'made-up-copied'
+            $global:StrongboxCliTest.Held = $false
+            Mock -ModuleName Strongbox Start-Sleep { }
+            Mock -ModuleName Strongbox Get-StrongboxClipboard { if ($global:StrongboxCliTest.Held) { throw 'held' }; $global:StrongboxCliTest.Clipboard }
+            $keep = $Held ? { $global:StrongboxCliTest.Held = $true } : { }
+            Mock -ModuleName Strongbox Set-StrongboxClipboard $keep
+            $result = Invoke-Here set made.key --from-clipboard
+            $result.Thrown | Should -BeNullOrEmpty
+            $result.Out | Should -BeExactly "Set 'made.key'."
+            $result.Err | Should -Match 'could not be cleared, so it may still hold'
+            $result.Err | Should -Not -Match 'made-up-copied'
+        }
+
+        It 'leaves what was copied since on the clipboard' {
+            Set-Person $true
+            Use-MadeUpClipboard 'made-up-copied'
+            Mock -ModuleName Strongbox Get-StrongboxClipboard { $global:StrongboxCliTest.Clipboard; $global:StrongboxCliTest.Clipboard = 'something else' }
+            (Invoke-Here set made.key --from-clipboard).Thrown | Should -BeNullOrEmpty
+            Get-Stored 'made.key' | Should -BeExactly 'made-up-copied'
+            $StrongboxCliTest.Clipboard | Should -BeExactly 'something else'
         }
 
         It 'refuses the clipboard to a script without --real, and does not read it' {
@@ -380,6 +477,9 @@ function Get-StrongboxClipboard { [IO.File]::ReadAllText('$clipboardFile') }
             @{ Words = 'set', 'made.key', '--rotation-days=90' }
             @{ Words = 'set', 'made.key', 'made-up-value-1', '--rotation-days', '90' }
             @{ Words = 'generate', 'made.key', '--rotation-days', '90' }
+            @{ Words = 'set', 'made.key', '--purpose', '--rotation-days', '90' }
+            @{ Words = 'set', 'made.key', '--owner', '--rotation-days=90' }
+            @{ Words = 'generate', 'made.key', '--length', '--rotation-days', '90' }
         ) {
             $result = Invoke-Here @Words
             $result.Thrown | Should -Match '--rotation-days is retired'
@@ -391,6 +491,8 @@ function Get-StrongboxClipboard { [IO.File]::ReadAllText('$clipboardFile') }
             @{ Case = 'a value in two words'; Words = 'set', 'made.key', 'made-up', 'secret-part' }
             @{ Case = 'an option without its value'; Words = 'set', 'made.key', 'secret-part', '--owner' }
             @{ Case = 'an option followed by another'; Words = 'set', 'made.key', 'secret-part', '--owner', '--purpose', 'x' }
+            @{ Case = 'an option followed by one with a ='; Words = 'set', 'made.key', 'secret-part', '--purpose', '--scope=project' }
+            @{ Case = 'an option followed by one it does not have'; Words = 'set', 'made.key', '--purpose', '--made-up', 'secret-part' }
             @{ Case = 'an option it does not have'; Words = 'set', 'made.key', '--secret-part', 'x' }
             @{ Case = 'no name'; Words = 'set', '--from-clipboard' }
         ) {
@@ -476,6 +578,31 @@ function Get-StrongboxClipboard { [IO.File]::ReadAllText('$clipboardFile') }
             Should -Invoke Read-Host -Times 2 -Exactly
         }
 
+        It 'asks about <Stored> for made.key' -ForEach @(
+            @{ Stored = 'made.key::owner/repo'; Names = 'made.key', 'made.key::owner/repo'; Asks = "Remove 'made.key::owner/repo', the secret of one project?" }
+            @{ Stored = 'made.key'; Names = @('made.key'); Asks = "Remove 'made.key', the global secret?" }
+            @{ Stored = 'a damaged one'; Names = 'made.key', 'made.key::owner/repo'; Asks = "Remove 'made.key::owner/repo', the secret of one project?"; Damaged = $true }
+        ) {
+            Use-Repo
+            Set-Person $true
+            foreach ($name in $Names) { Save $name 'made-up-value-1' }
+            if ($Damaged) {
+                $file = Get-ChildItem -LiteralPath (Join-Path $env:STRONGBOX_HOME 'store') -Filter '*.json' | Where-Object Name -NE 's_made.key.json'
+                Set-Content -LiteralPath $file.FullName -Value 'x'
+            }
+            Mock Read-Host { $global:StrongboxCliTest.Asked = $Prompt; 'made.key' }
+            (Invoke-Here remove made.key).Thrown | Should -BeNullOrEmpty
+            $StrongboxCliTest.Asked | Should -BeLike "$Asks*"
+            @(Get-ChildItem -LiteralPath (Join-Path $env:STRONGBOX_HOME 'store') -Filter '*.json') | Should -HaveCount ($Names.Count - 1)
+        }
+
+        It 'does not ask about a secret that is not there' {
+            Set-Person $true
+            Mock Read-Host { 'no.such' }
+            (Invoke-Here remove no.such).Thrown | Should -Match 'was not found'
+            Should -Invoke Read-Host -Times 0
+        }
+
         It 'does not say it is done when the store refuses' {
             $result = Invoke-Cli 'remove', 'no.such'
             $result.Code | Should -Be 1
@@ -512,6 +639,14 @@ function Get-StrongboxClipboard { [IO.File]::ReadAllText('$clipboardFile') }
             $rows.Name | Should -Be 'made.key', 'other.key::owner/repo'
             $rows[0].Targets[0].Place | Should -Be 'p/e/s'
             Assert-NoValue $json
+        }
+
+        It 'writes notes as UTF-8, on stdout and on stderr' {
+            $text = "$([char]0xE9)$([char]0x4E2D)"
+            Save 'made.key' 'made-up-value-1' $text
+            (Invoke-Cli 'list').Out | Should -Match $text
+            ((Invoke-Cli 'list', '--json').Out | ConvertFrom-Json)[0].Purpose | Should -BeExactly $text
+            (Invoke-Cli 'send', $text).Err | Should -Match $text
         }
 
         It 'marks a damaged record in the table' {
@@ -662,6 +797,31 @@ function Get-StrongboxClipboard { [IO.File]::ReadAllText('$clipboardFile') }
             $result.Code | Should -Be 0
             foreach ($command in 'list', 'check', 'get', 'set', 'note', 'generate', 'remove', 'reveal', 'run', 'send', 'sent') { $result.Out | Should -Match "(?m)^  $command " }
             foreach ($command in 'now', 'daily', 'status', 'host', 'fetch', 'restore', 'key') { $result.Out | Should -Match "(?m)^  backup $command " }
+        }
+
+        It 'shows the usage for "<Words>", and changes nothing' -ForEach @(
+            foreach ($help in '--help', '-h') {
+                foreach ($command in 'list', 'check', 'send', 'sent', 'backup') { @{ Words = $command, $help } }
+                foreach ($command in 'get', 'set', 'note', 'generate', 'remove', 'reveal') { @{ Words = $command, 'made.key', $help } }
+                @{ Words = 'set', 'made.key', 'made-up-value-2', $help }
+                @{ Words = 'set', 'made.key', '--purpose', $help }
+                @{ Words = 'backup', 'now', $help }
+            }
+        ) {
+            Save 'made.key' 'made-up-value-1' 'a purpose'
+            Mock Invoke-StrongboxBackup { throw 'called' }
+            $result = Invoke-Here @Words
+            $result.Thrown | Should -BeNullOrEmpty
+            $result.Out | Should -Match '\Astrongbox <command>'
+            $result.Err | Should -BeExactly ''
+            Get-Stored 'made.key' | Should -BeExactly 'made-up-value-1'
+            (Get-Record 'made.key').Purpose | Should -Be 'a purpose'
+        }
+
+        It 'leaves --help and -h to the program of run' {
+            Mock Invoke-StrongboxRun { $global:StrongboxCliTest.Given = $Command; 0 }
+            $null = Invoke-Here run prog --help -h
+            $StrongboxCliTest.Given | Should -Be 'prog', '--help', '-h'
         }
 
         It 'shows the usage and exits 1 for a command it does not have' {

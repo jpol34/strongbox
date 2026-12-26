@@ -34,7 +34,7 @@ The store
   list [--json]                    List every secret with its notes. Shows no values
   check                            Check that every secret opens, that this repo's are there, and that backups are made
   set <name> [<value>|-]           Store a secret. Without a value it asks for one and hides what you type;
-                                   '-' reads the value from stdin
+                                   '-' reads the value from stdin, or from a PowerShell pipeline
       --from-clipboard             Take the value from the clipboard, and clear the clipboard afterwards
       --purpose X, --owner X       Notes, kept beside the value. Empty text clears one
       --scope project              Store it for one project, where it hides a global secret of the same name
@@ -64,7 +64,7 @@ Backups
                                    Restore a backup. --into restores into another folder; --force also replaces
                                    secrets that can still be read
 
-  help                             Show this text
+  help                             Show this text. So does --help or -h after any command but run
 
 A secret of another project is named NAME::owner/repo.
 '@
@@ -76,15 +76,30 @@ function ConvertTo-Text {
     $Text
 }
 
+function ConvertTo-Word {
+    # Refuses what no longer shows the text that was typed, so that no changed value is stored: 0070,0123 comes as the
+    # numbers 70 and 123, and {abc} without its braces. The program of 'run' may get a script block, as any program does.
+    param([object] $Item, [switch] $IsRun)
+    if ($Item -is [array] -and -not @($Item | Where-Object { $_ -isnot [string] }).Count) { return $Item -join ',' }
+    $isLost = $Item -is [scriptblock] ? -not $IsRun : ($Item -is [Collections.IEnumerable] -and $Item -isnot [string])
+    # Such as a SecureString, whose text is the name of its type.
+    if ($isLost -or ($null -ne $Item -and $Item -isnot [string] -and "$Item" -ceq $Item.GetType().ToString())) {
+        $message = 'Nothing was done: PowerShell has changed a word before Strongbox got it. Put single quotes around a word with a comma, braces or parentheses.'
+        throw [Management.Automation.ErrorRecord]::new([InvalidOperationException]::new($message), 'StrongboxCommandRefused', 'InvalidArgument', $null)
+    }
+    ConvertTo-Text $Item
+}
+
 function ConvertTo-WordList {
     # Turns $args back into the words that were typed.
     param([object[]] $Items)
+    $isRun = $Items.Count -and $Items[0] -eq 'run'
     for ($i = 0; $i -lt $Items.Count; $i++) {
-        $word = $Items[$i] -is [array] ? (@($Items[$i] | ForEach-Object { ConvertTo-Text $_ }) -join ',') : (ConvertTo-Text $Items[$i])
+        $word = ConvertTo-Word $Items[$i] -IsRun:$isRun
         # PowerShell splits a word such as -a:b after the colon.
         if ($word -match '\A-[^-].*:\z' -and $i + 1 -lt $Items.Count) {
             $i++
-            $word += ConvertTo-Text $Items[$i]
+            $word += ConvertTo-Word $Items[$i] -IsRun:$isRun
         }
         $word
     }
@@ -121,16 +136,18 @@ function Read-Option {
     param([string] $Usage, [string[]] $From, [string[]] $Valued = @(), [string[]] $Switches = @(), [int] $Least = 0, [int] $Most = 0, [switch] $AnyLast)
     $words = [Collections.Generic.List[string]]::new()
     $options = @{}
+    $retired = 'Nothing was done: --rotation-days is retired, because Strongbox no longer keeps rotation days. Leave it out.'
     for ($i = 0; $i -lt $From.Count; $i++) {
         $word = $From[$i]
         $name, $rest = $word -split '=', 2
-        if ($name -eq '--rotation-days') { throw "Nothing was done: --rotation-days is retired, because Strongbox no longer keeps rotation days. Leave it out." }
+        if ($name -eq '--rotation-days') { throw $retired }
         if ($word -in $Switches) {
             $options[$word] = $true
         } elseif ($name -in $Valued) {
             if ($null -eq $rest) {
                 $i++
-                if ($i -ge $From.Count -or $From[$i] -in $Valued + $Switches) { throw "Nothing was done: $name needs a value after it. Usage: $Usage" }
+                if ($i -lt $From.Count -and ($From[$i] -split '=', 2)[0] -eq '--rotation-days') { throw $retired }
+                if ($i -ge $From.Count -or $From[$i].StartsWith('--')) { throw "Nothing was done: $name needs a value after it. Write one that starts with two dashes as $name=<value>. Usage: $Usage" }
                 $rest = $From[$i]
             }
             $options[$name] = $rest
@@ -167,6 +184,45 @@ function Read-StandardInput {
     $text.TrimEnd("`r", "`n")
 }
 
+function Read-PipedValue {
+    # Lines are joined as they stood in a file. A number is refused, because its text can differ from what was typed.
+    param([object[]] $Items)
+    if (@($Items | Where-Object { $_ -isnot [string] }).Count) { throw 'Nothing was stored: what came in through the pipeline is not text. Put single quotes around it.' }
+    ($Items -join "`n").TrimEnd("`r", "`n")
+}
+
+function Clear-CopiedValue {
+    # Returns true once the clipboard has been read and does not hold the value. Anything else on it stays.
+    param([string] $Value)
+    & $module {
+        param($Value)
+        for ($i = 0; $i -lt 20; $i++) {
+            # Set-Clipboard fails without an error while another program holds the clipboard, and only with this type
+            # loaded does reading it say so.
+            try {
+                Install-StrongboxWin32ClipboardType
+                if (-not [string]::Equals((Get-StrongboxClipboard), $Value, 'Ordinal')) { return $true }
+                Set-StrongboxClipboard -Value ''
+                if (-not [string]::Equals((Get-StrongboxClipboard), $Value, 'Ordinal')) { return $true }
+            } catch { }
+            Start-Sleep -Milliseconds 500
+        }
+        $false
+    } $Value
+}
+
+function Get-StoredName {
+    # The full name of the secret that a name stands for here, also of a damaged one. Nothing when there is none.
+    param([string] $Name)
+    & $module {
+        param($Name)
+        try { (Resolve-StrongboxTarget -Name $Name).Name } catch {
+            if ($_.FullyQualifiedErrorId -notlike 'StrongboxRecordDamaged*') { throw }
+            $_.TargetObject
+        }
+    } $Name
+}
+
 function Read-NewValue {
     # The value for 'set', from the one place that was named.
     param([string] $Name, [string[]] $Words, [hashtable] $Options)
@@ -182,7 +238,10 @@ function Read-NewValue {
         return $value
     }
     if ($Words.Count -gt 1) {
-        if ($Words[1] -eq '-') { return Read-StandardInput }
+        if ($Words[1] -eq '-') { return $isPiped ? (Read-PipedValue $piped) : (Read-StandardInput) }
+        if (($Words[1] -split '=', 2)[0] -in [regex]::Matches($usage.Values -join ' ', '--[a-z]+(-[a-z]+)*').Value) {
+            throw "Nothing was stored: the value looks like an option of another command. If it is the value, pass - and pipe it in. Usage: $($usage.set)"
+        }
         Write-Line "a value given as an argument can stay in the shell's history. Leave it out to be asked for it, or pass - and pipe it in."
         return $Words[1]
     }
@@ -358,7 +417,7 @@ function Invoke-StoreCommand {
             Invoke-Noted { Set-StrongboxSecret -Name $name -Value $value @notes -InformationAction Continue }
             "Set '$name'."
             if ($given.Options['--from-clipboard']) {
-                & $module { Set-StrongboxClipboard -Value '' }
+                if (-not (Clear-CopiedValue $value)) { Write-Line 'the clipboard could not be cleared, so it may still hold the value. Copy something else now.' }
                 Write-Line "the program you copied '$name' from may have left a copy in the Windows clipboard history. Press Win+V, and delete it there if you see it."
             }
         }
@@ -386,7 +445,9 @@ function Invoke-StoreCommand {
             $given = Read-Option @read -Switches '--force' -Least 1 -Most 1
             $name = $given.Words[0]
             if (-not $given.Options['--force'] -and (& $module { Test-StrongboxInteractive })) {
-                if ((Read-Host -Prompt "Remove '$name'? Type the name again to confirm") -ne $name) { return 'Cancelled. Nothing was removed.' }
+                $stored = Get-StoredName $name
+                $kind = $stored -like '*::*' ? 'the secret of one project' : 'the global secret'
+                if ($stored -and (Read-Host -Prompt "Remove '$stored', $($kind)? Type '$name' to confirm") -ne $name) { return 'Cancelled. Nothing was removed.' }
             }
             Invoke-Noted { Remove-StrongboxSecret -Name $name -InformationAction Continue }
             "Removed '$name'."
@@ -411,11 +472,26 @@ function Invoke-StoreCommand {
 
 $words = (Get-PSCallStack).Count -eq 1 ? (Get-ProcessWordList $PSCommandPath) : $null
 $isOwnProcess = $null -ne $words
-if (-not $isOwnProcess) { $words = @(ConvertTo-WordList $args) }
+if ($isOwnProcess) {
+    # As UTF-8, whatever the console's code page, which has no place for many letters. 'set <name> -' reads UTF-8 too.
+    $utf8 = [Text.UTF8Encoding]::new($false)
+    if ([Console]::IsOutputRedirected) {
+        $writer = [IO.StreamWriter]::new([Console]::OpenStandardOutput(), $utf8)
+        $writer.AutoFlush = $true
+        [Console]::SetOut($writer)
+    }
+    if ([Console]::IsErrorRedirected) {
+        $writer = [IO.StreamWriter]::new([Console]::OpenStandardError(), $utf8)
+        $writer.AutoFlush = $true
+        [Console]::SetError($writer)
+    }
+} else {
+    $words = @(ConvertTo-WordList $args)
+}
 $command = @($words)[0]
 $rest = [string[]]@($words | Select-Object -Skip 1)
 
-if ($command -in $null, '', 'help', '-h', '--help') {
+if ($command -in $null, '', 'help', '-h', '--help' -or ($command -in @($usage.Keys) -and $command -ne 'run' -and ($rest -contains '--help' -or $rest -contains '-h'))) {
     Show-Usage
     return
 }
@@ -423,6 +499,11 @@ if ($command -notin @($usage.Keys)) {
     [Console]::Error.WriteLine("Unknown command: $command`n`n$(Show-Usage)")
     exit 1
 }
+
+# In a process of its own, what is piped in comes on stdin.
+# The variable is read by its name, because 'pwsh -File' reads all of stdin itself for a script that mentions it.
+$isPiped = $command -eq 'set' -and -not $isOwnProcess -and $MyInvocation.ExpectingInput
+if ($isPiped) { $piped = @((Get-Variable -Name input -ValueOnly) | ForEach-Object { , $_ }) }
 
 try {
     # The installed copy first, then the checkout. A module found by name could be another version.
