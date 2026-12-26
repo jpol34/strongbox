@@ -101,7 +101,7 @@ static class Stub {
     }
 
     # Hooks into the module. Start 'none' counts a run without starting it. The two scriptblocks run once each.
-    $script:fake = [hashtable]::Synchronized(@{ Start = 'none'; Starts = 0; Processes = [Collections.Generic.List[object]]::new(); OnOpen = $null; OnRelease = $null; Lock = $null })
+    $script:fake = [hashtable]::Synchronized(@{ Start = 'none'; Starts = 0; Notices = 0; Processes = [Collections.Generic.List[object]]::new(); OnOpen = $null; OnRelease = $null; Lock = $null })
     function global:Add-Run([int] $Id, $List) {
         # The handle is opened at once: without it, a later question about the process goes to whichever has its id then.
         $process = [Diagnostics.Process]::GetProcessById($Id)
@@ -115,6 +115,7 @@ static class Stub {
         $script:RealEnter = ${function:Enter-StrongboxLock}
         $script:RealExit = ${function:Exit-StrongboxLock}
         $script:RealOpen = ${function:Read-StrongboxBackup}
+        function script:Show-StrongboxNotification { param([string] $Text) $script:Fake.Notices++ }
         function script:Start-StrongboxBackupRun {
             param([string] $StoreHome)
             $script:Fake.Starts++
@@ -179,7 +180,7 @@ public sealed class AutoBackupHolder {
         $script:pi = Join-Path $env:STUB_PI 'strongbox-backups'
         $script:due = Join-Path $script:home1 'backup-due'
         $script:fake.Start = 'none'
-        $script:fake.Starts = 0
+        $script:fake.Starts = $script:fake.Notices = 0
         $script:fake.OnOpen = $script:fake.OnRelease = $null
         Set-Link 'online'
         InModuleScope Strongbox { Initialize-StrongboxStore }
@@ -592,7 +593,9 @@ Describe 'The copy on the host' {
         $thrown = Get-ThrownError { Invoke-StrongboxBackup -Daily }
         $state = Get-State
         $state.lastError | Should -Be $thrown.Exception.Message
-        $state.lastError | Should -Match "newest backup on 'example-host'"
+        $state.lastError | Should -Match "newest backup on 'example-host', '.*', could not be confirmed as a good copy"
+        $state.lastDailyError | Should -Be $state.lastError
+        $script:fake.Notices | Should -Be 1
         $state.piFile | Should -BeNullOrEmpty
         $state.lastDailyAt | Should -Be $good.lastDailyAt
         Test-Path -LiteralPath $script:due | Should -BeTrue

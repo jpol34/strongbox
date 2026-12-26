@@ -1,7 +1,7 @@
 function Test-Strongbox {
     <#
     .SYNOPSIS
-        Checks that every secret can be opened, and that the store has those the current project requires.
+        Checks that every secret can be opened, that the store has those the current project requires, and that backups are made.
     .DESCRIPTION
         Returns one line with the number of secrets when all is well. Otherwise writes each problem to stderr and throws.
         A target for which it is unknown what it holds is a note on stderr and not a problem, because the store is sound.
@@ -43,6 +43,9 @@ function Test-Strongbox {
             }
         }
     }
+
+    $line = Get-StrongboxBackupProblem
+    if ($line) { $problems.Add($line) }
 
     try {
         foreach ($row in Get-StrongboxSentList | Where-Object { -not $_.Name }) {

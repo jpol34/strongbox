@@ -1,0 +1,194 @@
+#Requires -Version 7.0
+#Requires -Modules @{ ModuleName = 'Pester'; ModuleVersion = '5.0.0' }
+
+BeforeAll {
+    Import-Module (Resolve-Path (Join-Path $PSScriptRoot '..' 'Strongbox' 'Strongbox.psd1')).Path -Force
+    $script:saved = @{}
+    foreach ($name in 'STRONGBOX_HOME', 'CLAUDECODE', 'NOTICE_OUT') { $script:saved[$name] = [Environment]::GetEnvironmentVariable($name) }
+
+    function Get-Ago([double] $Days) { [datetime]::UtcNow.AddDays(-$Days).ToString('o', [cultureinfo]::InvariantCulture) }
+    function Set-Json([string] $Name, $Content) {
+        [IO.File]::WriteAllText((Join-Path $env:STRONGBOX_HOME $Name), ($Content -is [string] ? $Content : ($Content | ConvertTo-Json)))
+    }
+    function Set-Config([double] $Days) { Set-Json 'config.json' @{ backupHost = 'example-host'; backupFolder = 'strongbox-backups'; since = Get-Ago $Days } }
+    function Get-Path([string] $Name) { Join-Path $env:STRONGBOX_HOME $Name }
+    function Use-NewHome {
+        # Healthy: set up ten days ago, with a good daily run an hour ago.
+        $env:STRONGBOX_HOME = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
+        $env:CLAUDECODE = $null
+        InModuleScope Strongbox { Initialize-StrongboxStore }
+        Set-Config 10
+        Set-Json 'backup-keys.json' 'made-up'
+        Set-Json 'backup-state.json' @{ lastDailyAt = Get-Ago 0.04 }
+        # Nothing here shows a real notification.
+        Mock -ModuleName Strongbox Show-StrongboxNotification { }
+    }
+    function Get-Problem {
+        $lines = @(InModuleScope Strongbox { Get-StrongboxBackupProblem })
+        if (-not $lines) { return }
+        $lines | Should -HaveCount 1
+        $lines[0] | Should -BeOfType [string]
+        $lines[0] | Should -Not -Match '[\r\n]'
+        $lines[0] | Should -Not -Match 'rotate|expire|stale'
+        $lines[0]
+    }
+}
+
+AfterAll {
+    foreach ($name in $script:saved.Keys) { [Environment]::SetEnvironmentVariable($name, $script:saved[$name]) }
+    Remove-Module Strongbox -Force
+}
+
+Describe 'Get-StrongboxBackupProblem' {
+    BeforeEach { Use-NewHome }
+
+    It 'gives nothing for a home that is <Case>' -ForEach @(
+        @{ Case = 'healthy'; Change = { } }
+        @{ Case = 'set up today, before any run'; Change = { Set-Config 0; Remove-Item (Get-Path 'backup-state.json') } }
+        @{ Case = 'set up again today after a pause'; Change = { Set-Config 0; Set-Json 'backup-state.json' @{ lastDailyAt = Get-Ago 30 } } }
+        @{ Case = 'never set up'; Change = { 'config.json', 'backup-keys.json', 'backup-state.json' | ForEach-Object { Remove-Item (Get-Path $_) } } }
+        @{ Case = 'owed a backup for some hours'; Change = { Set-Json 'backup-due' @{ since = Get-Ago 0.9; id = 'x' } } }
+        @{ Case = 'without a daily run for almost three days'; Change = { Set-Json 'backup-state.json' @{ lastDailyAt = Get-Ago 2.9 } } }
+        @{ Case = 'left with the error of an ordinary run'; Change = { Set-Json 'backup-state.json' @{ lastDailyAt = Get-Ago 0; lastError = 'Offline.' } } }
+    ) {
+        . $Change
+        Get-Problem | Should -BeNullOrEmpty
+    }
+
+    It 'gives a line when <Case>' -ForEach @(
+        @{ Case = 'a backup is owed for more than a day'; Says = 'owed since .*The last try failed: Off line\.$'
+            Change = { Set-Json 'backup-due' @{ since = Get-Ago 1.1; id = 'x' }; Set-Json 'backup-state.json' @{ lastDailyAt = Get-Ago 0; lastError = "Off`r`nline." } }; Not = 'stuck' }
+        @{ Case = 'a backup is owed and no run has failed'; Says = 'owed since .*may be stuck'; Change = { Set-Json 'backup-due' @{ since = Get-Ago 1.1; id = 'x' } } }
+        @{ Case = 'the last daily run is over three days ago'; Says = 'No daily backup run has gone well since \d{4}-'; Change = { Set-Json 'backup-state.json' @{ lastDailyAt = Get-Ago 3.1 } } }
+        @{ Case = 'no daily run came in the four days since the set-up'; Says = 'No daily backup run has gone well since backups were set up'; Change = { Set-Config 4; Remove-Item (Get-Path 'backup-state.json') } }
+        @{ Case = 'the last daily run failed'; Says = 'last daily backup run failed: Offline\.$'; Change = { Set-Json 'backup-state.json' @{ lastDailyAt = Get-Ago 0.5; lastDailyError = 'Offline.' } } }
+        @{ Case = 'the backup keys are gone'; Says = 'no backup keys'; Change = { Remove-Item (Get-Path 'backup-keys.json') } }
+        @{ Case = 'the state file is damaged'; Says = 'backup-state\.json.*damaged'; Change = { Set-Json 'backup-state.json' '{"lastDai' } }
+        @{ Case = 'the state file holds no time where one belongs'; Says = 'backup-state\.json.*damaged'; Change = { Set-Json 'backup-state.json' @{ lastDailyAt = 'made-up' } } }
+        @{ Case = 'the config file is damaged'; Says = 'config\.json.*damaged'; Change = { Set-Json 'config.json' '' } }
+        @{ Case = 'the config file has no set-up time'; Says = 'config\.json.*does not say when'; Change = { Set-Json 'config.json' @{ backupHost = 'example-host'; backupFolder = 'f' } } }
+        @{ Case = 'the mark of an owed backup is damaged'; Says = 'backup-due.*damaged'; Change = { Set-Json 'backup-due' '{' } }
+        @{ Case = 'every time noted lies far ahead'; Says = 'lie in the future'; Change = { Set-Config -900; Set-Json 'backup-state.json' @{ lastDailyAt = Get-Ago -900 } } }
+    ) {
+        . $Change
+        $line = Get-Problem
+        $line | Should -Match $Says
+        if ($Not) { $line | Should -Not -Match $Not }
+    }
+
+    It 'reports a state file that another program holds, and does not throw' {
+        $held = [IO.File]::Open((Get-Path 'backup-state.json'), 'Open', 'ReadWrite', 'None')
+        try { Get-Problem | Should -Match 'backup-state\.json.*cannot be opened' } finally { $held.Dispose() }
+    }
+
+    It 'names every reason in the one line, and the same error once' {
+        Set-Json 'backup-state.json' @{ lastDailyAt = Get-Ago 5; lastError = 'Offline.'; lastDailyError = 'Offline.' }
+        Set-Json 'backup-due' @{ since = Get-Ago 4; id = 'x' }
+        $line = Get-Problem
+        $line | Should -Match 'daily backup run failed.*has gone well since.*owed since'
+        [regex]::Matches($line, 'Offline') | Should -HaveCount 1
+    }
+}
+
+Describe 'A daily run' {
+    BeforeEach {
+        Use-NewHome
+        Mock -ModuleName Strongbox Invoke-StrongboxBackupRound {
+            if ($script:away) { throw 'The host is away.' }
+            if ($Daily) { InModuleScope Strongbox { Set-StrongboxBackupState -StoreHome (Get-StrongboxHome) -Change @{ lastDailyAt = Get-StrongboxNow } } }
+            $true
+        }
+        $script:away = $false
+    }
+
+    It 'leaves its failure in the line until a daily run goes well' {
+        $script:away = $true
+        { Invoke-StrongboxBackup -Daily } | Should -Throw 'The host is away.'
+        Get-Problem | Should -Match 'daily backup run failed: The host is away\.$'
+        $script:away = $false
+        Invoke-StrongboxBackup
+        ([IO.File]::ReadAllText((Get-Path 'backup-state.json')) | ConvertFrom-Json).lastError | Should -BeNullOrEmpty
+        Get-Problem | Should -Match 'daily backup run failed: The host is away\.$'
+        Invoke-StrongboxBackup -Daily
+        Get-Problem | Should -BeNullOrEmpty
+    }
+
+    It 'shows one notification when it fails, and none when it goes well or was no daily run' {
+        Invoke-StrongboxBackup -Daily
+        $script:away = $true
+        { Invoke-StrongboxBackup } | Should -Throw 'The host is away.'
+        Get-Problem | Should -BeNullOrEmpty
+        Should -Invoke -ModuleName Strongbox Show-StrongboxNotification -Times 0 -Exactly
+        { Invoke-StrongboxBackup -Daily } | Should -Throw 'The host is away.'
+        Should -Invoke -ModuleName Strongbox Show-StrongboxNotification -Times 1 -Exactly -ParameterFilter {
+            $Text -match 'backup' -and $Text -notmatch 'rotate|expire|stale'
+        }
+        Should -Invoke -ModuleName Strongbox Show-StrongboxNotification -Times 1 -Exactly
+    }
+
+    It 'shows one also when it cannot take its lock' {
+        Mock -ModuleName Strongbox Enter-StrongboxLock { throw 'No lock.' }
+        { Invoke-StrongboxBackup -Daily } | Should -Throw 'No lock.'
+        Should -Invoke -ModuleName Strongbox Show-StrongboxNotification -Times 1 -Exactly
+    }
+
+    It 'keeps its failure and its error when no notification can be shown' {
+        Mock -ModuleName Strongbox Show-StrongboxNotification { throw 'No desktop.' }
+        $script:away = $true
+        { Invoke-StrongboxBackup -Daily } | Should -Throw 'The host is away.'
+        Get-Problem | Should -Match 'daily backup run failed: The host is away\.$'
+    }
+}
+
+Describe 'Test-Strongbox' {
+    BeforeEach {
+        Use-NewHome
+        Push-Location $env:STRONGBOX_HOME
+        function Invoke-Check {
+            $before = [Console]::Error
+            $writer = [IO.StringWriter]::new()
+            [Console]::SetError($writer)
+            $thrown = $null
+            try { $null = Test-Strongbox } catch { $thrown = $_ } finally { [Console]::SetError($before) }
+            [pscustomobject]@{ Thrown = $thrown; Text = $writer.ToString() }
+        }
+    }
+    AfterEach { Pop-Location }
+
+    It 'throws and prints the line when backups have a problem, and passes without one' {
+        (Invoke-Check).Thrown | Should -BeNullOrEmpty
+        Remove-Item (Get-Path 'backup-keys.json')
+        $check = Invoke-Check
+        $check.Thrown.FullyQualifiedErrorId | Should -Match '^StrongboxCheckFailed(,|$)'
+        $check.Text | Should -Be "Strongbox: $(Get-Problem)$([Environment]::NewLine)"
+    }
+}
+
+Describe 'Show-StrongboxNotification' {
+    BeforeAll {
+        # The real script in the real Windows PowerShell, with the one call that shows something put aside.
+        function Use-Script([string] $InsteadOfShow) {
+            InModuleScope Strongbox -Parameters @{ I = $InsteadOfShow } {
+                $script:RealToast ??= $script:StrongboxToastScript
+                $new = $script:RealToast -replace '(?m)^.*\.Show\(.*$', $I.Replace('$', '$$')
+                if ($new -ceq $script:RealToast -or $new -match 'Show\(') { throw 'The call that shows was not put aside.' }
+                $script:StrongboxToastScript = $new
+            }
+        }
+    }
+    AfterAll { InModuleScope Strongbox { $script:StrongboxToastScript = $script:RealToast } }
+
+    It 'gives Windows the text as it is' {
+        $env:NOTICE_OUT = Join-Path $TestDrive 'toast.xml'
+        Use-Script '$null = $toast.Content; [IO.File]::WriteAllText($env:NOTICE_OUT, $toast.Content.GetXml())'
+        $text = "Backup <failed> & 'so' `"on`" `$env:PATH caf$([char]0xe9)"
+        InModuleScope Strongbox -Parameters @{ T = $text } { Show-StrongboxNotification -Text $T }
+        $xml = [xml][IO.File]::ReadAllText($env:NOTICE_OUT)
+        $xml.toast.visual.binding.text | Should -Be 'Strongbox', $text
+    }
+
+    It 'throws when Windows refuses' {
+        Use-Script 'throw "refused"'
+        { InModuleScope Strongbox { Show-StrongboxNotification -Text 'x' } } | Should -Throw '*notification could not be shown*'
+    }
+}
