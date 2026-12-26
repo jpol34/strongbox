@@ -1020,6 +1020,7 @@ foreach (`$word in Get-Content -LiteralPath '$path' -Raw | ConvertFrom-Json) {
             . (Join-Path $root 'ui' 'Get-StrongboxPageServer.ps1')
             function Get-HostAddress { param($Name) }
             function Get-PageScheme { param($Port) }
+            function Stop-PageServer { param($Server) }
             $script:mine = [Collections.Generic.List[Diagnostics.Process]]::new()
             $script:trees = [Collections.Generic.List[string]]::new()
 
@@ -1273,6 +1274,56 @@ foreach (`$word in Get-Content -LiteralPath '$path' -Raw | ConvertFrom-Json) {
             $result = Invoke-Here serve status --port $port
             $result.Thrown | Should -BeNullOrEmpty
             $result.Out | Should -BeExactly "The web page is running on https://127.0.0.1:$port (PID $($other.Id))."
+        }
+
+        It 'opens every server it will stop before it stops the first' {
+            $StrongboxCliTest.Order = [Collections.Generic.List[string]]::new()
+            Mock Get-StrongboxPageServer {
+                foreach ($id in 7, 8) {
+                    $process = [pscustomobject]@{ Id = $id }
+                    $process | Add-Member -MemberType ScriptProperty -Name Handle -Value { $global:StrongboxCliTest.Order.Add("open $($this.Id)"); 1 }
+                    [pscustomobject]@{ Process = $process; Port = 4700 + $id }
+                }
+            }
+            Mock Get-NetTCPConnection { }
+            Mock Stop-PageServer { $global:StrongboxCliTest.Order.Add("stop $($Server.Process.Id)") }
+            (Invoke-Here serve stop).Thrown | Should -BeNullOrEmpty
+            $StrongboxCliTest.Order | Should -Be 'open 7', 'open 8', 'stop 7', 'stop 8'
+        }
+
+        It 'stops the others when one has ended by itself' {
+            $gone, $other = (Start-Other '$null = 1'), (Start-Other '$null = 1')
+            # Made from the id, as the list of servers has them, so neither has an open handle yet.
+            $StrongboxCliTest.Servers = foreach ($process in $gone, $other) { [pscustomobject]@{ Process = [Diagnostics.Process]::GetProcessById($process.Id); Port = 4711 } }
+            $gone.Kill()
+            $gone.WaitForExit(10000) | Should -BeTrue
+            Mock Get-StrongboxPageServer { $global:StrongboxCliTest.Servers }
+            Mock Get-NetTCPConnection { }
+            Mock Stop-PageServer { if (-not $Server.Process.HasExited) { $Server.Process.Kill() } }
+            (Invoke-Here serve stop --port 4711).Thrown | Should -BeNullOrEmpty
+            $other.WaitForExit(10000) | Should -BeTrue
+        }
+
+        It 'deletes the output files of killed starts, once they are a day old' {
+            $temp = New-Folder
+            $before = @{}
+            foreach ($name in 'TMP', 'TEMP') { $before[$name] = [Environment]::GetEnvironmentVariable($name) }
+            foreach ($file in @{ Name = 'strongbox-serve-old.log'; Hours = 25 }, @{ Name = 'strongbox-serve-new.log'; Hours = 23 }, @{ Name = 'other-old.log'; Hours = 25 }) {
+                $path = Join-Path $temp $file.Name
+                [IO.File]::WriteAllText($path, 'made-up')
+                [IO.File]::SetLastWriteTimeUtc($path, [datetime]::UtcNow.AddHours(-$file.Hours))
+            }
+            Mock Get-StrongboxPageServer { [pscustomobject]@{ Process = [pscustomobject]@{ Id = 7 }; Port = 4711 } }
+            Mock Get-NetTCPConnection { }
+            Mock Get-HostAddress { }
+            Mock Get-PageScheme { 'http' }
+            $env:TMP = $env:TEMP = $temp
+            try {
+                (Invoke-Here serve status --port 4711).Thrown | Should -BeNullOrEmpty
+                @(Get-ChildItem -LiteralPath $temp) | Should -HaveCount 3
+                (Invoke-Here serve start --port 4711).Thrown | Should -BeNullOrEmpty
+            } finally { foreach ($name in $before.Keys) { [Environment]::SetEnvironmentVariable($name, $before[$name]) } }
+            @(Get-ChildItem -LiteralPath $temp).Name | Sort-Object | Should -Be 'other-old.log', 'strongbox-serve-new.log'
         }
 
         It 'says so when a page server does not answer' {

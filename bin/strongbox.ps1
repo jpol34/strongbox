@@ -497,6 +497,13 @@ function Write-PageTokenProblem {
     try { $null = & $module { Test-StrongboxPageToken -Header '' } } catch { Write-Line $_.Exception.Message }
 }
 
+function Remove-OldServeLog {
+    # A start that was killed leaves its file behind.
+    foreach ($file in [IO.Directory]::GetFiles([IO.Path]::GetTempPath(), 'strongbox-serve-*.log')) {
+        try { if ([IO.File]::GetLastWriteTimeUtc($file) -lt [datetime]::UtcNow.AddDays(-1)) { [IO.File]::Delete($file) } } catch { }
+    }
+}
+
 function Start-PageServer {
     # Returns the page server that runs on one of the ports afterwards, and throws when there is none.
     param([int[]] $Ports, [string] $PortOption)
@@ -585,12 +592,16 @@ function Invoke-Serve {
     $servers = @(Get-StrongboxPageServer -Port $ports)
     switch ($action) {
         'start' {
+            Remove-OldServeLog
             $state = $servers ? 'is already running' : 'is running'
             if (-not $servers) { $servers = @(Start-PageServer -Ports $ports -PortOption $portOption) }
             foreach ($server in $servers) { Show-PageServer $server $state }
             Write-PageTokenProblem
         }
         'stop' {
+            # An open handle keeps Windows from giving a server's id to another program, should the server end by itself
+            # while the ones before it are stopped.
+            foreach ($server in $servers) { try { $null = $server.Process.Handle } catch { if (-not $server.Process.HasExited) { throw } } }
             foreach ($server in $servers) {
                 Stop-PageServer $server
                 "The web page on port $($server.Port) was stopped (PID $($server.Process.Id))."

@@ -1,84 +1,92 @@
 #Requires -Version 7.0
 <#
 .SYNOPSIS
-    Undoes exactly what Install-StrongboxPrerequisites.ps1 / Install-StrongboxModule.ps1 /
-    Register-StrongboxVault.ps1 did. Idempotent - safe to re-run.
+    Takes away what Install-Strongbox.ps1 installed, for the version this script comes with. Can be run again.
 .DESCRIPTION
-    Removes:
-      - Any running Strongbox UI server (port 80/443, loopback only)
-      - The installed module copy under Documents\PowerShell\Modules\Strongbox
-      - The 'Strongbox' entry this install added to the User PSModulePath
-      - The 'Strongbox' SecretVault *registration* (Unregister-SecretVault)
-      - The 'strongbox' CLI function block added to $PROFILE
+    Stops the web page, and removes the daily task, the PATH entry, the command in the PowerShell profile and the installed
+    copy.
 
-    Deliberately does NOT touch:
-      - Any actual secret value. SecretStore has one physical store per Windows user shared by
-        every vault name registered against it - unregistering 'Strongbox' only removes that
-        name/alias. Every secret is still there under the same underlying store, untouched, and
-        re-running the install script re-registers the same name against the same data.
-      - The Microsoft.PowerShell.SecretManagement / SecretStore / Pode PowerShell modules
-        themselves - other tools/scripts on this machine may depend on them.
-      - The HTTPS certificate trust (Cert:\CurrentUser\Root) or the strongbox.local hosts-file
-        entry - both are machine-trust changes that shouldn't move as a side effect of uninstalling
-        a module; remove them yourself if wanted (Cert:\CurrentUser\Root, and the hosts file line).
-      - This repo directory itself, or manifest.json - that's your data, not installed state.
+    What stays: every secret and backup in the home folder, other versions of Strongbox, every vault registration, age,
+    Pode, the folder in the user's PSModulePath, the web page's certificate and its line in the hosts file.
+.PARAMETER Port
+    The ports on which a web page server is stopped.
+.PARAMETER EnvironmentKey
+    The registry key below HKEY_CURRENT_USER that holds the user's environment variables.
 #>
+param(
+    [ValidateNotNullOrEmpty()][string] $ModulesPath = (Join-Path $HOME 'Documents\PowerShell\Modules'),
+    [ValidateNotNullOrEmpty()][string] $ProfilePath = $PROFILE,
+    [ValidateNotNullOrEmpty()][string] $EnvironmentKey = 'Environment',
+    [ValidateNotNullOrEmpty()][string] $TaskName = 'Strongbox daily backup',
+    [ValidateNotNullOrEmpty()][ValidateRange(1, 65535)][int[]] $Port = @(443, 80)
+)
 $ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $false
 
-. (Join-Path $PSScriptRoot 'Get-StrongboxListeningProcess.ps1')
-. (Join-Path $PSScriptRoot 'Get-StrongboxModulePath.ps1')
+function Remove-UserFolder {
+    param([string] $Name, [string] $Folder)
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($EnvironmentKey, $true)
+    if (-not $key) { return }
+    try {
+        if ($key.GetValueNames() -notcontains $Name) { return }
+        $entries = ([string]$key.GetValue($Name, '', 'DoNotExpandEnvironmentNames')).Split(';')
+        $kept = @($entries | Where-Object { [Environment]::ExpandEnvironmentVariables($_).Trim().Trim('"').TrimEnd('\') -ne $Folder })
+        if ($kept.Count -eq $entries.Count) { return }
+        $key.SetValue($Name, ($kept -join ';'), $key.GetValueKind($Name))
+    } finally { $key.Dispose() }
+    # Tells running programs that the user's variables have changed. There is no variable of this name.
+    if ($EnvironmentKey -eq 'Environment') { [Environment]::SetEnvironmentVariable('STRONGBOX_INSTALLED', $null, 'User') }
+    Write-Host "Removed $Folder from the user's $Name."
+}
 
-foreach ($port in 80, 443) {
-    $proc = Get-StrongboxListeningProcess -Port $port
-    if ($proc -and $proc.ProcessName -eq 'pwsh') {
-        Write-Host "Stopping Strongbox UI server on port $port (PID $($proc.Id))..." -ForegroundColor Yellow
-        Stop-Process -Id $proc.Id -Force
+function Remove-ProfileBlock {
+    # Only a block that calls the copy that goes. The block of another version stays.
+    param([string] $CliPath)
+    if (-not [IO.File]::Exists($ProfilePath)) { return }
+    # One character for each byte, so that text in any encoding goes back as it was. UTF-16 is known by its mark.
+    $bytes = [IO.File]::ReadAllBytes($ProfilePath)
+    $mark = $bytes.Count -ge 2 ? ($bytes[0] * 256 + $bytes[1]) : 0
+    $encoding = $mark -eq 0xFFFE ? [Text.Encoding]::Unicode : ($mark -eq 0xFEFF ? [Text.Encoding]::BigEndianUnicode : [Text.Encoding]::Latin1)
+    $text = $encoding.GetString($bytes)
+    $path = "'$([Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($CliPath))'"
+    if ($encoding -eq [Text.Encoding]::Latin1) { $path = [Text.Encoding]::Latin1.GetString([Text.Encoding]::UTF8.GetBytes($path)) }
+
+    # With the empty line that the install puts before a block.
+    $start, $end = '# >>> Strongbox CLI >>>', '# <<< Strongbox CLI <<<' | ForEach-Object { [regex]::Escape($_) }
+    $found = [regex]::Matches($text, "(?s)(?:(?<=\n)\r?\n)?$start(?:(?!$start).)*?$end(?:\r?\n)?")
+    $rest = $text
+    for ($i = $found.Count - 1; $i -ge 0; $i--) {
+        if ($found[$i].Value.Contains($path, [StringComparison]::OrdinalIgnoreCase)) { $rest = $rest.Remove($found[$i].Index, $found[$i].Length) }
+    }
+    if ($rest -cne $text) {
+        [IO.File]::WriteAllBytes($ProfilePath, $encoding.GetBytes($rest))
+        Write-Host "Removed the command 'strongbox' from $ProfilePath."
+    }
+    if ($rest.Contains($path, [StringComparison]::OrdinalIgnoreCase)) {
+        Write-Host "The profile '$ProfilePath' still names the removed copy, outside a whole Strongbox block. Delete that line by hand." -ForegroundColor Yellow
     }
 }
 
-$vaultName = 'Strongbox'
-if (Get-SecretVault -Name $vaultName -ErrorAction SilentlyContinue) {
-    Write-Host "Unregistering vault '$vaultName' (secret values are untouched)..." -ForegroundColor Yellow
-    Unregister-SecretVault -Name $vaultName
-    Write-Host "Unregistered." -ForegroundColor Green
-} else {
-    Write-Host "Vault '$vaultName' is not registered." -ForegroundColor Cyan
+$ModulesPath, $ProfilePath = $ModulesPath, $ProfilePath | ForEach-Object { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($_) }
+$version = (Import-PowerShellDataFile -LiteralPath (Join-Path $PSScriptRoot 'Strongbox\Strongbox.psd1')).ModuleVersion
+$parent = Join-Path $ModulesPath 'Strongbox'
+$folder = Join-Path $parent $version
+
+foreach ($each in $Port) {
+    & (Join-Path $PSHOME 'pwsh.exe') -NoProfile -File (Join-Path $PSScriptRoot 'bin\strongbox.ps1') serve stop --port $each | Out-Host
+    if ($LASTEXITCODE) { throw "Nothing was removed: the web page on port $each could not be stopped." }
 }
 
-$modulePath = Get-StrongboxModulePath
-$moduleRoot = Join-Path $modulePath 'Strongbox'
-if (Test-Path -LiteralPath $moduleRoot) {
-    Remove-Item -LiteralPath $moduleRoot -Recurse -Force
-    Write-Host "Removed installed module copy at $moduleRoot." -ForegroundColor Green
-} else {
-    Write-Host "No installed module copy found at $moduleRoot." -ForegroundColor Cyan
+if (Get-ScheduledTask -TaskPath '\' -TaskName $TaskName -ErrorAction SilentlyContinue) {
+    Unregister-ScheduledTask -TaskPath '\' -TaskName $TaskName -Confirm:$false -ErrorAction Stop
+    Write-Host "Removed the daily task '$TaskName'."
 }
-
-if ($IsWindows) {
-    $currentPSModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'User')
-    if ($currentPSModulePath -like "*$modulePath*") {
-        $segments = $currentPSModulePath -split ';' | Where-Object { $_ -ne $modulePath }
-        [Environment]::SetEnvironmentVariable('PSModulePath', ($segments -join ';'), 'User')
-        Write-Host "Removed $modulePath from the User PSModulePath." -ForegroundColor Green
-    } else {
-        Write-Host "User PSModulePath doesn't include $modulePath." -ForegroundColor Cyan
-    }
+Remove-UserFolder 'Path' (Join-Path $folder 'bin')
+Remove-ProfileBlock (Join-Path $folder 'bin\strongbox.ps1')
+if ([IO.Directory]::Exists($folder)) {
+    # Of a link, this deletes the link and not what it leads to.
+    [IO.Directory]::Delete($folder, $true)
+    Write-Host "Removed $folder."
 }
-
-if (Test-Path -LiteralPath $PROFILE) {
-    $profileContent = Get-Content -LiteralPath $PROFILE -Raw
-    $pattern = '(?s)\r?\n?# >>> Strongbox CLI >>>.*?# <<< Strongbox CLI <<<\r?\n?'
-    if ($profileContent -match $pattern) {
-        Set-Content -LiteralPath $PROFILE -Value ([regex]::Replace($profileContent, $pattern, '')) -NoNewline
-        Write-Host "Removed the 'strongbox' CLI function from $PROFILE." -ForegroundColor Green
-    } else {
-        Write-Host "No 'strongbox' CLI entry found in $PROFILE." -ForegroundColor Cyan
-    }
-}
-
-Write-Host ""
-$hostsPath = if ($IsWindows) { "$env:WINDIR\System32\drivers\etc\hosts" } else { '/etc/hosts' }
-$certTrustHint = if ($IsWindows) { 'the cert from Cert:\CurrentUser\Root' } else { 'the cert from /usr/local/share/ca-certificates/ and re-run update-ca-certificates' }
-Write-Host "Done. Every secret value is untouched - only the module/registration were removed." -ForegroundColor Green
-Write-Host "To also remove HTTPS trust: delete $certTrustHint and the" -ForegroundColor DarkGray
-Write-Host "strongbox.local line from $hostsPath (manual, not done here)." -ForegroundColor DarkGray
+if ([IO.Directory]::Exists($parent) -and -not [IO.Directory]::GetFileSystemEntries($parent).Count) { [IO.Directory]::Delete($parent) }
+Write-Host 'Done. Every secret and backup is still in the home folder.'
