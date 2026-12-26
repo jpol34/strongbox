@@ -118,7 +118,7 @@ function New-StrongboxUnusableSent {
     # The file name is all there is to go by, so both names come back in lower case.
     param([Parameter(Mandatory)][string] $Path, [switch] $Damaged, [switch] $Blocked)
     $project, $target = [IO.Path]::GetFileNameWithoutExtension($Path).Substring(2).Split('=', 2) | ForEach-Object { [Uri]::UnescapeDataString($_) }
-    [pscustomobject]@{ Project = $project; Target = $target; Entries = @(); Unknown = $null; Damaged = [bool]$Damaged; Blocked = [bool]$Blocked }
+    [pscustomobject]@{ Project = $project; Target = $target; Entries = @(); Unknown = $null; Damaged = [bool]$Damaged; Blocked = [bool]$Blocked; Path = $Path }
 }
 
 function Get-StrongboxSentRecord {
@@ -126,9 +126,11 @@ function Get-StrongboxSentRecord {
     .SYNOPSIS
         Returns every sent record as stored: Project, Target, Entries (Name, Place, ValueId, State, Time), Unknown, Damaged and Blocked.
     .DESCRIPTION
-        Damaged marks a file that does not parse, Blocked one that cannot be opened. Both have no entries.
+        Damaged marks a file that does not parse, Blocked one that cannot be opened. Both have no entries, and have Path,
+        the file itself: one that a person named can lack a Target, or seem to belong to the target of another file.
         Unknown is null, or stands for sends that a damaged file took with it: any secret sent between Since and Until, to
-        any place but the ones in Settled (Place, Time), which a finished send replaced whole at that time.
+        any place but the ones in Settled (Place, Time), which a finished send replaced whole at that time. Sends that
+        the damaged file had learned from another backup may be older than Since.
     #>
     param([string] $StoreHome = (Get-StrongboxHome))
     $ErrorActionPreference = 'Stop'
@@ -213,11 +215,21 @@ function Merge-StrongboxSentEntry {
         An entry of the backup is left out only when this home says that the same secret was sent to the same place later.
         One that both have takes the later time, because that comparison relies on it. When the backup's is the later
         and says may-hold, so does the result.
+        A sent entry of this home becomes may-hold when a send that only the backup knows of may have replaced it. That is
+        so when the backup says may-hold for the same send, when it has a later entry at that place and does not list this
+        one as sent, and when it has unknown sends, the last of them at -UnknownUntil, no earlier than this entry.
     #>
-    param([Parameter(Mandatory)][AllowEmptyCollection()][object[]] $Mine, [Parameter(Mandatory)][AllowEmptyCollection()][object[]] $Theirs)
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]] $Mine,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]] $Theirs,
+        [AllowNull()][object] $UnknownUntil
+    )
     $entries = [Collections.Generic.List[object]]::new()
     $byKey = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
     $sentAt = [Collections.Generic.Dictionary[string, datetime]]::new([StringComparer]::Ordinal)
+    # Of the backup: the last time at each place, and the entries it lists as sent.
+    $lastAt = [Collections.Generic.Dictionary[string, datetime]]::new([StringComparer]::Ordinal)
+    $confirmed = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     foreach ($entry in $Mine) {
         $entry = $entry.PSObject.Copy()
         $entries.Add($entry)
@@ -227,9 +239,12 @@ function Merge-StrongboxSentEntry {
     }
     foreach ($entry in $Theirs) {
         $spot = "$($entry.Name.ToLowerInvariant())`n$($entry.Place)"
-        $same = $byKey["$spot`n$($entry.ValueId)"]
+        $key = "$spot`n$($entry.ValueId)"
+        if (-not $lastAt.ContainsKey($entry.Place) -or $entry.Time -gt $lastAt[$entry.Place]) { $lastAt[$entry.Place] = $entry.Time }
+        if ($entry.State -eq 'sent') { $null = $confirmed.Add($key) }
+        $same = $byKey[$key]
         if ($same) {
-            if ($entry.Time -gt $same.Time) {
+            if ($entry.Time -ge $same.Time) {
                 $same.Time = $entry.Time
                 if ($entry.State -eq 'may-hold') { $same.State = 'may-hold' }
             }
@@ -239,6 +254,11 @@ function Merge-StrongboxSentEntry {
         $entry = $entry.PSObject.Copy()
         $entry.State = 'may-hold'
         $entries.Add($entry)
+    }
+    foreach ($key in $byKey.Keys) {
+        $entry = $byKey[$key]
+        $isReplaced = -not $confirmed.Contains($key) -and $lastAt.ContainsKey($entry.Place) -and $lastAt[$entry.Place] -gt $entry.Time
+        if ($isReplaced -or ($UnknownUntil -and $UnknownUntil -ge $entry.Time)) { $entry.State = 'may-hold' }
     }
     $entries
 }
@@ -274,13 +294,14 @@ function Restore-StrongboxSent {
     .DESCRIPTION
         -Current is what Get-StrongboxSentRecord returned for the target under that lock, or null. Without one, the
         backup's record is written as it is. A healthy one is merged with it, and written only when that changes it.
-        A damaged one is set aside as .damaged. It may have known of sends that the backup, made at -Made, does not, so
-        the backup's entries then say may-hold, and the record says that later sends are unknown.
+        A damaged one is set aside as .damaged. It may have known of sends that the backup does not, so the backup's
+        entries then say may-hold, and the record says that sends after -KnownUntil, where the backup's knowledge ends,
+        are unknown.
     #>
     param(
         [Parameter(Mandatory)][object] $Sent,
         [Parameter(Mandatory)][AllowNull()][object] $Current,
-        [Parameter(Mandatory)][datetime] $Made,
+        [Parameter(Mandatory)][datetime] $KnownUntil,
         [Parameter(Mandatory)][string] $StoreHome
     )
     $ErrorActionPreference = 'Stop'
@@ -289,14 +310,13 @@ function Restore-StrongboxSent {
     if ($Current.Damaged) {
         Write-StrongboxFile -Path "$path.damaged" -Bytes (Read-StrongboxFile -Path $path)
         foreach ($entry in $new.Entries) { $entry.State = 'may-hold' }
-        $since = $Sent.Unknown -and $Sent.Unknown.Since -lt $Made ? $Sent.Unknown.Since : $Made
-        $new.Unknown = [pscustomobject]@{ Since = $since; Until = [datetime]::UtcNow; Settled = @() }
+        $new.Unknown = [pscustomobject]@{ Since = $KnownUntil; Until = [datetime]::UtcNow; Settled = @() }
     } elseif ($Current) {
         $old = @{ Project = $Current.Project; Target = $Current.Target; Entries = $Current.Entries; Unknown = $Current.Unknown }
         $new = @{
             Project = $Current.Project
             Target  = $Current.Target
-            Entries = @(Merge-StrongboxSentEntry -Mine $Current.Entries -Theirs $Sent.Entries)
+            Entries = @(Merge-StrongboxSentEntry -Mine $Current.Entries -Theirs $Sent.Entries -UnknownUntil $Sent.Unknown.Until)
             Unknown = Merge-StrongboxSentUnknown -Mine $Current.Unknown -Theirs $Sent.Unknown
         }
         $before, $after = foreach ($item in $old, $new) { ConvertTo-StrongboxSentItem @item | ConvertTo-Json -Depth 6 }

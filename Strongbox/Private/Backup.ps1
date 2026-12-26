@@ -41,9 +41,9 @@ function Get-StrongboxRecipient {
 
 function Get-StrongboxSentLabel {
     # A damaged one comes with its file, because only moving that away helps when no backup has it.
-    param([Parameter(Mandatory)][object] $Sent, [Parameter(Mandatory)][string] $StoreHome)
+    param([Parameter(Mandatory)][object] $Sent)
     $label = "what target '$($Sent.Target)' of '$($Sent.Project)' holds"
-    if ($Sent.Damaged) { "$label (damaged, in '$(Get-StrongboxSentPath -Project $Sent.Project -Target $Sent.Target -StoreHome $StoreHome)')" }
+    if ($Sent.Damaged) { "$label (damaged, in '$($Sent.Path)')" }
     elseif ($Sent.Blocked) { "$label (cannot be opened)" }
     else { $label }
 }
@@ -73,7 +73,7 @@ function Get-StrongboxBackupPayload {
             if ($record.Damaged) { "secret '$($record.Name)' (damaged)" }
             if ($record.Blocked) { "secret '$($record.Name)' (cannot be opened)" }
         }
-        foreach ($item in $sent) { if ($item.Damaged -or $item.Blocked) { Get-StrongboxSentLabel -Sent $item -StoreHome $storeHome } }
+        foreach ($item in $sent) { if ($item.Damaged -or $item.Blocked) { Get-StrongboxSentLabel -Sent $item } }
     )
     if ($unusable) {
         $advice = @(
@@ -243,6 +243,8 @@ function Restore-StrongboxBackup {
     #>
     param([Parameter(Mandatory)][object] $Backup, [Parameter(Mandatory)][string] $StoreHome, [switch] $Force)
     $ErrorActionPreference = 'Stop'
+    # The form in which sent records give their paths.
+    $StoreHome = [IO.Path]::GetFullPath($StoreHome)
     $store = [IO.Path]::Combine($StoreHome, 'store')
     $staging = [IO.Path]::Combine($StoreHome, '.strongbox-restoring')
     $done = 0
@@ -254,12 +256,12 @@ function Restore-StrongboxBackup {
         if (-not $isNew) { foreach ($record in Get-StrongboxRecord -StoreHome $StoreHome) { $there[$record.Name.ToLowerInvariant()] = $record } }
         $sentThere = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
         foreach ($item in Get-StrongboxSentRecord -StoreHome $StoreHome) {
-            $sentThere[(Get-StrongboxSentPath -Project $item.Project -Target $item.Target -StoreHome $StoreHome)] = $item
+            $sentThere[($item.Path ?? (Get-StrongboxSentPath -Project $item.Project -Target $item.Target -StoreHome $StoreHome))] = $item
         }
 
         $blocked = @(
             foreach ($record in $there.Values) { if ($record.Blocked) { "secret '$($record.Name)'" } }
-            foreach ($item in $sentThere.Values) { if ($item.Blocked) { Get-StrongboxSentLabel -Sent $item -StoreHome $StoreHome } }
+            foreach ($item in $sentThere.Values) { if ($item.Blocked) { Get-StrongboxSentLabel -Sent $item } }
         )
         if ($blocked) {
             throw (New-StrongboxError -Id 'StrongboxRecordBlocked' -Category ResourceBusy -Message "Nothing was restored: these records cannot be opened, perhaps because another program is using them: $($blocked -join ', '). Try again once that program has closed them.")
@@ -279,7 +281,7 @@ function Restore-StrongboxBackup {
         $stillDamaged = @(foreach ($key in $there.Keys) { if ($there[$key].Damaged -and -not $inBackup.Contains($key)) { "'$key'" } })
         $sentInBackup = @($Backup.Sent | ForEach-Object { Get-StrongboxSentPath -Project $_.Project -Target $_.Target -StoreHome $StoreHome })
         $sentStillDamaged = @(foreach ($path in $sentThere.Keys) {
-                if ($sentThere[$path].Damaged -and $path -notin $sentInBackup) { Get-StrongboxSentLabel -Sent $sentThere[$path] -StoreHome $StoreHome }
+                if ($sentThere[$path].Damaged -and $path -notin $sentInBackup) { Get-StrongboxSentLabel -Sent $sentThere[$path] }
             })
 
         # Left by an import that was killed. The lock shows that none is running.
@@ -302,9 +304,10 @@ function Restore-StrongboxBackup {
         }
         foreach ($item in $Backup.Sent) {
             $current = $sentThere[(Get-StrongboxSentPath -Project $item.Project -Target $item.Target -StoreHome $StoreHome)]
-            Restore-StrongboxSent -Sent $item -Current $current -Made $Backup.Made -StoreHome $StoreHome
+            $knownUntil = $item.Unknown -and $item.Unknown.Since -lt $Backup.Made ? $item.Unknown.Since : $Backup.Made
+            Restore-StrongboxSent -Sent $item -Current $current -KnownUntil $knownUntil -StoreHome $StoreHome
             if ($current.Damaged) {
-                Write-Host "The record of what target '$($item.Target)' of '$($item.Project)' holds was damaged. What this backup has of it is back as 'may hold'. Secrets sent to it after $($Backup.Made.ToString('u')) are not known, so it is listed as one that may hold any secret."
+                Write-Host "The record of what target '$($item.Target)' of '$($item.Project)' holds was damaged. What this backup has of it is back as 'may hold'. Secrets sent to it after $($knownUntil.ToString('u')) are not known, and unknown sends that were learned from other backups may be older, so it is listed as one that may hold any secret."
             }
         }
         if ($isNew) { Move-StrongboxStore -Source ([IO.Path]::Combine($staging, 'store')) -Destination $store }
