@@ -3,14 +3,6 @@ name: Rehearse cutover
 on:
   push:
     branches: [redesign, ws/SB-T4.6]
-    paths:
-      - 'Tests/rehearsal/**'
-      - '.github/workflows/rehearse-cutover.yml'
-      - 'Install-Strongbox.ps1'
-      - 'Uninstall-Strongbox.ps1'
-      - 'tools/**'
-      - 'Strongbox/**'
-      - 'bin/**'
   workflow_dispatch:
 
 permissions:

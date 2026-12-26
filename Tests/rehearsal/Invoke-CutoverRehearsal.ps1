@@ -154,13 +154,15 @@ ConvertTo-Json -Depth 4 @{ rows = @($found); command = $command; versions = $ver
     Write-Host "Module versions loaded: $($run.Result.versions -join ', ')"
     Assert $run.Result.command.Contains($CommandPath, [StringComparison]::OrdinalIgnoreCase) "The command 'strongbox' does not run $CommandPath."
     Assert (($run.Result.versions -join ',') -eq $Version) "The shell loaded Strongbox $($run.Result.versions -join ', '), not $Version."
-    $wrong = @(foreach ($row in $run.Result.rows) {
+    $read = @($run.Result.rows)
+    Assert ($read.Count -eq $Expected.Count) "$($read.Count) secrets were read, not $($Expected.Count)."
+    $wrong = @(foreach ($row in $read) {
             if (-not [string]::Equals($row.value, $Expected[$row.key], 'Ordinal')) {
                 "$($row.key): read '$($row.value)', expected '$($Expected[$row.key])'. $($row.problem)"
             }
         })
     Assert (-not $wrong) ($wrong -join "`n")
-    Write-Host "$($Expected.Count) secrets read with the expected value: $(@($Expected.Keys) -join ', ')"
+    Write-Host "$($read.Count) secrets read with the expected value: $(@($Expected.Keys) -join ', ')"
 }
 
 function Assert-RotationDays {
@@ -229,9 +231,13 @@ $expected = [ordered]@{
     "personal.RehearsalScoped::$slug"    = 'made-up-scoped-1'
 }
 
+if ([IO.File]::Exists($storeFile)) {
+    [Console]::Error.WriteLine('Refused: there is a SecretStore file already, so this is not a fresh machine. Nothing was changed.')
+    exit 1
+}
+
 try {
     Start-Step 'Set up: SecretStore without a password, and 1.0.0 from the tag'
-    Assert (-not [IO.File]::Exists($storeFile)) "There is a SecretStore file already, so this is not a fresh machine. Nothing was changed."
     Write-Host "Documents: $documents"
     Assert ($documents -eq (Join-Path $HOME 'Documents')) "Windows' Documents folder is not the one 1.0.0 installs into."
     $null = New-Item -ItemType Directory -Force -Path $work, $plain, $project, (Join-Path $documents 'PowerShell')
@@ -324,7 +330,8 @@ Wait-Signal 'stop'
     $hash = Get-StoreHash
     [IO.File]::WriteAllText((Join-Path $signals 'go'), '')
     Wait-ForFile (Join-Path $signals 'done') 120 $oldShell
-    $rows = Get-Content -LiteralPath (Join-Path $signals 'done') -Raw | ConvertFrom-Json
+    $rows = @(Get-Content -LiteralPath (Join-Path $signals 'done') -Raw | ConvertFrom-Json)
+    Assert ($rows.Count -eq 3) "The open shell answered for $($rows.Count) commands, not 3."
     foreach ($row in $rows) {
         Write-Host "In the open shell, $($row.command) printed: $($row.said -join ' | ')"
         Write-Host "In the open shell, $($row.command) showed $(@($row.errors).Count) errors: $($row.errors -join ' | ')"
@@ -367,6 +374,22 @@ exit $LASTEXITCODE
     Assert ((Get-StoreHash) -eq $hash) 'storefile changed.'
     Assert-Reads $expected '1.0.0' (Join-Path $main 'bin\strongbox.ps1')
     Assert (-not $faults) ($faults -join '; ')
+    Complete-Step
+
+    Start-Step 'Stopping at step 1: -Unfreeze lets 1.0.0 write again, and a new freeze and move take the change along'
+    $null = Invoke-Tool '-Unfreeze after a restart' '-Unfreeze -WindowsStarted (Get-Date)'
+    Assert (-not (Test-ReadOnly) -and -not [IO.File]::Exists($freezeNote)) 'The old vault is still frozen.'
+    $expected['tools.RehearsalPlain'] = 'made-up-plain-2'
+    Invoke-Strongbox 'set', 'tools.RehearsalPlain', 'made-up-plain-2', '--owner', 'tools'
+    Assert-Reads $expected '1.0.0' (Join-Path $main 'bin\strongbox.ps1')
+    $null = Invoke-Tool 'Freeze again' '-Freeze'
+    $run = Invoke-Tool 'CompareOnly after the second freeze' '-CompareOnly' 1
+    Assert ($run.Text -match 'Value differs: tools\.RehearsalPlain' -and $run.Text -match 'Mismatches: 1\.') 'The comparison did not name just the changed secret.'
+    Stop-Started
+    [IO.Directory]::Delete((Join-Path $storeHome 'store'), $true)
+    $null = Invoke-Tool 'Move once more' '-ManifestPath $in.manifest'
+    $run = Invoke-Tool 'CompareOnly in a new process' '-CompareOnly'
+    Assert ($run.Text -match 'Mismatches: 0\.') 'The last move does not match the old vault.'
     Complete-Step
 
     Start-Step 'T6.3 step 2: install 2.0.0 and compare'
