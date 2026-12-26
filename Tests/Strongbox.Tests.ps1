@@ -17,7 +17,7 @@ Describe 'Module and CLI surface' {
             'Export-StrongboxBackup', 'Get-StrongboxSecret', 'Get-StrongboxSecretHeaders', 'Get-StrongboxSecretList', 'Get-StrongboxSentList',
             'Import-StrongboxBackup', 'Import-StrongboxSecretEnv',
             'Invoke-StrongboxBackup', 'Invoke-StrongboxRun',
-            'New-StrongboxPassword', 'New-StrongboxRecoveryKey',
+            'New-StrongboxPageToken', 'New-StrongboxPassword', 'New-StrongboxRecoveryKey',
             'Protect-StrongboxText',
             'Receive-StrongboxBackup',
             'Remove-StrongboxSecret',

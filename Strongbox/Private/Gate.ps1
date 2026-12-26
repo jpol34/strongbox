@@ -15,11 +15,10 @@ function Open-StrongboxReadLog {
     [IO.FileSystemAclExtensions]::Create([IO.FileInfo]::new($Path), 'OpenOrCreate', $rights, 'ReadWrite', 1, 'None', $null)
 }
 
-function Add-StrongboxRead {
-    # Appends one line to reads.log, or throws. A null name stands for a whole run.
-    param([Parameter(Mandatory)][AllowNull()] $Name, [Parameter(Mandatory)][string] $Use)
-    $path = [IO.Path]::Combine((Get-StrongboxHome), 'reads.log')
-    $stream = Invoke-StrongboxFileAction { Open-StrongboxReadLog -Path $path }
+function Add-StrongboxLogLine {
+    # Appends one line of JSON to a log, or throws.
+    param([Parameter(Mandatory)][string] $Path, [Parameter(Mandatory)][Collections.IDictionary] $Entry)
+    $stream = Invoke-StrongboxFileAction { Open-StrongboxReadLog -Path $Path }
     try {
         $end = $stream.Length
         $lead = ''
@@ -28,16 +27,21 @@ function Add-StrongboxRead {
             $stream.Position = $end - 1
             if ($stream.ReadByte() -ne 10) { $lead = "`n" }
         }
-        $line = [ordered]@{
+        $bytes = $script:StrongboxUtf8.GetBytes("$lead$($Entry | ConvertTo-Json -Compress)`n")
+        $stream.Write($bytes, 0, $bytes.Length)
+    } finally { $stream.Dispose() }
+}
+
+function Add-StrongboxRead {
+    # Appends one line to reads.log, or throws. A null name stands for a whole run.
+    param([Parameter(Mandatory)][AllowNull()] $Name, [Parameter(Mandatory)][string] $Use)
+    Add-StrongboxLogLine -Path ([IO.Path]::Combine((Get-StrongboxHome), 'reads.log')) -Entry ([ordered]@{
             time    = [datetime]::UtcNow.ToString('o', [cultureinfo]::InvariantCulture)
             name    = $Name
             use     = $Use
             process = "$([Diagnostics.Process]::GetCurrentProcess().ProcessName) ($PID)"
             folder  = $ExecutionContext.SessionState.Path.CurrentFileSystemLocation.ProviderPath
-        } | ConvertTo-Json -Compress
-        $bytes = $script:StrongboxUtf8.GetBytes("$lead$line`n")
-        $stream.Write($bytes, 0, $bytes.Length)
-    } finally { $stream.Dispose() }
+        })
 }
 
 function Read-StrongboxValue {
