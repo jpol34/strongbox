@@ -127,16 +127,21 @@ $page = @{
 $server = {
     $null = Set-PodeState -Name settings -Value $page
 
+    # Pode opens a websocket for whoever asks, before any check here, and keeps each message in memory. This turns that off.
+    # Pode before 2.13 lacks the switch, and refuses a websocket on an HTTP endpoint by itself.
+    $noSockets = @{}
+    if ((Get-Command Add-PodeEndpoint).Parameters.ContainsKey('NoAutoUpgradeWebSockets')) { $noSockets.NoAutoUpgradeWebSockets = $true }
+
     # Pode gives a route without an endpoint name to every endpoint, so the page's routes name theirs. None is then served
     # by the redirect.
     if ($page.Protocol -eq 'Https') {
-        Add-PodeEndpoint -Address 127.0.0.1 -Port $page.Port -Protocol Https -Name main -CertificateThumbprint $page.Thumbprint -CertificateStoreName My -CertificateStoreLocation CurrentUser
+        Add-PodeEndpoint -Address 127.0.0.1 -Port $page.Port -Protocol Https -Name main -CertificateThumbprint $page.Thumbprint -CertificateStoreName My -CertificateStoreLocation CurrentUser @noSockets
     } else {
-        Add-PodeEndpoint -Address 127.0.0.1 -Port $page.Port -Protocol Http -Name main
+        Add-PodeEndpoint -Address 127.0.0.1 -Port $page.Port -Protocol Http -Name main @noSockets
     }
 
     if ($page.Redirect) {
-        Add-PodeEndpoint -Address 127.0.0.1 -Port 80 -Protocol Http -Name redirect
+        Add-PodeEndpoint -Address 127.0.0.1 -Port 80 -Protocol Http -Name redirect @noSockets
         Add-PodeRoute -Method * -Path * -EndpointName redirect -ScriptBlock {
             $page = Get-PodeState -Name settings
             # The host that was asked for, so that the certificate matches the name in the address bar. Pode's own redirect

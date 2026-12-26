@@ -115,6 +115,38 @@ function Invoke-StrongboxPageAction {
             } finally { $answer.Dispose() }
         } finally { $request.Dispose() }
     }
+    function Get-SocketAnswer {
+        # The head of the answer to a request that asks for a websocket, sent as a stranger's page would, without the token.
+        param($Server, [string] $Path, [string] $Method = 'GET', [string[]] $Ask = @('Upgrade: websocket', 'Connection: Upgrade'))
+        $lines = @("$Method $Path HTTP/1.1", "Host: 127.0.0.1:$($Server.Port)", 'Origin: https://example.invalid', 'Content-Length: 0') + $Ask +
+            @('Sec-WebSocket-Version: 13', 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==', '', '')
+        $connection = [Net.Sockets.TcpClient]::new('127.0.0.1', $Server.Port)
+        try {
+            $stream = $connection.GetStream()
+            $stream.ReadTimeout = 20000
+            $stream.Write([Text.Encoding]::ASCII.GetBytes($lines -join "`r`n"))
+            $reader = [IO.StreamReader]::new($stream)
+            $(while ($line = $reader.ReadLine()) { $line }) -join "`n"
+        } finally { $connection.Dispose() }
+    }
+    function Assert-NoSocket($Server) {
+        # Each gets the answer it would get without asking for a websocket.
+        foreach ($case in @(
+                @{ Path = '/'; Status = 200 }
+                @{ Path = '/app.js'; Status = 200 }
+                @{ Path = '/nothing'; Status = 404 }
+                @{ Path = '/api/page/list'; Status = 405 }
+                @{ Path = '/api/page/reveal'; Method = 'POST'; Status = 403 }
+                @{ Path = '/api/secrets'; Status = 403 }
+                @{ Path = '/api/secrets'; Ask = @(); Status = 403 }
+            )) {
+            $status = $case.Status
+            $case.Remove('Status')
+            $head = Get-SocketAnswer $Server @case
+            $head | Should -Match "\AHTTP/1\.1 $status " -Because "$($case.Method) $($case.Path)"
+            $head | Should -Not -Match 'Sec-WebSocket|X-Pode-Signal'
+        }
+    }
     function Invoke-Page([string] $Action, $Body = @{}) { Send-Request $script:server "/api/page/$Action" -Text ($Body | ConvertTo-Json) }
     function Save([string] $Name, [string] $Value) {
         $env:STRONGBOX_HOME = $script:server.Home
@@ -197,6 +229,8 @@ Describe 'A running page server' {
             $other.Text | Should -Not -Match 'Start-PodeServer'
         }
     }
+
+    It 'opens no websocket for a stranger''s page' { Assert-NoSocket $script:server }
 
     It 'listens on 127.0.0.1 only' {
         $listening = @(Get-NetTCPConnection -State Listen -OwningProcess $script:server.Process.Id)
@@ -372,6 +406,43 @@ Describe 'A running page server' {
     }
 }
 
+Describe 'The endpoints of the page server' {
+    # The HTTPS one and the one on port 80 need a certificate and fixed ports, so the script's own lines run against
+    # stand-ins for Pode's commands.
+    BeforeAll {
+        $tree = [Management.Automation.Language.Parser]::ParseFile($script:script, [ref] $null, [ref] $null)
+        $block = $tree.Find({ param($Node) $Node -is [Management.Automation.Language.AssignmentStatementAst] -and $Node.Left.Extent.Text -eq '$server' }, $true).
+            Find({ param($Node) $Node -is [Management.Automation.Language.ScriptBlockExpressionAst] }, $true).ScriptBlock
+        $statements = $block.EndBlock.Statements.Extent.Text
+        $last = @($statements -match 'Add-PodeEndpoint')[-1]
+        $script:lines = [scriptblock]::Create($statements[0..[array]::IndexOf($statements, $last)] -join "`n")
+        function Set-PodeState { }
+        function Add-PodeRoute { }
+    }
+
+    It 'open no websocket by themselves: <Protocol>' -ForEach @(@{ Protocol = 'Https'; Names = 'main', 'redirect' }, @{ Protocol = 'Http'; Names = , 'main' }) {
+        function Add-PodeEndpoint {
+            param($Address, $Port, $Protocol, $Name, $CertificateThumbprint, $CertificateStoreName, $CertificateStoreLocation, [switch] $NoAutoUpgradeWebSockets)
+            [pscustomobject]@{ Name = $Name; At = $Address; Off = [bool]$NoAutoUpgradeWebSockets }
+        }
+        $page = @{ Protocol = $Protocol; Port = 1; Thumbprint = 'made-up'; Redirect = $Protocol -eq 'Https' }
+        $made = @(& $script:lines)
+        $made.Name | Should -Be $Names
+        $made.At | Select-Object -Unique | Should -Be '127.0.0.1'
+        $made.Off | Select-Object -Unique | Should -BeExactly $true
+    }
+
+    It 'are made by a Pode from before 2.13 too, which has no such switch' {
+        function Add-PodeEndpoint {
+            [CmdletBinding()]
+            param($Address, $Port, $Protocol, $Name, $CertificateThumbprint, $CertificateStoreName, $CertificateStoreLocation)
+            $Name
+        }
+        $page = @{ Protocol = 'Https'; Port = 1; Thumbprint = 'made-up'; Redirect = $true }
+        & $script:lines | Should -Be @('main', 'redirect')
+    }
+}
+
 Describe 'An ordinary stop soon after a copy' {
     It 'ends the server, and the clipboard <Case>' -ForEach @(
         @{ Case = 'is empty'; Later = $null; Left = '' }
@@ -409,6 +480,7 @@ Describe 'A page server that cannot start' {
         [IO.File]::WriteAllText($script:script, $text.Replace("'2.14.1'", "'0.0.1'"))
         try { $script:server = Start-Server } finally { $script:script = $real }
         (Invoke-Page list).Status | Should -Be 200
+        Assert-NoSocket $script:server
         Stop-Server $script:server
         $script:server.Process.ExitCode | Should -Be 0
     }
