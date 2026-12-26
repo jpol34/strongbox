@@ -16,12 +16,13 @@ Describe 'Module and CLI surface' {
         (Get-Command -Module Strongbox -CommandType Function).Name | Sort-Object | Should -Be @(
             'Export-StrongboxBackup', 'Get-StrongboxSecret', 'Get-StrongboxSecretHeaders', 'Get-StrongboxSecretList', 'Get-StrongboxSentList',
             'Import-StrongboxBackup', 'Import-StrongboxSecretEnv',
-            'Invoke-StrongboxRun',
+            'Invoke-StrongboxBackup', 'Invoke-StrongboxRun',
             'New-StrongboxPassword', 'New-StrongboxRecoveryKey',
             'Protect-StrongboxText',
+            'Receive-StrongboxBackup',
             'Remove-StrongboxSecret',
             'Send-StrongboxSecret',
-            'Set-StrongboxNote',
+            'Set-StrongboxBackupHost', 'Set-StrongboxNote',
             'Set-StrongboxSecret', 'Show-StrongboxSecret', 'Test-Strongbox', 'Test-StrongboxSecret')
     }
 

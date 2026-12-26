@@ -468,6 +468,8 @@ Describe 'Reading the keys back' {
     BeforeEach { Use-NewStore }
 
     It 'fails, and so does the next backup, whichever byte of the file is changed' {
+        # Before the keys: a write in a home that has them starts a backup.
+        Save-Secret 'a' 'made-up-a'
         $null = New-Keys
         $good = [IO.File]::ReadAllBytes($script:keys)
         $opened = InModuleScope Strongbox -Parameters @{ G = $good; P = $script:keys } {
@@ -480,7 +482,6 @@ Describe 'Reading the keys back' {
         }
         $opened | Should -BeNullOrEmpty
 
-        Save-Secret 'a' 'made-up-a'
         Assert-Refused (Get-ThrownError { Export-StrongboxBackup }) 'StrongboxKeysDamaged' '-Replace'
         Test-Path -LiteralPath (Join-Path $env:STRONGBOX_HOME 'backups') | Should -BeFalse
         [IO.File]::WriteAllBytes($script:keys, $good)
