@@ -35,14 +35,16 @@
     </div>
   </div>
 
+  <div id="warning" class="notice" role="status" hidden></div>
+
   <section class="card">
     <div class="table-wrap">
       <table class="table">
         <colgroup>
-          <col class="col-name"><col class="col-usedby"><col class="col-purpose"><col class="col-rotated"><col class="col-action">
+          <col class="col-name"><col class="col-sent"><col class="col-purpose"><col class="col-changed"><col class="col-action">
         </colgroup>
         <thead>
-          <tr><th>Name</th><th>Used by</th><th>Purpose</th><th>Last rotated</th><th>Action</th></tr>
+          <tr><th>Name</th><th>Sent to</th><th>Purpose</th><th>Last changed</th><th>Action</th></tr>
         </thead>
         <tbody id="rows"></tbody>
       </table>
@@ -60,10 +62,8 @@
     <input id="modal-value" class="input input-mono" type="password" placeholder="value">
     <label class="settings-label" for="modal-purpose">Purpose</label>
     <input id="modal-purpose" class="input" type="text" placeholder="purpose">
-    <label class="settings-label" for="modal-usedby">Used by</label>
-    <input id="modal-usedby" class="input" type="text" placeholder="used by">
-    <label class="settings-label" for="modal-rotation">Rotation days</label>
-    <input id="modal-rotation" class="input" type="number" placeholder="rotation days">
+    <label class="settings-label" for="modal-owner">Owner</label>
+    <input id="modal-owner" class="input" type="text" placeholder="owner">
     <div class="modal-actions">
       <div class="modal-actions-left">
         <button type="button" id="modal-submit" class="btn btn-primary">Save</button>
@@ -87,13 +87,32 @@
       </button>
     </div>
     <div class="modal-actions">
-      <div class="modal-actions-left"></div>
+      <div class="modal-actions-left"><span id="reveal-status" class="error"></span></div>
       <div class="modal-actions-right">
         <button type="button" id="reveal-close" class="btn btn-ghost">Close</button>
       </div>
     </div>
   </div>
 </dialog>
+
+<template id="row">
+  <tr>
+    <td class="name-cell"></td>
+    <td class="sent-cell"></td>
+    <td></td>
+    <td></td>
+    <td>
+      <div class="row-actions">
+        <button class="btn btn-ghost btn-sm icon-btn reveal" title="Reveal">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+        </button>
+        <button class="btn btn-ghost btn-sm icon-btn edit" title="Edit">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"></path></svg>
+        </button>
+      </div>
+    </td>
+  </tr>
+</template>
 
 <script src="app.js"></script>
 </body>

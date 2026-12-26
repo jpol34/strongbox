@@ -1,10 +1,35 @@
 let secrets = [];
 const REVEAL_TIMEOUT_MS = 15000;
-const CLIPBOARD_CLEAR_MS = 30000;
 const TOKEN_STORAGE_KEY = 'strongbox.token';
+const NOT_RUNNING = "Strongbox's page is not running. Run strongbox serve start.";
+const SEVERAL_LINES = 'Use `strongbox set NAME -` for a value with several lines.';
 
 function token() {
   return document.getElementById('token').value;
+}
+
+// Returns the body of the server's answer. Throws an error with the text to show, and the status if there was an answer.
+async function callServer(action, body = {}) {
+  let res, text;
+  try {
+    res = await fetch(`/api/page/${action}`, {
+      method: 'POST',
+      // Encoded, because fetch itself fails on a header with letters outside Latin-1.
+      headers: { Authorization: `Bearer ${encodeURI(token())}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      cache: 'no-store'
+    });
+    text = await res.text();
+  } catch {
+    throw new Error(NOT_RUNNING);
+  }
+
+  let data = null;
+  try { data = JSON.parse(text); } catch { /* not this server's own answer */ }
+  if (!res.ok || !data) {
+    throw Object.assign(new Error(data?.error || `the server answered with status ${res.status}`), { status: res.status });
+  }
+  return data;
 }
 
 async function load() {
@@ -15,36 +40,59 @@ async function load() {
   status.textContent = 'Loading…';
 
   try {
-    const res = await fetch('/api/secrets', {
-      headers: { Authorization: `Bearer ${token()}` },
-      cache: 'no-store'
-    });
-    if (!res.ok) {
-      if (res.status === 401) {
-        // Saved token is stale (server restarted with a rotated token) - stop trusting it.
-        localStorage.removeItem(TOKEN_STORAGE_KEY);
-      }
-      status.classList.add('error');
-      status.textContent = `Error: load failed (${res.status})`;
-      return;
-    }
+    const data = await callServer('list');
     localStorage.setItem(TOKEN_STORAGE_KEY, token());
-    secrets = await res.json();
+    secrets = data.secrets;
+    const warning = document.getElementById('warning');
+    warning.textContent = data.warning || '';
+    warning.hidden = !data.warning;
     render();
     status.textContent = `loaded ${secrets.length} secrets`;
   } catch (err) {
+    if (err.status === 401) localStorage.removeItem(TOKEN_STORAGE_KEY);
     status.classList.add('error');
     status.textContent = `Error: ${err.message}`;
+    // The status is inside the settings, which are closed when the page loads by itself.
+    document.querySelector('.popover-menu').open = true;
   } finally {
     btn.disabled = false;
   }
+}
+
+function splitName(name) {
+  const at = name.indexOf('::');
+  return at < 0 ? [name, ''] : [name.slice(0, at), name.slice(at + 2)];
+}
+
+function addText(parent, tag, className, text) {
+  const el = document.createElement(tag);
+  el.className = className;
+  el.textContent = text;
+  parent.append(el);
+  return el;
+}
+
+function addMark(parent, text) {
+  parent.append(' ');
+  addText(parent, 'span', 'badge badge-warn', `⚠ ${text}`);
+}
+
+function addTargets(cell, targets, projectsByTarget) {
+  targets.forEach((t, i) => {
+    if (i > 0) cell.append('; ');
+    const shown = projectsByTarget.get(t.name.toLowerCase()).size > 1 ? `${t.name} (${t.project})` : t.name;
+    const target = addText(cell, 'span', 'target', shown);
+    target.title = `${t.name} (${t.project})`;
+    if (t.outOfDate) addMark(target, 'out of date');
+    if (t.unknown) addMark(target, 'contents unknown');
+  });
 }
 
 function render() {
   const q = document.getElementById('search').value.toLowerCase();
   const rows = document.getElementById('rows');
   const empty = document.getElementById('empty');
-  rows.innerHTML = '';
+  rows.replaceChildren();
 
   const filtered = secrets.filter(s => s.name.toLowerCase().includes(q));
   empty.hidden = filtered.length > 0;
@@ -54,110 +102,91 @@ function render() {
       : `No secrets match "${q}".`;
   }
 
+  const projectsByTarget = new Map();
+  secrets.flatMap(s => s.targets).forEach(t => {
+    const key = t.name.toLowerCase();
+    projectsByTarget.set(key, (projectsByTarget.get(key) || new Set()).add(t.project));
+  });
+
   filtered.forEach(s => {
-    const tr = document.createElement('tr');
-    if (s.stale) tr.classList.add('stale');
-    const rotated = s.lastRotated ? new Date(s.lastRotated).toLocaleDateString() : '-';
-    const badge = s.stale ? `<span class="badge badge-warn">⚠ stale</span>` : '';
-    const usedByText = asList(s.usedBy).join('; ');
-    const purposeText = s.purpose || '';
-    tr.innerHTML = `
-      <td class="name-cell" title="${escapeAttr(s.name)}">${s.name}</td>
-      <td title="${escapeAttr(usedByText)}">${usedByText}</td>
-      <td title="${escapeAttr(purposeText)}">${purposeText}</td>
-      <td>${rotated} ${badge}</td>
-      <td class="action-cell">
-        <button data-name="${s.name}" class="btn btn-ghost btn-sm icon-btn reveal" title="Reveal" aria-label="Reveal ${escapeAttr(s.name)}">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
-        </button>
-        <button data-name="${s.name}" class="btn btn-ghost btn-sm icon-btn edit" title="Edit" aria-label="Edit ${escapeAttr(s.name)}">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 3a2.828 2.828 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5L17 3z"></path></svg>
-        </button>
-      </td>
-    `;
-    rows.appendChild(tr);
-  });
+    const tr = document.getElementById('row').content.firstElementChild.cloneNode(true);
+    const [name, sentTo, purpose, changed] = tr.cells;
+    const [shortName, project] = splitName(s.name);
 
-  document.querySelectorAll('.reveal').forEach(btn => {
-    btn.addEventListener('click', () => openRevealModal(btn.dataset.name));
-  });
-  document.querySelectorAll('.edit').forEach(btn => {
-    const s = secrets.find(x => x.name === btn.dataset.name);
-    btn.addEventListener('click', () => openModal('edit', s));
-  });
-}
+    name.title = s.name;
+    name.textContent = shortName;
+    if (project) addText(name, 'div', 'name-project', project);
+    if (s.damaged) addMark(addText(name, 'div', '', ''), 'damaged');
+    if (s.blocked) addMark(addText(name, 'div', '', ''), 'cannot be opened');
+    addTargets(sentTo, s.targets, projectsByTarget);
+    purpose.title = purpose.textContent = s.purpose || '';
+    changed.textContent = s.changed ? new Date(s.changed).toLocaleDateString() : '-';
 
-function asList(value) {
-  if (Array.isArray(value)) return value;
-  if (value) return [value];
-  return [];
-}
-
-function escapeAttr(str) {
-  return String(str).replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+    const reveal = tr.querySelector('.reveal');
+    reveal.setAttribute('aria-label', `Reveal ${s.name}`);
+    reveal.addEventListener('click', () => openRevealModal(s.name));
+    const edit = tr.querySelector('.edit');
+    edit.setAttribute('aria-label', `Edit ${s.name}`);
+    edit.addEventListener('click', () => openModal('edit', s));
+    rows.append(tr);
+  });
 }
 
 let revealTimer = null;
-let clipboardClearTimer = null;
+// Counts openings and closings, so that a late answer never shows in the reveal of another secret.
+let revealTurn = 0;
+
+function endReveal() {
+  revealTurn++;
+  clearTimeout(revealTimer);
+  document.getElementById('reveal-value').textContent = '';
+  document.getElementById('reveal-status').textContent = '';
+}
 
 function closeRevealModal() {
-  if (revealTimer) { clearTimeout(revealTimer); revealTimer = null; }
-  document.getElementById('reveal-value').textContent = '';
   document.getElementById('reveal-modal').close();
 }
 
-function disableRevealCopy() {
-  const copyBtn = document.getElementById('reveal-copy');
-  copyBtn.onclick = null;
-  copyBtn.disabled = true;
-}
-
 async function openRevealModal(name) {
-  const modal = document.getElementById('reveal-modal');
+  endReveal();
+  const turn = revealTurn;
   const valueEl = document.getElementById('reveal-value');
+  const copyBtn = document.getElementById('reveal-copy');
   document.getElementById('reveal-title').textContent = name;
   valueEl.textContent = 'Loading…';
-  // Clear/disable the copy button up front - it must never keep pointing at a previously
-  // revealed value if this reveal fails partway through.
-  disableRevealCopy();
-  modal.showModal();
+  copyBtn.disabled = true;
+  copyBtn.onclick = () => copySecret(name);
+  document.getElementById('reveal-modal').showModal();
 
-  let res;
   try {
-    res = await fetch(`/api/secrets/${encodeURIComponent(name)}/reveal`, {
-      headers: { Authorization: `Bearer ${token()}` },
-      cache: 'no-store'
-    });
+    const data = await callServer('reveal', { name });
+    if (turn !== revealTurn) return;
+    valueEl.textContent = data.value;
+    copyBtn.disabled = false;
+    revealTimer = setTimeout(closeRevealModal, REVEAL_TIMEOUT_MS);
   } catch (err) {
-    valueEl.textContent = `(error: ${err.message})`;
-    return;
+    if (turn === revealTurn) valueEl.textContent = `(error: ${err.message})`;
   }
-  if (!res.ok) {
-    valueEl.textContent = '(error)';
-    return;
-  }
-  const data = await res.json();
-  valueEl.textContent = data.value;
-
-  const copyBtn = document.getElementById('reveal-copy');
-  copyBtn.disabled = false;
-  copyBtn.onclick = () => {
-    navigator.clipboard.writeText(data.value);
-    if (clipboardClearTimer) clearTimeout(clipboardClearTimer);
-    clipboardClearTimer = setTimeout(() => {
-      // Only clear if the clipboard still holds what we put there - don't stomp on
-      // something else the user copied in the meantime.
-      navigator.clipboard.readText().then(current => {
-        if (current === data.value) navigator.clipboard.writeText('');
-      }).catch(() => {});
-    }, CLIPBOARD_CLEAR_MS);
-  };
-
-  if (revealTimer) clearTimeout(revealTimer);
-  revealTimer = setTimeout(closeRevealModal, REVEAL_TIMEOUT_MS);
 }
 
-let modalMode = 'create';
+async function copySecret(name) {
+  const turn = revealTurn;
+  const status = document.getElementById('reveal-status');
+  status.textContent = '';
+  try {
+    await callServer('copy', { name });
+  } catch (err) {
+    if (turn === revealTurn) status.textContent = `Error: ${err.message}`;
+  }
+}
+
+// The secret being edited, or null while adding one.
+let modalSecret = null;
+let modalTurn = 0;
+let changing = false;
+let ownerTyped = false;
+// What the note fields held when the form opened. They drop line breaks, so this can differ from the stored note.
+let notesAtOpen = {};
 
 function resetDeleteButton() {
   const del = document.getElementById('modal-delete');
@@ -165,38 +194,65 @@ function resetDeleteButton() {
   del.dataset.confirming = 'false';
 }
 
+function showModalStatus(text, isError) {
+  const status = document.getElementById('modal-status');
+  status.classList.toggle('error', isError);
+  status.textContent = text;
+}
+
+function readNotes() {
+  return { purpose: document.getElementById('modal-purpose').value, owner: document.getElementById('modal-owner').value };
+}
+
+function fillOwner() {
+  if (modalSecret || ownerTyped) return;
+  const [name] = splitName(document.getElementById('modal-name').value.trim());
+  document.getElementById('modal-owner').value = name.includes('.') ? name.split('.')[0] : '';
+}
+
 function openModal(mode, secret) {
-  modalMode = mode;
-  const modal = document.getElementById('secret-modal');
+  modalSecret = secret;
+  modalTurn++;
+  ownerTyped = false;
   const nameField = document.getElementById('modal-name');
-  const deleteBtn = document.getElementById('modal-delete');
+  const valueField = document.getElementById('modal-value');
   document.getElementById('modal-title').textContent = mode === 'edit' ? 'Update secret' : 'Add secret';
-  document.getElementById('modal-status').textContent = '';
-  document.getElementById('modal-status').classList.remove('error');
-  document.getElementById('modal-value').value = '';
-  document.getElementById('modal-value').placeholder = mode === 'edit' ? 'leave blank to keep existing value' : 'value';
+  showModalStatus('', false);
+  valueField.value = '';
+  valueField.placeholder = mode === 'edit' ? 'leave blank to keep existing value' : 'value';
   resetDeleteButton();
-  deleteBtn.hidden = mode !== 'edit';
+  document.getElementById('modal-delete').hidden = mode !== 'edit';
 
-  if (mode === 'edit') {
-    nameField.value = secret.name;
-    nameField.readOnly = true;
-    document.getElementById('modal-purpose').value = secret.purpose || '';
-    document.getElementById('modal-usedby').value = asList(secret.usedBy).join('; ');
-    document.getElementById('modal-rotation').value = secret.rotationDays || '';
-  } else {
-    nameField.value = document.getElementById('search').value.trim();
-    nameField.readOnly = false;
-    document.getElementById('modal-purpose').value = '';
-    document.getElementById('modal-usedby').value = '';
-    document.getElementById('modal-rotation').value = '';
-  }
+  nameField.value = mode === 'edit' ? secret.name : document.getElementById('search').value.trim();
+  nameField.readOnly = mode === 'edit';
+  document.getElementById('modal-purpose').value = secret?.purpose || '';
+  document.getElementById('modal-owner').value = secret?.owner || '';
+  fillOwner();
+  notesAtOpen = readNotes();
 
-  modal.showModal();
+  document.getElementById('secret-modal').showModal();
 }
 
 function closeModal() {
   document.getElementById('secret-modal').close();
+}
+
+// Runs one change at a time, then loads the list again and closes the form it came from.
+async function changeSecret(action, body, done) {
+  if (changing) return;
+  changing = true;
+  const turn = modalTurn;
+  try {
+    const data = await callServer(action, body);
+    if (turn === modalTurn) showModalStatus(done(data), false);
+    await load();
+    if (turn === modalTurn) closeModal();
+  } catch (err) {
+    if (turn === modalTurn) showModalStatus(`Error: ${err.message}`, true);
+  } finally {
+    resetDeleteButton();
+    changing = false;
+  }
 }
 
 async function deleteModal() {
@@ -206,70 +262,41 @@ async function deleteModal() {
     deleteBtn.textContent = 'Confirm delete?';
     return;
   }
-
-  const name = document.getElementById('modal-name').value.trim();
-  const status = document.getElementById('modal-status');
-  try {
-    const res = await fetch(`/api/secrets/${encodeURIComponent(name)}`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${token()}` }
-    });
-    if (!res.ok) {
-      const data = await res.json();
-      status.classList.add('error');
-      status.textContent = `Error: ${data.error}`;
-      resetDeleteButton();
-      return;
-    }
-  } catch (err) {
-    status.classList.add('error');
-    status.textContent = `Error: ${err.message}`;
-    resetDeleteButton();
-    return;
-  }
-  await load();
-  closeModal();
+  await changeSecret('remove', { name: modalSecret.name }, () => '');
 }
 
 async function saveModal() {
-  const name = document.getElementById('modal-name').value.trim();
   const value = document.getElementById('modal-value').value;
-  const purpose = document.getElementById('modal-purpose').value;
-  const usedBy = document.getElementById('modal-usedby').value;
-  const rotationDays = document.getElementById('modal-rotation').value;
-  const status = document.getElementById('modal-status');
+  const { purpose, owner } = readNotes();
+  const body = modalSecret
+    // A note that was not touched is left out, so that saving keeps what another program wrote since the list was loaded.
+    ? {
+        name: modalSecret.name,
+        mode: 'edit',
+        purpose: purpose === notesAtOpen.purpose ? null : purpose,
+        owner: owner === notesAtOpen.owner ? null : owner
+      }
+    : { name: document.getElementById('modal-name').value.trim(), mode: 'add', purpose, owner };
+  await changeSecret('save', { ...body, value: value || null }, data => `Saved ${data.name}`);
+}
 
-  try {
-    const res = await fetch('/api/secrets', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${token()}`,
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({ name, value: value || null, purpose, usedBy: usedBy ? [usedBy] : [], rotationDays: rotationDays || null })
-    });
-    const data = await res.json();
-    status.classList.toggle('error', !res.ok);
-    if (!res.ok) {
-      status.textContent = `Error: ${data.error}`;
-      return;
-    }
-    status.textContent = `Saved ${data.name}`;
-  } catch (err) {
-    status.classList.add('error');
-    status.textContent = `Error: ${err.message}`;
-    return;
-  }
-  await load();
-  closeModal();
+function refuseSeveralLines(e, data) {
+  if (!/[\r\n]/.test(data.getData('text'))) return;
+  e.preventDefault();
+  showModalStatus(SEVERAL_LINES, true);
 }
 
 document.getElementById('load').addEventListener('click', load);
 document.getElementById('search').addEventListener('input', render);
-document.getElementById('add-open').addEventListener('click', () => openModal('create', null));
+document.getElementById('add-open').addEventListener('click', () => openModal('add', null));
 document.getElementById('modal-submit').addEventListener('click', saveModal);
 document.getElementById('modal-cancel').addEventListener('click', closeModal);
 document.getElementById('modal-delete').addEventListener('click', deleteModal);
+document.getElementById('modal-name').addEventListener('input', fillOwner);
+document.getElementById('modal-owner').addEventListener('input', () => { ownerTyped = true; });
+// The field itself would drop the line breaks and keep a changed value.
+document.getElementById('modal-value').addEventListener('paste', (e) => refuseSeveralLines(e, e.clipboardData));
+document.getElementById('modal-value').addEventListener('drop', (e) => refuseSeveralLines(e, e.dataTransfer));
 
 document.getElementById('secret-modal').addEventListener('click', (e) => {
   if (e.target === e.currentTarget) closeModal();
@@ -279,6 +306,8 @@ document.getElementById('reveal-close').addEventListener('click', closeRevealMod
 document.getElementById('reveal-modal').addEventListener('click', (e) => {
   if (e.target === e.currentTarget) closeRevealModal();
 });
+// Escape closes the dialog by itself, so the clearing is here.
+document.getElementById('reveal-modal').addEventListener('close', endReveal);
 
 document.querySelectorAll('.popover-menu').forEach(menu => {
   document.addEventListener('click', (e) => {
@@ -286,7 +315,8 @@ document.querySelectorAll('.popover-menu').forEach(menu => {
       menu.open = false;
     }
   });
-  menu.addEventListener('keydown', (e) => {
+  // On the document, because the Reload button loses the focus while it is off.
+  document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && menu.open) {
       menu.open = false;
       menu.querySelector('summary').focus();

@@ -17,9 +17,9 @@ CSS custom properties, defined on `:root`.
 | `--text-muted` | `#8b949e` | Secondary text, labels |
 | `--accent` | `#58a6ff` | Links, primary actions, focus ring |
 | `--accent-hover` | `#79b8ff` | Primary action hover |
-| `--danger` | `#f85149` | Errors |
-| `--warn` | `#d29922` | Staleness badge |
-| `--warn-bg` | `#3a2e0e` | Staleness row/badge background |
+| `--danger` | `#f85149` | Errors, delete |
+| `--warn` | `#d29922` | Text of marks and of the backup warning |
+| `--warn-bg` | `#3a2e0e` | Background of marks and of the backup warning |
 | `--success` | `#3fb950` | Save confirmation |
 
 Palette is a muted GitHub-dark-adjacent scheme - legible, low-glare for a tool you'll have open
@@ -32,7 +32,7 @@ System font stack (`-apple-system, "Segoe UI", sans-serif` - no webfont for an i
 
 | Token | Size | Use |
 |---|---|---|
-| `--text-xs` | 0.75rem | Badges, meta (last rotated, counts) |
+| `--text-xs` | 0.75rem | Badges, labels, the project under a name |
 | `--text-sm` | 0.875rem | Table body, form inputs |
 | `--text-base` | 1rem | Body default |
 | `--text-lg` | 1.25rem | Section headings |
@@ -57,16 +57,19 @@ rules.
   actions (Reveal, Copy, Cancel, Close); danger = red-outlined, fills solid red on hover, used
   only for Delete - and only rendered at all when editing an existing secret (a create-mode modal
   has no Delete button to show).
-- **Input** (`.input`): consistent height/padding/border/focus-ring across text, password,
-  number fields.
-- **Badge** (`.badge`, `.badge-warn`): pill shape, `--text-xs`, used for the staleness indicator.
+- **Input** (`.input`): consistent height/padding/border/focus-ring across text and password
+  fields.
+- **Badge** (`.badge`, `.badge-warn`): pill shape, `--text-xs`. Marks, in words, a target whose copy is
+  out of date or whose contents are unknown, and a secret whose record is damaged or cannot be opened.
+- **Notice** (`.notice`): a full-width strip above the table for the backup warning. Hidden when there is none.
 - **Table** (`.table`): hairline row dividers, hover highlight via `--surface-raised`, monospace
-  name column, fixed per-column widths (`table-layout: fixed`) so long `usedBy`/`purpose` text
-  ellipsizes instead of reflowing the whole table.
+  name column, fixed per-column widths (`table-layout: fixed`) so a long name or purpose
+  ellipsizes instead of reflowing the whole table. The columns are Name, Sent to, Purpose, Last changed and Action. A
+  project's secret shows the project under its name. Sent to wraps, so that a mark is never cut off, and names a target's project when another project has a target of the same name.
 - **Modal** (`<dialog>` + `.modal`/`.modal-body`/`.modal-actions`): native `<dialog>` via
   `showModal()` - backdrop, focus containment, and Escape-to-close all come from the platform for
   free. Two instances: `#secret-modal` (add/update/delete a secret - one form, mode-dependent
-  title/fields) and `#reveal-modal` (a single revealed value + copy button). Actions split left
+  title, Delete button and read-only name) and `#reveal-modal` (a single revealed value + copy button). Actions split left
   (Save/Cancel, or just Close) vs. right (status text, and Delete when present) via
   `.modal-actions-left`/`-right`. Both are labeled via `aria-labelledby` pointing at their own
   `<h2>` and autofocus their first meaningful control.
@@ -81,23 +84,24 @@ rules.
 
 ## Auth persistence
 
-The bearer token is generated once and written to `.token` (gitignored) rather than re-minted per
-launch - the page saves it to `localStorage` after first successful load, so in practice you
-paste it once, ever. A 401 clears the saved copy (handles the case where `.token` was deleted to
-force rotation). `Start-StrongboxUi.ps1 -RotateToken` forces a fresh one on demand.
+`strongbox serve token` makes the bearer token and puts it on the clipboard; the home folder keeps only its hash. The
+page saves the token to `localStorage` after the first successful load, so you paste it once for each token. A 401
+clears the saved copy, and a failed load opens the settings, where the server's text says what to do.
 
 ## Interaction notes
 
-- Revealed secret values auto-close the reveal modal after 15s; a successful copy additionally
-  clears the clipboard 30s later (only if it still holds the value this app put there): this
-  tool's security posture is shared between the UI and the backend.
-- Focus states: buttons get an `--accent` outline (`:focus-visible`); text/number inputs get an
+- Revealed secret values auto-close the reveal modal after 15s; Copy asks the server to
+  put the value on the clipboard, and the server clears it 30s later if it still holds that value. The browser never
+  reads or writes the clipboard itself.
+- Names and notes are put in the page as text, never as markup, because any program can write them.
+- The value field holds one line. A paste or drop with a line break is refused with the command that takes several lines.
+- A new secret's owner is filled in from the name's prefix (`tools.` gives `tools`) until you type one.
+- Focus states: buttons get an `--accent` outline (`:focus-visible`); text inputs get an
   `--accent`-tinted box-shadow ring instead (`.input:focus`) - visually different treatment, same
   purpose. Keyboard nav matters even on a one-person tool - you'll tab through this at 2am during
   an incident.
 - Empty states are context-dependent: "no secrets loaded" (nothing fetched yet) reads differently
   from "no secrets match "x"" (loaded, but the search filtered everything out) - same `#empty`
   element, different copy depending on which case it is.
-- All four mutating actions (load, save, delete, reveal) show a loading state, a distinct error
-  message covering both network-level failures and non-2xx responses, and a success
-  confirmation - no action silently does nothing on failure.
+- Every failed action shows the server's own text, or says that the page's server is not running when there is no
+  answer. A form runs one change at a time.
