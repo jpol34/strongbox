@@ -237,12 +237,14 @@ body {
 }
 
 #modal-status,
-#load-status {
+#load-status,
+#reveal-status {
   font-size: var(--text-sm);
   color: var(--success);
 }
 #modal-status.error,
-#load-status.error { color: var(--danger); }
+#load-status.error,
+#reveal-status.error { color: var(--danger); }
 
 .btn:disabled {
   opacity: 0.6;
@@ -260,9 +262,9 @@ table.table {
 }
 
 .table col.col-name { width: 19%; }
-.table col.col-usedby { width: 32%; }
+.table col.col-sent { width: 32%; }
 .table col.col-purpose { width: 28%; }
-.table col.col-rotated { width: 9%; }
+.table col.col-changed { width: 9%; }
 .table col.col-action { width: 12%; }
 
 .table th {
@@ -286,14 +288,20 @@ table.table {
 }
 
 .table tr:hover td { background: var(--surface-raised); }
-.table tr.stale td { background: var(--warn-bg); }
 
 .name-cell { font-family: var(--font-mono); }
-.action-cell {
+.name-project {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* Wraps, so that the mark on a target is never cut off. */
+.table .sent-cell { white-space: normal; overflow-wrap: anywhere; }
+.row-actions {
   display: flex;
   align-items: center;
   gap: var(--space-2);
-  white-space: normal;
 }
 
 .badge {
@@ -309,6 +317,15 @@ table.table {
   white-space: nowrap;
 }
 .badge-warn { background: var(--warn-bg); color: var(--warn); }
+
+.notice {
+  background: var(--warn-bg);
+  color: var(--warn);
+  border: 1px solid var(--warn);
+  border-radius: var(--radius);
+  padding: var(--space-3) var(--space-4);
+  font-size: var(--text-sm);
+}
 
 .reveal-value-row {
   font-family: var(--font-mono);

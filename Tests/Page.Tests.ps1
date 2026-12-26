@@ -191,10 +191,34 @@ Describe 'The page''s list' {
         Send 'KEY' 'pi'
         $targets = @((Invoke-Page list).Body.secrets[0].targets)
         $targets | Should -HaveCount 2
-        @($targets[0].Keys) | Should -Be @('name', 'project', 'outOfDate', 'unknown')
+        @($targets[0].Keys) | Should -Be @('name', 'project', 'outOfDate', 'mayHold', 'unknown')
         ($targets | Where-Object { $_.name -eq 'api' }).outOfDate | Should -BeTrue
         ($targets | Where-Object { $_.name -eq 'pi' }).outOfDate | Should -BeFalse
         $targets.unknown | Should -Be @($false, $false)
+    }
+
+    It 'says that a target may hold a copy when a send was cut off: <Case>' -ForEach @(
+        @{ Case = 'the first send'; Sent = $false; Changed = $false; Cut = 'host:path'; OutOfDate = $false; MayHold = $true }
+        @{ Case = 'the send of a new value'; Sent = $true; Changed = $true; Cut = 'host:path'; OutOfDate = $true; MayHold = $true }
+        @{ Case = 'a send to a second place'; Sent = $true; Changed = $false; Cut = 'host:other'; OutOfDate = $false; MayHold = $true }
+        @{ Case = 'none'; Sent = $true; Changed = $false; Cut = $null; OutOfDate = $false; MayHold = $false }
+    ) {
+        Save @{ Name = 'KEY'; Value = 'made-up-1' }
+        if ($Sent) { Send 'KEY' 'api' }
+        if ($Changed) { Save @{ Name = 'KEY'; Value = 'made-up-2' } }
+        if ($Cut) { Send 'KEY' 'api' $Cut 'may-hold' }
+        $targets = @((Invoke-Page list).Body.secrets[0].targets)
+        $targets | Should -HaveCount 1
+        $targets[0].mayHold | Should -BeExactly $MayHold
+        $targets[0].outOfDate | Should -BeExactly $OutOfDate
+        $targets[0].unknown | Should -BeExactly $false
+    }
+
+    It 'calls a copy in a state it has no field for unknown, as when the secret is removed while the list is read' {
+        Mock -ModuleName Strongbox Get-StrongboxSecretList {
+            [pscustomobject]@{ Name = 'KEY'; Targets = @([pscustomobject]@{ Project = 'owner/repo'; Target = 'api'; State = 'removed' }) }
+        }
+        (Invoke-Page list).Body.secrets[0].targets[0].unknown | Should -BeExactly $true
     }
 
     It 'tells two projects'' targets of one name apart, and marks the one whose file is damaged as unknown' {
