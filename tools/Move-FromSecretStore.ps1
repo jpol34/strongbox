@@ -269,9 +269,12 @@ function Invoke-Freeze {
 }
 
 function Invoke-Unfreeze {
-    $refusal = Get-ThawRefusal (Read-FreezeNote)
+    $note = Read-FreezeNote
+    $refusal = Get-ThawRefusal $note
     if ($refusal) { throw (New-MoveError $refusal) }
     $wasFrozen = Test-StoreFileFrozen
+    # With the mark, -Reverse would write to a file that a killed run left writable here, over newer values.
+    if ($wasFrozen -and $note.ReverseBegun) { Write-FreezeNote $note.FrozenAt }
     $done = $false
     try {
         Set-StoreFileFrozen $false
@@ -351,6 +354,12 @@ function Invoke-Reverse {
         # SecretStore overwrites its file in place, so a write that is cut off can leave it unreadable.
         & $module { Write-StrongboxFile -Path $args[1] -Bytes (Read-StrongboxFile -Path $args[0]) } $StoreFile $copy
         Write-Host $copyLine
+    }
+    if ($note.ReverseBegun) {
+        # SecretStore replaces an entry in two writes. A kill between them loses the entry with its notes.
+        $absent = @(foreach ($write in $writes) { if (-not $inVault.ContainsKey($write.Name.ToLowerInvariant())) { $write.Name } })
+        foreach ($name in $absent) { Write-Host "Absent from the old vault after a run that was cut off, so written without any old notes: $name" }
+        if ($absent -and $hasCopy) { Write-Host "Their old notes are in the copy: $copy" }
     }
     $done = $false
     try {
