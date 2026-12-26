@@ -80,7 +80,8 @@ function New-StrongboxRecoveryKey {
     $entry = Get-StrongboxRecoveryEntryName -Recipient $recipient
     $oldEntry = $null
     if ($null -ne $before) { try { $oldEntry = Get-StrongboxRecoveryEntryName -Recipient (Read-StrongboxBackupKeys).RecoveryRecipient } catch { } }
-    $keepOld = $oldEntry ? "Keep the entry '$oldEntry' too: the backups made with its key open with no other key." : 'Keep any other strongbox-recovery entry you have: older backups may need its key.'
+    $keepOld = 'Keep any other strongbox-recovery entry you have: older backups may need its key.'
+    if ($oldEntry) { $keepOld = "Keep the entry '$oldEntry' too: the backups made with its key open with no other key. $keepOld" }
     # True only while backup-keys.json cannot hold this run's key. After a write that may have worked, $keepAll is said.
     $unused = "If you saved the entry '$entry', delete it: no backup uses its key."
     $keepAll = "Delete no entry. Keep the entry '$entry'. $keepOld Then run this command again with -Replace."

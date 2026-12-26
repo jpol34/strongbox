@@ -408,6 +408,7 @@ Describe 'Keys that exist' {
         $first = Read-Keys
         $run = New-Keys @{ Replace = $true }
         [regex]::Matches($run.Said, "Keep the entry '$old' too").Count | Should -Be 2
+        [regex]::Matches($run.Said, 'Keep any other strongbox-recovery entry').Count | Should -Be 2
         Get-Entries $run.Said | Should -HaveCount 2
         $second = Read-Keys
         $second.RecoveryRecipient | Should -Not -Be $first.RecoveryRecipient
