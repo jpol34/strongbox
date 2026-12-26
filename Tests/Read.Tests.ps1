@@ -624,12 +624,12 @@ public static class StrongboxWin32Clipboard {
 }
 "@
 '@
-        function Invoke-Clipboard([string] $Setup) {
+        function Invoke-Clipboard([string] $Setup, [string] $Options = '') {
             $run = Invoke-Child ($script:fakeWindows + @"
 
 $Setup
 `$problem = `$null
-try { & (Get-Module Strongbox) { Set-StrongboxClipboard -Value 'made-up' } } catch { `$problem = `$_ }
+try { & (Get-Module Strongbox) { Set-StrongboxClipboard -Value 'made-up' $Options } } catch { `$problem = `$_ }
 `$seen = `$global:Error | ForEach-Object { `$_ | Format-List * -Force | Out-String -Width 4000; `$_.InvocationInfo.BoundParameters.Values }
 `$c = [StrongboxWin32Clipboard]
 [Console]::Out.Write((@{
@@ -684,6 +684,26 @@ try { & (Get-Module Strongbox) { Set-StrongboxClipboard -Value 'made-up' } } cat
         $result.text | Should -BeExactly "made-up`0"
         $result.errors | Should -Match 'CanUploadToCloudClipboard'
         $result.live | Should -Be 0
+    }
+
+    It 'takes the text away again and fails when the marks are required and <Case>' -ForEach @(
+        @{ Case = 'one is refused'; Fail = 'flags' }
+        @{ Case = 'there is no memory for one'; Fail = 'marks' }
+    ) {
+        $result = Invoke-Clipboard "[StrongboxWin32Clipboard]::Fail = '$Fail'" '-MarksRequired'
+        $result.id | Should -Match '^StrongboxClipboardFailed(,|$)'
+        $result.message | Should -Match 'Nothing was copied'
+        $result.text | Should -BeNullOrEmpty
+        $result.seen | Should -Not -Match 'made-up|109\s+0\s+97\s+0\s+100'
+        $result.closed | Should -Be 1
+        $result.live | Should -Be 0
+    }
+
+    It 'copies as usual when the marks are required and accepted' {
+        $result = Invoke-Clipboard '' '-MarksRequired'
+        $result.id | Should -BeExactly ''
+        $result.text | Should -BeExactly "made-up`0"
+        $result.flags | Should -Be @('0,0,0,0', '0,0,0,0')
     }
 
     It 'has Windows calls that compile' {

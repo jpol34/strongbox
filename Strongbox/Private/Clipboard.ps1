@@ -44,7 +44,8 @@ function New-StrongboxClipboardBlock {
 }
 
 function Set-StrongboxClipboardWindows {
-    param([Parameter(Mandatory)][string] $Value)
+    # With -MarksRequired, a value that Windows may keep in its history does not stay on the clipboard.
+    param([Parameter(Mandatory)][string] $Value, [switch] $MarksRequired)
     Install-StrongboxWin32ClipboardType
     $unicodeText = 13
 
@@ -76,6 +77,11 @@ function Set-StrongboxClipboardWindows {
                 $owned.Add($block)
             } catch { }
             if ($block -eq [IntPtr]::Zero -or [StrongboxWin32Clipboard]::SetClipboardData($format, $block) -eq [IntPtr]::Zero) {
+                if ($MarksRequired) {
+                    # No other program can have read the value, because the clipboard has been open here all along.
+                    $null = [StrongboxWin32Clipboard]::EmptyClipboard()
+                    throw (New-StrongboxClipboardError "Nothing was copied: Windows refused the clipboard mark '$formatName', which keeps a value out of its clipboard history and the cloud.")
+                }
                 # The value is already on the clipboard, so the copy stands.
                 [Console]::Error.WriteLine("Strongbox: the clipboard mark '$formatName' could not be set, so Windows may keep the copied value in its clipboard history or sync it.")
                 continue
@@ -90,9 +96,9 @@ function Set-StrongboxClipboardWindows {
 
 function Set-StrongboxClipboard {
     # An empty value clears the clipboard. That path calls no other function of this module, because the clearing has none.
-    param([string] $Value)
+    param([string] $Value, [switch] $MarksRequired)
     $ErrorActionPreference = 'Stop'
-    if ($Value.Length -gt 0) { Set-StrongboxClipboardWindows -Value $Value } else { Set-Clipboard -Value '' }
+    if ($Value.Length -gt 0) { Set-StrongboxClipboardWindows -Value $Value -MarksRequired:$MarksRequired } else { Set-Clipboard -Value '' }
 }
 
 function Get-StrongboxClipboard {

@@ -21,7 +21,8 @@ function script:Set-StrongboxClipboardWindows { throw 'The real clipboard is out
 function script:Set-Clipboard { throw 'The real clipboard is out of bounds.' }
 function script:Get-Clipboard { throw 'The real clipboard is out of bounds.' }
 function script:Set-StrongboxClipboard {
-    param([string] $Value)
+    param([string] $Value, [switch] $MarksRequired)
+    if ($Value) { $script:Fake.MarksRequired = [bool]$MarksRequired }
     if ($script:Fake.SetFails) { $script:Fake.Clip = $Value; throw 'The clipboard broke.' }
     if ($Value) { $script:Fake.Copies.Add($Value) }
     if ($Value -or -not $script:Fake.Stuck) { $script:Fake.Clip = $Value }
@@ -35,8 +36,12 @@ function script:Get-FakeAnswer {
     if (-not $script:Fake.Answers.Count) { throw 'The command asked once more than the test answers.' }
     & $script:Fake.Answers.Dequeue() $script:Fake
 }
-$script:RealWait = ${function:Wait-StrongboxKeySaved}
-function script:Wait-StrongboxKeySaved { $script:Fake.Asked.Add('saved'); Get-FakeAnswer }
+$script:RealAnswer = ${function:Read-StrongboxStepAnswer}
+function script:Read-StrongboxStepAnswer {
+    param([string] $Prompt)
+    if ($Prompt -match 'copy the key') { $script:Fake.Asked.Add('ready'); return & $script:Fake.Ready $script:Fake }
+    $script:Fake.Asked.Add('saved'); Get-FakeAnswer
+}
 function script:Read-StrongboxRecoveryKey { $script:Fake.Asked.Add('paste'); Get-FakeAnswer }
 function script:Invoke-StrongboxTool {
     param($Tool, $Arguments, $InputBytes)
@@ -49,6 +54,7 @@ function script:Invoke-StrongboxTool {
             Interactive = $true; Clip = 'something else'; Copies = [Collections.Generic.List[string]]::new(); Held = 0; Stuck = $false; SetFails = $false
             Answers = [Collections.Generic.Queue[scriptblock]]::new(); Asked = [Collections.Generic.List[string]]::new()
             Arguments = [Collections.Generic.List[string]]::new(); Manager = $null; Files = [Collections.Generic.List[string]]::new()
+            Ready = { '' }; MarksRequired = $null
         }
     }
     $script:fake = New-Fake
@@ -87,6 +93,7 @@ function script:Invoke-StrongboxTool {
         if ($run.Error) { throw $run.Error }
         $run
     }
+    function Get-Entries([string] $Text) { @([regex]::Matches($Text, 'strongbox-recovery-\w[\w-]*').Value | Select-Object -Unique) }
     function Read-Keys { InModuleScope Strongbox { Read-StrongboxBackupKeys } }
     function Get-Public([string] $Key) { InModuleScope Strongbox -Parameters @{ K = $Key } { Get-StrongboxRecipient -Key $K } }
     function New-OtherKey {
@@ -175,7 +182,7 @@ Describe 'Making the keys' {
     It 'hides what is typed or pasted when it waits for the save' {
         Mock -ModuleName Strongbox Read-Host { ConvertTo-SecureString 'stop' -AsPlainText -Force } -ParameterFilter { $AsSecureString }
         Mock -ModuleName Strongbox Read-Host { throw 'This prompt shows what is typed.' }
-        InModuleScope Strongbox { & $script:RealWait } | Should -Be 'stop'
+        InModuleScope Strongbox { & $script:RealAnswer -Prompt 'x' } | Should -Be 'stop'
     }
 
     It 'takes the key off the clipboard before it asks for the paste, and again at the end' {
@@ -183,16 +190,49 @@ Describe 'Making the keys' {
         $run = Invoke-KeyCommand
         $run.Error | Should -BeNullOrEmpty
         $script:fake.Copies | Should -HaveCount 1
+        $script:fake.MarksRequired | Should -BeTrue
         $script:fake.Copies[0] | Should -BeExactly $script:fake.Manager
         $script:fake.Before | Should -BeNullOrEmpty
         $script:fake.Clip | Should -BeNullOrEmpty
         $run.Said | Should -Match 'cannot see where a paste comes from'
     }
 
+    It 'names the entry after the key, and shows the name before the key goes on the clipboard' {
+        $script:fake.Ready = { param($Fake) $Fake.AtReady = $Fake.Copies.Count; '' }
+        $run = New-Keys
+        $script:fake.Asked | Should -Be 'ready', 'saved', 'paste'
+        $script:fake.AtReady | Should -Be 0
+        $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes((Read-Keys).RecoveryRecipient)))
+        Get-Entries $run.Said | Should -BeExactly "strongbox-recovery-$($hash.Substring(0, 8).ToLowerInvariant())"
+        $run.Said.IndexOf('strongbox-recovery-') | Should -BeLessThan $run.Said.IndexOf('Step 2')
+    }
+
+    It 'copies no key when stopped before that, and speaks of no entry to delete' {
+        $script:fake.Ready = $script:stop
+        $run = Invoke-KeyCommand
+        Assert-Refused $run.Error 'StrongboxKeyNotSaved' 'without saving'
+        $run.Error.Exception.Message | Should -Not -Match 'delete'
+        $script:fake.Copies | Should -HaveCount 0
+        Test-Path -LiteralPath $script:keys | Should -BeFalse
+    }
+
+    It 'names only its own entry when stopped, while another run made the keys in use' {
+        Set-Answers { param($Fake) $Fake.Inner = (New-StrongboxRecoveryKey *>&1) -join "`n"; '' }, $script:save, $script:pasteSaved, $script:stop
+        $run = Invoke-KeyCommand
+        Assert-Refused $run.Error 'StrongboxKeyNotSaved' 'delete it'
+        (Read-Keys).RecoveryRecipient | Should -BeExactly (Get-Public $script:fake.Manager)
+        $used = Get-Entries $script:fake.Inner
+        $used | Should -HaveCount 1
+        $unused = Get-Entries $run.Error.Exception.Message
+        $unused | Should -HaveCount 1
+        $unused | Should -Not -Be $used
+        $run.Error.Exception.Message | Should -Not -Match 'No backup can be made'
+    }
+
     It 'does not accept a key that was never saved, though it was on the clipboard' {
         Set-Answers $script:pressEnter, $script:pasteClipboard, $script:stop
         $run = Invoke-KeyCommand
-        Assert-Refused $run.Error 'StrongboxKeyNotSaved' 'Nothing was written'
+        Assert-Refused $run.Error 'StrongboxKeyNotSaved' 'has not changed'
         Test-Path -LiteralPath $script:keys | Should -BeFalse
     }
 
@@ -210,7 +250,7 @@ Describe 'Making the keys' {
         $run = Invoke-KeyCommand
         $run.Error | Should -BeNullOrEmpty
         @($script:fake.Files | Where-Object { $_ -notin $before }) | Should -BeNullOrEmpty
-        $run.Said | Should -Match 'not the key this command made'
+        $run.Said | Should -Match 'That is not the new key.*type stop'
         (Read-Keys).RecoveryRecipient | Should -BeExactly (Get-Public $script:fake.Manager)
     }
 
@@ -241,7 +281,7 @@ Describe 'Making the keys' {
         # The failing copy leaves the key there, and the clearing works.
         InModuleScope Strongbox {
             $script:RealSet = ${function:Set-StrongboxClipboard}
-            function script:Set-StrongboxClipboard { param([string] $Value) if (-not $Value) { $script:Fake.SetFails = $false }; & $script:RealSet -Value $Value }
+            function script:Set-StrongboxClipboard { param([string] $Value, [switch] $MarksRequired) if (-not $Value) { $script:Fake.SetFails = $false }; & $script:RealSet -Value $Value -MarksRequired:$MarksRequired }
         }
         try { $run = Invoke-KeyCommand } finally { InModuleScope Strongbox { ${function:script:Set-StrongboxClipboard} = $script:RealSet } }
         $run.Error | Should -Match 'broke'
@@ -260,7 +300,7 @@ Describe 'Making the keys' {
         Set-Answers $script:save, $script:pasteSaved
         $run = Invoke-KeyCommand
         Assert-Refused $run.Error 'StrongboxClipboardFailed' 'Nothing was written'
-        $script:fake.Asked | Should -Be 'saved'
+        $script:fake.Asked | Should -Be 'ready', 'saved'
         $run.Stderr | Should -Match 'may still hold the recovery key'
         Test-Path -LiteralPath $script:keys | Should -BeFalse
     }
@@ -309,7 +349,25 @@ Describe 'Making the keys' {
         Mock -ModuleName Strongbox Write-StrongboxFile { [IO.File]::WriteAllBytes($Path, [byte[]](1, 2, 3)) }
         Set-Answers $script:save, $script:pasteSaved
         $run = Invoke-KeyCommand
-        Assert-Refused $run.Error 'StrongboxKeysDamaged'
+        Assert-Refused $run.Error 'StrongboxKeysDamaged' 'Delete no entry.*-Replace'
+        $run.Said | Should -Not -Match 'Done'
+    }
+
+    It 'has the entry kept when the write failed and the file changed all the same' {
+        Mock -ModuleName Strongbox Write-StrongboxFile { [IO.File]::WriteAllBytes($Path, $Bytes); throw [IO.IOException]::new('late') }
+        Set-Answers $script:save, $script:pasteSaved
+        $run = Invoke-KeyCommand
+        Assert-Refused $run.Error 'StrongboxWriteFailed' 'Delete no entry'
+        $run.Error.Exception.Message | Should -Not -Match 'delete it|Nothing was written'
+        Get-Entries $run.Error.Exception.Message | Should -Be (Get-Entries $run.Said)
+    }
+
+    It 'has the entry kept when the new file cannot be opened for the check' {
+        Mock -ModuleName Strongbox Read-StrongboxBackupKeys { throw [Management.Automation.ErrorRecord]::new([Exception]::new('Try again.'), 'StrongboxKeysBlocked', 'ResourceBusy', $null) }
+        Set-Answers $script:save, $script:pasteSaved
+        $run = Invoke-KeyCommand
+        Assert-Refused $run.Error 'StrongboxKeysBlocked' 'were written.*Delete no entry'
+        $run.Error.Exception.Message | Should -Not -Match 'delete it|Try again'
         $run.Said | Should -Not -Match 'Done'
     }
 
@@ -345,11 +403,12 @@ Describe 'Keys that exist' {
         Assert-Refused (Invoke-KeyCommand).Error 'StrongboxKeysExist'
     }
 
-    It 'replaces them with -Replace, and says first and last that older backups need the older key' {
-        $null = New-Keys
+    It 'replaces them with -Replace, and says first and last to keep the entry of the older key' {
+        $old = Get-Entries (New-Keys).Said
         $first = Read-Keys
         $run = New-Keys @{ Replace = $true }
-        [regex]::Matches($run.Said, 'older').Count | Should -BeGreaterOrEqual 2
+        [regex]::Matches($run.Said, "Keep the entry '$old' too").Count | Should -Be 2
+        Get-Entries $run.Said | Should -HaveCount 2
         $second = Read-Keys
         $second.RecoveryRecipient | Should -Not -Be $first.RecoveryRecipient
         $second.CheckKey | Should -Not -Be $first.CheckKey
@@ -360,13 +419,38 @@ Describe 'Keys that exist' {
         $before = [IO.File]::ReadAllBytes($script:keys)
         Set-Answers $script:save, $script:stop
         $run = Invoke-KeyCommand @{ Replace = $true }
-        Assert-Refused $run.Error 'StrongboxKeyNotSaved' 'stay in use'
+        Assert-Refused $run.Error 'StrongboxKeyNotSaved' 'has not changed'
         [IO.File]::ReadAllBytes($script:keys) | Should -Be $before
     }
 
     It 'speaks of older backups when only the backups are left' {
         $null = New-Item -ItemType File -Force -Path (Join-Path $env:STRONGBOX_HOME 'backups' 'strongbox-x.age')
-        (New-Keys).Said | Should -Match 'older'
+        [regex]::Matches((New-Keys).Said, 'Keep any other strongbox-recovery entry').Count | Should -Be 2
+    }
+
+    It 'says to keep other entries when this PC shows no older keys, and when it cannot tell which' {
+        (New-Keys).Said | Should -Match 'Keep any other strongbox-recovery entry'
+        [IO.File]::WriteAllText($script:keys, 'x')
+        (New-Keys @{ Replace = $true }).Said | Should -Match 'Keep any other strongbox-recovery entry'
+    }
+
+    It 'has both entries kept when a replacement does not read back' {
+        $old = Get-Entries (New-Keys).Said
+        Mock -ModuleName Strongbox Write-StrongboxFile { [IO.File]::WriteAllBytes($Path, [byte[]](1, 2, 3)) }
+        Set-Answers $script:save, $script:pasteSaved
+        $run = Invoke-KeyCommand @{ Replace = $true }
+        Assert-Refused $run.Error 'StrongboxKeysDamaged' "Keep the entry '$old' too"
+        Get-Entries $run.Error.Exception.Message | Should -HaveCount 2
+        $run.Error.Exception.Message | Should -Not -Match 'delete it|still opens the backups you have'
+    }
+
+    It 'says that nothing was written when another program holds the file at the write' {
+        $old = Get-Entries (New-Keys).Said
+        $script:fake.Path = $script:keys
+        Set-Answers $script:save, { param($Fake) $Fake.Hold = [IO.File]::Open($Fake.Path, 'Open', 'ReadWrite', 'None'); $Fake.Manager }
+        try { $run = Invoke-KeyCommand @{ Replace = $true } } finally { $script:fake.Hold.Dispose() }
+        Assert-Refused $run.Error 'StrongboxKeysBlocked' 'Nothing was written.*delete it'
+        Get-Entries $run.Error.Exception.Message | Should -Not -Contain $old
     }
 
     It 'does not replace keys that another run wrote meanwhile <Case>' -ForEach @(@{ Case = 'without -Replace'; Options = @{} }, @{ Case = 'with -Replace'; Options = @{ Replace = $true } }) {

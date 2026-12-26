@@ -8,9 +8,10 @@ function New-StrongboxAgeKey {
     $key[0]
 }
 
-function Wait-StrongboxKeySaved {
+function Read-StrongboxStepAnswer {
     # Hidden, because someone may paste the key here by mistake.
-    $typed = Read-Host -Prompt 'Press Enter once it is saved, or type stop' -AsSecureString
+    param([Parameter(Mandatory)][string] $Prompt)
+    $typed = Read-Host -Prompt $Prompt -AsSecureString
     [Net.NetworkCredential]::new('', $typed).Password
 }
 
@@ -26,6 +27,20 @@ function Clear-StrongboxClipboardKey {
         Start-Sleep -Milliseconds 500
     }
     $false
+}
+
+function Get-StrongboxRecoveryEntryName {
+    # Made from the public key, so that no two keys share a name and the name of the key in use can be told from its file.
+    param([Parameter(Mandatory)][string] $Recipient)
+    $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($script:StrongboxUtf8.GetBytes($Recipient)))
+    "strongbox-recovery-$($hash.Substring(0, 8).ToLowerInvariant())"
+}
+
+function Test-StrongboxSameBytes {
+    # Null stands for a file that does not exist.
+    param([AllowNull()][AllowEmptyCollection()][byte[]] $First, [AllowNull()][AllowEmptyCollection()][byte[]] $Second)
+    if ($null -eq $First -or $null -eq $Second) { return $null -eq $First -and $null -eq $Second }
+    [Linq.Enumerable]::SequenceEqual($First, $Second)
 }
 
 function New-StrongboxRecoveryKey {
@@ -59,73 +74,109 @@ function New-StrongboxRecoveryKey {
     $before = Read-StrongboxFile -Path $path
     $backups = [IO.Path]::Combine($storeHome, 'backups')
     $older = $null -ne $before -or ([IO.Directory]::Exists($backups) -and [IO.Directory]::GetFiles($backups, '*.age').Length)
-    $entry = "strongbox-recovery-$([datetime]::Now.ToString('yyyy-MM-dd-HHmm', [cultureinfo]::InvariantCulture))"
-    $unchanged = "$($null -ne $before ? 'The backup keys from before stay in use.' : 'No backup can be made yet.') If you saved an entry '$entry', delete it: no backup uses that key."
-
     $check = New-StrongboxAgeKey
     $key = New-StrongboxAgeKey
     $recipient = Get-StrongboxRecipient -Key $key
+    $entry = Get-StrongboxRecoveryEntryName -Recipient $recipient
+    $oldEntry = $null
+    if ($null -ne $before) { try { $oldEntry = Get-StrongboxRecoveryEntryName -Recipient (Read-StrongboxBackupKeys).RecoveryRecipient } catch { } }
+    $keepOld = $oldEntry ? "Keep the entry '$oldEntry' too: the backups made with its key open with no other key." : 'Keep any other strongbox-recovery entry you have: older backups may need its key.'
+    # True only while backup-keys.json cannot hold this run's key. After a write that may have worked, $keepAll is said.
+    $unused = "If you saved the entry '$entry', delete it: no backup uses its key."
+    $keepAll = "Delete no entry. Keep the entry '$entry'. $keepOld Then run this command again with -Replace."
     $done = $false
     try {
-        Set-StrongboxClipboard -Value $key
-        if ($older) { Write-Host 'The backups made so far open only with the older recovery key. Keep its entry, and save this key as a new one.' }
+        if ($older) { Write-Host $keepOld }
         Write-Host @"
 
-Step 1 of 2: save the key
-
-A new recovery key is on the clipboard. If this PC is lost, it is the only thing that opens your backups. It is not
+This makes the key that opens your backups if this PC is lost. You save it in Google Password Manager. It is not
 shown here and not kept on this PC.
 
-In Google Password Manager (passwords.google.com), add a new entry:
-  Site      any address you will recognise, such as strongbox.local
-  Username  $entry
-  Password  paste the key
-Save the entry. Keep this window open until the last step: closing it leaves the key on the clipboard.
+Step 1 of 3: prepare the entry
+  1. Open passwords.google.com and add a new password.
+  2. As the site, type strongbox.local
+  3. As the username, type or copy $entry
+  4. Leave the password empty and the form open.
 
 "@
-        if ((Wait-StrongboxKeySaved).Trim() -eq 'stop') {
-            throw (New-StrongboxError -Id 'StrongboxKeyNotSaved' -Category OperationStopped -Message "Stopped. Nothing was written. $unchanged")
+        if ((Read-StrongboxStepAnswer -Prompt 'Press Enter to copy the key, or type stop').Trim() -eq 'stop') {
+            throw (New-StrongboxError -Id 'StrongboxKeyNotSaved' -Category OperationStopped -Message 'Stopped. Your backup setup has not changed. Close the form without saving it.')
+        }
+
+        try {
+            Set-StrongboxClipboard -Value $key -MarksRequired
+        } catch {
+            throw (New-StrongboxError -Id 'StrongboxClipboardFailed' -Category ResourceUnavailable -Message "$($_.Exception.Message) Your backup setup has not changed. Close the form without saving it, and run this command again.")
+        }
+        Write-Host @"
+
+Step 2 of 3: save the key
+  1. The key is on the clipboard now. Paste it into the password field.
+  2. Save the entry.
+
+Until it is saved, copy nothing else and keep this window open. If something else gets pasted, type stop and run this
+command again.
+
+"@
+        if ((Read-StrongboxStepAnswer -Prompt 'Press Enter once it is saved, or type stop').Trim() -eq 'stop') {
+            throw (New-StrongboxError -Id 'StrongboxKeyNotSaved' -Category OperationStopped -Message "Stopped. Your backup setup has not changed. $unused")
         }
         if (-not (Clear-StrongboxClipboardKey -Key $key)) {
-            throw (New-StrongboxError -Id 'StrongboxClipboardFailed' -Category ResourceUnavailable -Message "Nothing was written: the key could not be taken off the clipboard, so pasting it would not show that it is saved. $unchanged")
+            throw (New-StrongboxError -Id 'StrongboxClipboardFailed' -Category ResourceUnavailable -Message "Nothing was written: the key could not be taken off the clipboard, so pasting it would not show that it is saved. $unused Then run this command again.")
         }
 
         Write-Host @"
 
-Step 2 of 2: prove that it is saved
+Step 3 of 3: check that it is saved
+  1. Reload the Password Manager page.
+  2. Open the entry $entry
+  3. Copy its password.
+  4. Paste it here and press Enter. It stays hidden.
 
-The key is off the clipboard now, and backups do not use it yet. Reload the Password Manager page, open the entry
-'$entry', copy its password and paste it here. It stays hidden.
-
-This command cannot see where a paste comes from. Take it from the saved entry and from nowhere else: that is the only
-proof that the key is really there. If the entry is not there, type stop and start again.
+Copy it from the saved entry only: this command cannot see where a paste comes from. If the entry is missing, type stop
+and run this command again.
 
 "@
         while ($true) {
             $pasted = Read-StrongboxRecoveryKey
             if ($pasted.Trim() -eq 'stop') {
-                throw (New-StrongboxError -Id 'StrongboxKeyNotSaved' -Category OperationStopped -Message "Stopped. Nothing was written. $unchanged")
+                throw (New-StrongboxError -Id 'StrongboxKeyNotSaved' -Category OperationStopped -Message "Stopped. Your backup setup has not changed. $unused")
             }
             $public = $null
             try { $public = Get-StrongboxRecipient -Key $pasted } catch { if ($_.FullyQualifiedErrorId -notlike 'StrongboxKeyRefused*') { throw } }
             if ($public -ceq $recipient) { break }
-            Write-Host "That is not the key this command made, and nothing was written. Copy the password of '$entry' and paste it again, or type stop."
+            Write-Host "That is not the new key. Copy the password of '$entry' and paste it again. If that fails too, type stop and run this command again."
         }
 
         $lock = Enter-StrongboxLock -StoreHome $storeHome
         try {
-            $now = Read-StrongboxFile -Path $path
-            if (($null -eq $now) -ne ($null -eq $before) -or ($null -ne $now -and -not [Linq.Enumerable]::SequenceEqual([byte[]]$now, [byte[]]$before))) {
-                throw (New-StrongboxError -Id 'StrongboxKeysExist' -Category ResourceExists -Message "Nothing was written: the backup keys on this PC were changed while this command ran, and those stay in use. If you saved an entry '$entry', delete it: no backup uses that key.")
+            try {
+                $now = Read-StrongboxFile -Path $path
+            } catch {
+                throw (New-StrongboxError -Id 'StrongboxKeysBlocked' -Category ResourceBusy -Message "Nothing was written: '$path' cannot be opened, perhaps because another program is using it ($($_.Exception.GetBaseException().GetType().Name)). $unused Close that program, then run this command again.")
+            }
+            if (-not (Test-StrongboxSameBytes $now $before)) {
+                throw (New-StrongboxError -Id 'StrongboxKeysExist' -Category ResourceExists -Message "Nothing was written: the backup keys on this PC were changed while this command ran, and those stay in use. $unused")
             }
             try {
                 Write-StrongboxFile -Path $path -Bytes (ConvertTo-StrongboxBackupKeyBytes -CheckKey $check -RecoveryRecipient $recipient)
             } catch {
-                throw (New-StrongboxError -Id 'StrongboxWriteFailed' -Category WriteError -Message "Nothing was written: '$path' could not be written or replaced ($($_.Exception.GetBaseException().GetType().Name)). $unchanged")
+                $fault = $_.Exception.GetBaseException().GetType().Name
+                $same = $false
+                try { $same = Test-StrongboxSameBytes (Read-StrongboxFile -Path $path) $before } catch { }
+                $message = $same ? "Nothing was written: '$path' could not be written or replaced ($fault). $unused" : "Writing '$path' failed ($fault), and it may hold the new backup keys all the same. $keepAll"
+                throw (New-StrongboxError -Id 'StrongboxWriteFailed' -Category WriteError -Message $message)
             }
-            $kept = Read-StrongboxBackupKeys
+            try {
+                $kept = Read-StrongboxBackupKeys
+            } catch {
+                if ($_.FullyQualifiedErrorId -like 'StrongboxKeysBlocked*') {
+                    throw (New-StrongboxError -Id 'StrongboxKeysBlocked' -Category ResourceBusy -Message "The new backup keys were written to '$path', and could not be checked, perhaps because another program is using the file. $keepAll")
+                }
+                $kept = $null
+            }
             if ($kept.CheckKey -cne $check -or $kept.RecoveryRecipient -cne $recipient) {
-                throw (New-StrongboxError -Id 'StrongboxKeysDamaged' -Category InvalidData -Message "The backup keys were written to '$path', and something else was read back. Run this again with -Replace.")
+                throw (New-StrongboxError -Id 'StrongboxKeysDamaged' -Category InvalidData -Message "The new backup keys were written to '$path', and something else was read back. $keepAll")
             }
         } finally { Exit-StrongboxLock -Lock $lock }
         $done = $true
@@ -134,10 +185,10 @@ proof that the key is really there. If the entry is not there, type stop and sta
         $cleared = Clear-StrongboxClipboardKey -Key $key
         if (-not $cleared) { [Console]::Error.WriteLine('Strongbox: the clipboard could not be cleared, so it may still hold the recovery key. Copy something else now.') }
         if ($done) {
-            Write-Host "`nDone. The key you saved is the right one, and backups made from now on open with it."
-            if ($cleared) { Write-Host 'It is no longer on the clipboard.' }
-            Write-Host "Your browser's own copy may be in Windows' clipboard history. Press Win+V, and delete it there if you see it."
-            if ($older) { Write-Host 'Backups made before now still need the older recovery key. Do not delete its entry.' }
+            Write-Host "`nDone. Keep the entry '$entry': its key opens every backup made from now on."
+            Write-Host $keepOld
+            if ($cleared) { Write-Host 'The key is no longer on the clipboard.' }
+            Write-Host "Your browser's copy may be in Windows' clipboard history. Press Win+V, and delete it there if you see it."
         }
     }
 }
