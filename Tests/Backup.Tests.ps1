@@ -644,7 +644,7 @@ Describe 'Importing into a store that is there' {
         Send 'c'
         $null = Import @{ Force = $true }
         Get-States | Should -Be 'a=may hold', 'c=current', '=unknown'
-        "$(Set-StrongboxSecret -Name 'b' -Value 'made-up-next' 6>&1)" | Should -Match "'api'.*may hold a copy of 'b'"
+        "$(Set-StrongboxSecret -Name 'b' -Value 'made-up-next' 6>&1)" | Should -Match "'api'.*may hold an old copy of 'b'"
         $later = Join-Path $TestDrive "$([guid]::NewGuid().ToString('N')).age"
         $null = Export-StrongboxBackup -Path $later
         Use-NewHome
