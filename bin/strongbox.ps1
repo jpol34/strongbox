@@ -38,7 +38,8 @@ The store
                                    joined with a line feed; 'Get-Content -Raw' keeps a file's own line ends. When a
                                    program pipes in other letters than plain ASCII, run this first:
                                    [Console]::OutputEncoding = [Text.UTF8Encoding]::new()
-                                   In PowerShell, put single quotes around a value or a note given as an argument
+                                   In PowerShell, put single quotes around a value or a note given as an argument.
+                                   A background job takes only '-' with a pipeline, or --from-clipboard, as last word
       --from-clipboard             Take the value from the clipboard, and clear the clipboard afterwards
       --purpose X, --owner X       Notes, kept beside the value. Empty text clears one
       --scope project              Store it for one project, where it hides a global secret of the same name
@@ -107,6 +108,8 @@ function Test-Typed {
 function Test-CutCall {
     # Whether PowerShell can have cut a word without a mark, in this call or in one that passed its words on: after a bare
     # '--', which it drops, or where two words touch, as in 'a'b. The words do not show either, so the calls are read.
+    # A function that declares its parameters passes on the two halves of -a:b without their mark.
+    param([object[]] $Items)
     foreach ($frame in Get-PSCallStack) {
         $call = $frame.InvocationInfo.Statement
         # An older PowerShell does not give the call. It is empty where there is none.
@@ -118,6 +121,7 @@ function Test-CutCall {
         foreach ($word in $typed.CommandElements | Select-Object -Skip 1) {
             # A bare '--' is a parameter whose name is a dash. A script block never passes for a text.
             if ($word -is [Management.Automation.Language.CommandParameterAst] -and $word.ParameterName -match '\A[-\u2013-\u2015]\z') { return $true }
+            if ($word -is [Management.Automation.Language.CommandParameterAst] -and $word.Extent.Text -match '\A[^:]+:' -and $Items -ccontains $Matches[0]) { return $true }
             if ($word.Extent.StartOffset -eq $end -and $word -isnot [Management.Automation.Language.ScriptBlockExpressionAst]) { return $true }
             $end = $word.Extent.EndOffset
         }
@@ -130,11 +134,11 @@ function ConvertTo-WordList {
     # place, so each has to be certain and none is put together from pieces.
     param([object[]] $Items)
     if ($Items.Count -and $Items[0] -eq 'set') {
-        $isCertain = -not (Test-CutCall)
+        $isCertain = -not (Test-CutCall $Items)
         # -h only shows the help.
         foreach ($item in $Items) { $isCertain = $isCertain -and ((Test-Typed $item) -or ($item -is [string] -and $item -eq '-h')) }
         if (-not $isCertain) {
-            $message = 'Nothing was stored: PowerShell did not pass a word on as the one text that was typed. Put single quotes around the value and each note, also around a number, and leave out a bare --. Or pass - and pipe the value in, as for several lines.'
+            $message = 'Nothing was stored: PowerShell did not pass a word on as the one text that was typed. Put single quotes around the value and each note, also around a number, and leave out a bare --. Do so in this call and in the call of any script or function that runs it. If that does not help, pass - and pipe the value in.'
             throw [Management.Automation.ErrorRecord]::new([InvalidOperationException]::new($message), 'StrongboxCommandRefused', 'InvalidArgument', $null)
         }
         return $Items | ForEach-Object { ConvertTo-Text $_ }
@@ -274,6 +278,12 @@ function Get-StoredName {
 function Read-NewValue {
     # The value for 'set', from the one place that was named.
     param([string] $Name, [string[]] $Words, [hashtable] $Options)
+    # PowerShell runs what stands before an unquoted & as a background job, which gets neither the rest of the line nor the
+    # calls that Test-CutCall reads. Only a last word that is known can be told from the first part of one.
+    $isGiven = $Words.Count -gt 1 -and -not ($isPiped -and $Words[1] -eq '-')
+    if ($Host.Name -eq 'ServerRemoteHost' -and ($isGiven -or $rest[-1] -notin '-', '--from-clipboard', '--real')) {
+        throw 'Nothing was stored: this is a background job, or a remote session. PowerShell starts a job at an & without quotes, and cuts the word there. Put single quotes around the value and each note. If that does not help, pipe the value in and make - the last word.'
+    }
     $isPerson = & $module { Test-StrongboxInteractive }
     if ($Options['--from-clipboard']) {
         if ($Words.Count -gt 1) { throw 'Nothing was stored: give a value or --from-clipboard, not both.' }

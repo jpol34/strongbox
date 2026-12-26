@@ -405,9 +405,77 @@ function Get-StrongboxClipboard { [IO.File]::ReadAllText('$clipboardFile') }
             Get-Count | Should -Be 0
         }
 
+        It 'refuses "<Words>" through a function that declares <Rest>, and stores nothing' -ForEach @(
+            foreach ($rest in '$Rest', '[string[]] $Rest') {
+                foreach ($words in '--purpose -tok:made-up', '--owner -tok:made-up', '--purpose -tok: made-up', "--purpose $([char]0x2013)tok:made-up", '--purpose -tok:made:up', '--purpose -tok[made-up]') {
+                    @{ Rest = $rest; Words = $words }
+                }
+            }
+        ) {
+            $result = Invoke-Typed 'x' 'profile function' "function outer { param([Parameter(ValueFromRemainingArguments)] $Rest) strongbox @Rest }; outer set made.key $Words; exit `$LASTEXITCODE; "
+            $result.Err | Should -Match 'Nothing was stored: PowerShell did not pass a word on'
+            # The error view breaks the message into lines, with a bar before each.
+            $result.Err -replace '([\s|]|\e\[[\d;]*m)+', ' ' | Should -Match 'in the call of any script or function that runs it'
+            $result.Err | Should -Not -Match 'made-up|tok'
+            Get-Count | Should -Be 0
+        }
+
+        It 'stores <Value> for "<Line>" through functions of the caller' -ForEach @(
+            @{ Line = "outer set made.key '-tok:' --purpose x"; Value = '-tok:' }
+            @{ Line = "outer set made.key 'made-up' --purpose '-tok:x'"; Value = 'made-up' }
+            @{ Line = "Deploy -Path:'made-up'"; Value = 'made-up' }
+        ) {
+            $functions = 'function outer { param([Parameter(ValueFromRemainingArguments)] $Rest) strongbox @Rest }; function Deploy { param($Path) strongbox set made.key $Path }; '
+            (Invoke-Typed 'x' 'profile function' "$functions$Line; exit `$LASTEXITCODE; ").Err | Should -Not -Match 'Nothing was stored'
+            Get-Stored 'made.key' | Should -BeExactly $Value
+        }
+
+        It 'takes a value in a background job only from the pipeline or the clipboard: <Case>' -ForEach @(
+            @{ Case = 'words that can be cut'; Lines = [ordered]@{
+                    'cut.value'  = "strongbox set cut.value made-up&'word'"
+                    'cut.quoted' = "strongbox set cut.quoted 'made-up'&word"
+                    'cut.note'   = "'made-up' | strongbox set cut.note - --purpose made-up&word"
+                    'cut.block'  = "Start-Job { strongbox set cut.block --purpose 'tok'made-up }"
+                }
+            }
+            # Without a pipeline, a '-' would read what PowerShell sends the job.
+            @{ Case = 'a - without a pipeline'; Lines = [ordered]@{ 'cut.dash' = 'strongbox set cut.dash -&word' } }
+            @{ Case = 'a pipeline'; Lines = [ordered]@{
+                    'good.pipe'  = "'made-up' | strongbox set good.pipe - &"
+                    'good.note'  = "'made-up' | strongbox set good.note --purpose 'a b' - &"
+                    'good.block' = "Start-Job { 'made-up' | strongbox set good.block - }"
+                }
+            }
+        ) {
+            # In a process of its own, because a job keeps redirected output open until it is removed.
+            $script = Join-Path $folder 'jobs.ps1'
+            Set-Content -LiteralPath $script -Encoding utf8BOM -Value (@'
+function word { }
+function Show-Job([string] $Name, [object[]] $Made) {
+    $job = $Made | Where-Object { $_ -is [Management.Automation.Job] }
+    try {
+        $null = $job | Wait-Job -Timeout 20
+        $said = $job | Receive-Job 2>&1 | ForEach-Object { "$_ $($_ | Format-List * -Force | Out-String -Width 4000)" }
+        "$Name $($job.State) $($said -join ' ' -replace '\s+', ' ')"
+    } finally { $job | Remove-Job -Force }
+}
+'@ + "`n" + (($Lines.Keys | ForEach-Object { "Show-Job '$_' `$($($Lines[$_]))" }) -join "`n"))
+            $result = Start-Program (Join-Path $PSHOME 'pwsh.exe') '-NoProfile', '-File', $script
+            $said = $result.Out.TrimEnd("`n") -split "`n"
+            $said.Count | Should -Be $Lines.Count
+            foreach ($line in $said -like 'cut.*') {
+                $line | Should -Match 'Nothing was stored: this is a background job'
+                $line | Should -Not -Match 'made-up|word&|tok'
+            }
+            $good = @($Lines.Keys -like 'good.*')
+            Get-Count | Should -Be $good.Count
+            foreach ($name in $good) { Get-Stored $name | Should -BeExactly 'made-up' }
+            if ('good.note' -in $good) { (Get-Record 'good.note').Purpose | Should -BeExactly 'a b' }
+        }
+
         It 'stores a dash word exactly or not at all, whatever character it holds' {
             # One process for all: a line per word, as the value and as a note. The made-up name of each is its number.
-            # Not '&': it makes the whole line a job in another process, which does not have the function.
+            # Not '&': it makes the line a job in another process, which has a test of its own.
             $signs = @(0x21..0x7E | ForEach-Object { [char]$_ } | Where-Object { -not [char]::IsAsciiLetterOrDigit($_) -and $_ -ne '&' }) + '7', 'x' + @(0x2013..0x2015 | ForEach-Object { [char]$_ })
             $typed = @(
                 foreach ($sign in $signs) { "-${sign}ab"; "-a${sign}b"; "-ab$sign" }
