@@ -555,7 +555,7 @@ jobs:
           # <check> <pattern>
           says() {
             "deploy/lapis/vaultwarden/checks/$1" | tee "$RUNNER_TEMP/said"
-            grep -qE "^$2" "$RUNNER_TEMP/said" || fail "the check $1 does not say $2"
+            grep -qE "^$2" "$RUNNER_TEMP/said" || fail "the check $1 does not say '$2' but: $(cat "$RUNNER_TEMP/said")"
           }
           says service 'ok '
           says certificate 'ok '
@@ -564,20 +564,36 @@ jobs:
           # Wrong sign-ins with a name that exists and one that does not, from made-up addresses.
           sign_in() {
             curl -s -m 20 -o /dev/null -w '%{http_code}' --cacert "$HOME/.local/share/strongbox-lapis/tls/ca.pem" \
-              -H "CF-Connecting-IP: $1" -H 'Bitwarden-Client-Version: 2026.12.0' \
-              --data-urlencode "username=$2" -d password=made-up-wrong -d grant_type=password -d client_id=web \
+              -H "CF-Connecting-IP: $1" -H 'Bitwarden-Client-Version: 2026.12.0' "${@:2}" -d client_id=web \
               -d 'scope=api offline_access' -d device_identifier=00000000-0000-4000-8000-000000000001 \
               -d device_name=made-up -d device_type=9 \
               "https://localhost:$(cat deploy/lapis/vaultwarden/port)/identity/connect/token"
           }
-          for last in 1 2 3 4; do
+          # <address> <name>
+          password() { sign_in "$1" --data-urlencode "username=$2" -d password=made-up-wrong -d grant_type=password; }
+          # <address> <token> A sign-in with a passkey that does not exist.
+          passkey() { sign_in "$1" -d grant_type=webauthn --data-urlencode "token=$2" -d device_response=made-up; }
+          [ "$(passkey 198.51.100.4 made-up)" = 400 ] || fail 'a passkey without a token is not answered with 400'
+          sleep 1
+          says sign-ins 'ok 1 failed'
+          token=$(curl -s -m 20 --cacert "$HOME/.local/share/strongbox-lapis/tls/ca.pem" \
+            "https://localhost:$(cat deploy/lapis/vaultwarden/port)/identity/accounts/webauthn/assertion-options" |
+            jq -er .token) || fail 'no token for a passkey'
+          [ "$(passkey 198.51.100.4 "$token")" = 400 ] || fail 'a wrong passkey is not answered with 400'
+          sleep 1
+          says sign-ins 'ok 2 failed'
+          grep -F 'webauthn_login' "$log"
+          for last in 1 2 3; do
             for name in made-up@example.com made-up@example.com nobody@example.com nobody@example.com nobody@example.com; do
-              [ "$(sign_in "198.51.100.$last" "$name")" = 400 ] || fail 'a wrong sign-in is not answered with 400'
+              [ "$(password "198.51.100.$last" "$name")" = 400 ] || fail 'a wrong sign-in is not answered with 400'
             done
+          done
+          for _ in 1 2 3; do
+            [ "$(password 198.51.100.4 nobody@example.com)" = 400 ] || fail 'a wrong sign-in is not answered with 400'
           done
           sleep 1
           says sign-ins 'ok 20 failed'
-          [ "$(sign_in 198.51.100.1 nobody@example.com)" = 429 ] || fail 'a sixth sign-in is answered'
+          [ "$(password 198.51.100.1 nobody@example.com)" = 429 ] || fail 'a sixth sign-in is answered'
           sleep 1
           says sign-ins 'bad 21 failed'
           ! grep -e 198.51 -e example "$RUNNER_TEMP/said" || fail 'the check shows an address or a name'
@@ -597,6 +613,11 @@ jobs:
           printf '[Service]\nRuntimeMaxSec=15s\n' >"$drop_in/short.conf"
           systemctl --user daemon-reload
           systemctl --user restart "$unit"
+          says service 'ok '
+          # The check excuses a service that has just started only when its last result was good.
+          deploy/lapis/shared/write-health
+          grep -q '"vaultwarden/service", "level": "ok"' "$HOME/.local/state/strongbox-lapis/health.json" ||
+            fail 'the health file does not say that the service is well'
           for _ in $(seq 300); do
             if [ "$(systemctl --user show -p SubState --value "$unit")" = auto-restart ]; then break; fi
             sleep 0.1

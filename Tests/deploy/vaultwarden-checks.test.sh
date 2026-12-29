@@ -133,6 +133,18 @@ well
 for name in service certificate sign-ins; do
     check "$name: a device without Vaultwarden is no alarm" says $name note 'not installed'
 done
+ln -s "$work/away" "$state/current"
+check "programs that are gone are not a device without them: service" says service bad 'run install.sh vaultwarden'
+check "certificate" says certificate bad 'openssl is missing'
+check "sign-ins" says sign-ins bad 'has no log'
+check "backup" says backup bad 'never backed up'
+rm "$state/current"
+ln -s "$work/away" "$units/vaultwarden.service"
+check "nor is a unit that is gone: service" says service bad 'run install.sh vaultwarden'
+check "certificate" says certificate bad 'openssl is missing'
+check "sign-ins" says sign-ins bad 'has no log'
+check "backup" says backup bad 'never backed up'
+rm "$units/vaultwarden.service"
 ln -s "$work/set" "$state/current"
 check "a service that is not linked is bad" says service bad 'run install.sh vaultwarden'
 check "a certificate that was never made is bad" says certificate bad ca.pem
@@ -140,7 +152,11 @@ check "no log is bad" says sign-ins bad 'has no log'
 ln -s "$lane/units/vaultwarden.service" "$units/"
 
 # The service.
-sed -i 's/^patience=10 /patience=3 /' "$lane/checks/service"
+sed -i 's/^patience=10 /patience=3 /' "$lane/checks/service" "$lane/checks/sign-ins"
+# A machine that has just started has not run for as long as the units below.
+uptime=100000
+echo "$uptime.50 1.00" >"$work/uptime"
+sed -i "s|/proc/uptime|$work/uptime|" "$lane/checks/service" "$lane/checks/sign-ins"
 certificates 824 825
 serve
 check "a service that is well is good" says service ok 'sign-ups are closed'
@@ -175,6 +191,8 @@ check "a server that hangs is bad" says service bad '/alive gives no answer'
 well
 mv "$tls/ca.pem" "$work/ca.kept"
 check "without the CA it is bad" says service bad 'CA of this device cannot be read'
+: >"$tls/ca.pem"
+check "with an empty one too" says service bad 'CA of this device cannot be read'
 mv "$work/ca.kept" "$tls/ca.pem"
 cp "$tls/ca.pem" "$work/ca.kept"
 certificates 824 825
@@ -194,21 +212,53 @@ for active in activating deactivating; do
     unit vaultwarden ActiveState=$active Result=timeout
     check "the monthly restart is no alarm while $active" says service note 'monthly restart'
 done
+# <seconds> [option of the unit]... The service runs since then.
+runs_for() {
+    unit vaultwarden ActiveState=active Result=success "ActiveEnterTimestampMonotonic=$(((uptime - $1) * 1000000))"
+}
+# <level> <text> What the last run of write-health wrote.
+last_said() { printf '    { "name": "vaultwarden/service", "level": "%s", "since": "2026-01-01T00:00:00Z", "text": "%s" }\n' "$@" >"$health"; }
+health=$HOME/.local/state/strongbox-lapis/health.json
+runs_for 20
+check "a service that has just started and does not answer yet is no alarm" says service note 'just started'
+last_said ok 'made up'
+check "also after a good run" says service note 'just started'
+last_said note 'Vaultwarden is in its monthly restart'
+check "and after the note of the monthly restart" says service note 'just started'
+last_said note 'Vaultwarden has just started and does not answer yet'
+check "at the next run it is bad, also when it started once more" says service bad 'gives no answer'
+last_said bad 'made up'
+check "and stays bad" says service bad 'gives no answer'
+last_said ok 'made up'
+runs_for 90
+check "one that runs for longer is bad at once" says service bad 'gives no answer'
+rm "$health"
+runs_for 20
+serve
+certificates 824 825
+check "another certificate is bad at once" says service bad 'does not fit'
 well
 serve 1.5
 check "a start that is under way is waited for" says service ok
 unit vaultwarden ActiveState=inactive
 
 # The server for the first account.
-read -r now _ </proc/uptime
 shut
-entered() { unit vaultwarden-open-signups "ActiveState=$1" "ActiveEnterTimestampMonotonic=$(((${now%.*} - $2) * 1000000))"; }
+entered() { unit vaultwarden-open-signups "ActiveState=$1" "ActiveEnterTimestampMonotonic=$(((uptime - $2) * 1000000))"; }
 entered active 5
 check "sign-ups for the first account are no alarm" says service note 'for the first account'
 entered deactivating 5
 check "nor while they close" says service note 'for the first account'
 entered active 1000
 check "past their time they are" says service bad 'open for too long'
+for since in '' -5 0x; do
+    unit vaultwarden-open-signups ActiveState=active "ActiveEnterTimestampMonotonic=$since"
+    check "and when their time cannot be read ('$since')" says service bad 'cannot be told for how long'
+done
+echo >"$work/uptime"
+entered active 5
+check "also when that of the device cannot" says service bad 'cannot be told for how long'
+echo "$uptime.50 1.00" >"$work/uptime"
 unit vaultwarden-open-signups ActiveState=failed ActiveEnterTimestampMonotonic=1
 check "once they ended the service counts" says service bad 'does not run'
 touch "$work/no-systemctl"
@@ -270,9 +320,32 @@ check "a day later they are good again" says sign-ins ok '3 failed'
 } >"$log"
 check "a wrong key, code and a try past the limit count" says sign-ins ok '4 failed'
 {
+    line '1 hour ago' vaultwarden::api::core::webauthn_login 'Invalid credential. IP: 192.0.2.7.'
+    line '1 hour ago' vaultwarden::api::core::webauthn_login \
+        'The token associated with your request is invalid or has expired. A valid token is required to continue.'
+} >"$log"
+check "a passkey that is refused counts" says sign-ins ok '2 failed'
+{
+    line '1 hour ago' vaultwarden::api::core::two_factor::authenticator 'TOTP code is not a number'
+    line '1 hour ago' vaultwarden::api::core::two_factor::webauthn "Can't recover login challenge"
+    line '1 hour ago' vaultwarden::api::core::two_factor::webauthn 'Credential not present'
+    line '1 hour ago' error 'Webauthn.'
+    line '1 hour ago' error 'Serde.'
+    line '1 hour ago' error '2FA Remember token not provided or expired'
+    line '1 hour ago' error 'Invalid two factor provider'
+    line '1 hour ago' vaultwarden::api::identity 'Invalid two factor provider'
+} >"$log"
+check "every refused second factor counts" says sign-ins ok '8 failed'
+line '1 hour ago' error 'IP: 192.0.2.7. Username: (hidden)' >"$log"
+check "an app that is too old counts" says sign-ins ok '1 failed'
+{
     times 30 line '1 hour ago' vaultwarden::api::identity 'Registration not allowed or user already exists'
     times 30 line '1 hour ago' vaultwarden::ratelimit 'Too many requests'
     times 30 line '1 hour ago' error '2FA token not provided'
+    times 30 line '1 hour ago' vaultwarden::auth 'Token is invalid'
+    times 30 line '1 hour ago' error 'Unable to refresh login credentials: Invalid refresh token'
+    times 30 line '1 hour ago' vaultwarden::api::core::webauthn_login 'Unable to complete WebAuthn registration.'
+    times 30 line '1 hour ago' vaultwarden::api::core::accounts "AuthRequest doesn't exist. User not found"
     times 30 line '1 hour ago' panic "thread 'made-up' panicked at 'IP: made up'"
 } >"$log"
 check "nothing else does, also not what the check of sign-ups causes" says sign-ins ok '0 failed'
@@ -284,7 +357,44 @@ check "also in the moment when there is no other" says sign-ins ok '15 failed'
 times 2 wrong_password '5 hours ago' >"$log.1"
 : >"$log"
 check "a log that fills up within a day is bad" says sign-ins bad 'fills up within a day'
-rm "$log" "$log.1"
+{ line '2 years' start 'made up'; times 3 wrong_password '20 days ago'; } >"$log.1"
+times 2 wrong_password '1 hour ago' >"$log"
+check "a line from a clock that was ahead does not make a full log" says sign-ins ok '2 failed'
+rm "$log.1"
+times 21 wrong_password '2 hours' >"$log"
+check "failures from before a change of the time zone count" says sign-ins bad '21 failed'
+
+# A log that is no longer written.
+wrong_password '3 days ago' >"$log"
+touch -d '3 days ago' "$log"
+runs_for 7200
+check "a log that is no longer written is bad" says sign-ins bad 'no longer written'
+touch -d '3 days' "$log"
+check "one with a time ahead too" says sign-ins bad 'no longer written'
+: >"$log"
+touch -d '2 hours ago' "$log"
+check "an empty one too" says sign-ins bad 'no longer written'
+times 21 wrong_password '1 hour ago' >"$log"
+touch -d '2 hours ago' "$log"
+check "what it holds still counts" says sign-ins bad '21 failed'
+wrong_password '3 days ago' >"$log"
+touch -d '3 days ago' "$log"
+{ sleep 1.5; wrong_password '1 minute ago' >>"$log"; } &
+check "a line that comes meanwhile makes it good" says sign-ins ok 'failed sign-ins'
+wait $!
+touch -d '3 days ago' "$log"
+runs_for 600
+check "a server that has just started may not have written yet" says sign-ins ok '1 failed'
+unit vaultwarden ActiveState=inactive
+check "one that is stopped writes nothing" says sign-ins ok '1 failed'
+touch "$work/no-systemctl"
+check "without systemctl it cannot be told" says sign-ins bad 'systemctl --user does not answer'
+rm "$work/no-systemctl"
+runs_for 7200
+touch -d '50 minutes ago' "$log"
+check "less than an hour is no alarm" says sign-ins ok '1 failed'
+well
+rm "$log"
 mkdir "$log"
 check "a log that cannot be read is bad" says sign-ins bad 'cannot be read'
 rmdir "$log"
