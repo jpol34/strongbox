@@ -295,7 +295,102 @@ make good <<<'echo "ok all is well"'
 run
 check "with a check it goes" not grep -q '"name": "checks"' "$health"
 
+# A check that is gone.
+other() { make "$1" <<<'echo "bad it is down"'; }
+gone() { level bad "made-up/$1" && [ "$(get "made-up/$1" text)" = "the check made-up/$1 is gone from the checkout" ]; }
+count() { [ "$(jq '.checks | length' "$health")" -eq "$1" ]; }
+fresh
+other lost
+make state <<<'echo "ok all is well"'
+run
+rm "$lapis/made-up/checks/lost" "$lapis/made-up/checks/state"
+make stays <<<'echo "ok all is well"'
+stamp 2020-02-03T04:05:06Z
+run
+check "a bad check that is gone stays bad" gone lost
+check "with its since" [ "$(get made-up/lost since)" = 2020-02-03T04:05:06Z ]
+check "a good check that is gone is bad" gone state
+check "from now on" since_now
+check "without a word" [ "$code" -eq 0 -a ! -s "$work/err" ]
+run
+check "it stays bad in the next run" gone lost
+check "the others are not gone" level ok made-up/stays
+check "each has one line" count 7
+rm "$lapis/made-up/checks/stays"
+run
+check "the last one that goes is bad" gone stays
+check "and no checks is said as well" text checks 'there are no checks'
+make stays <<<'echo "ok all is well"'
+make lost <<<'echo "ok all is well"'
+run
+check "a check that is back says its own" level ok made-up/lost
+check "the line about no checks goes" not grep -q '"name": "checks"' "$health"
+rm "$health"
+run
+check "without the file a check is retired" count 6
+rm -r "$lapis/made-up"
+run
+check "a lane that is gone keeps its checks" gone stays
+
+# Names from a damaged file.
+fresh
+other here
+mkdir -p "${health%/*}"
+{
+    echo '{'
+    for name in 'made-up/no-time", "level": "bad", "since": "yesterday' 'made-up/no-date", "level": "bad", "since": "2020-02-31T04:05:06Z' \
+        'made-up/half", "lev' 'disk", "level": "bad' 'checks", "level": "bad' 'other", "level": "bad' '../up", "level": "bad' 'made-up/../up", "level": "bad' \
+        'a/b/c", "level": "bad' '/a", "level": "bad' 'a/", "level": "bad' 'a/$(touch $WORK/ran)", "level": "bad' 'a/`touch $WORK/ran`", "level": "bad' \
+        'a/x[$(touch $WORK/ran)]", "level": "bad' 'a/b\", "level": "bad' 'made-up/here", "level": "bad'; do
+        printf '    { "name": "%s", "text": "x" },\n' "$name"
+    done
+    printf '    { "name": "a/%0600d", "level": "bad" },\n' 0
+    printf '    { "name": "made-up/cut'
+} >"$health"
+run
+check "names of a damaged file: the file is whole" whole "$health"
+for name in no-time no-date half; do check "$name is not forgotten" gone $name; done
+check "other names are passed over" count 8
+check "nothing from the file has run" [ ! -e "$work/ran" ]
+for number in $(seq 3000); do printf '    { "name": "a/%s", "level": "bad", "since": "2020-02-03T04:05:06Z", "text": "x" },\n' "$number"; done >"$health"
+run
+check "a file with too many names: the file is whole" whole "$health"
+check "and their number is bounded" count 505
+
+# Folders that cannot be read. Root reads them all.
+if [ "$(id -u)" -ne 0 ]; then
+    for closed in checks lane; do
+        fresh
+        other lost
+        mkdir -p "$lapis/other-lane/checks"
+        cp "$lapis/made-up/checks/lost" "$lapis/other-lane/checks/good"
+        folder=$lapis/made-up
+        [ $closed = lane ] || folder+=/checks
+        chmod 000 "$folder"
+        run
+        check "$closed closed: a first run is bad" level bad checks
+        check "$closed closed: the folder is named" text checks 'cannot be read: made-up/checks'
+        check "$closed closed: the rest runs" level bad other-lane/good
+        chmod 755 "$folder"
+        run
+        check "$closed open again: the line goes" not grep -q '"name": "checks"' "$health"
+        chmod 000 "$folder"
+        run
+        check "$closed closed later: its check is bad" gone lost
+        check "$closed closed later: and the folder" level bad checks
+        chmod 755 "$folder"
+    done
+fi
+fresh
+rmdir "$lapis/made-up/checks"
+ln -s /made-up/target "$lapis/made-up/checks"
+run
+check "a checks folder that is a dangling link is bad" text checks 'cannot be read: made-up/checks'
+
 # Its own checks.
+fresh
+make good <<<'echo "ok all is well"'
+run
 for name in disk memory units plain-secrets; do check "$name is good" level ok $name; done
 DISK=3221225472 run disk
 check "3 GB of disk space is too little" says 'bad only 3.0 GB'
@@ -317,6 +412,11 @@ UNITS=$'foreign.service failed\nforeign-link.service failed\nmade-up.service run
 check "units of others do not count" says 'ok none of our 2 units'
 UNITS=$'made-up.service failed\nmade-up-copy@made-up-login.service failed\nmade-up-copy@b.service auto-restart\nforeign.service failed' run units
 check "our failed units are named" grep -qx 'bad failed: made-up-copy@.service, made-up.service' "$work/out"
+mkdir "$work/broken"
+printf '#!/bin/sh\nexit 1\n' >"$work/broken/awk"
+chmod +x "$work/broken/awk"
+UNITS='made-up.service failed' PATH=$work/broken:$PATH run units
+check "a failed unit whose name cannot be read is bad" says 'bad a unit of ours has failed'
 UNITS=broken run units
 check "no answer from systemd is bad" says 'bad '
 UNITS=hangs run
@@ -352,8 +452,45 @@ STRONGBOX_HOME="$HOME/else where" run plain-secrets
 check "it follows STRONGBOX_HOME" grep -qx 'bad .*: bw-client-id, sync-device-key' "$work/out"
 STRONGBOX_HOME='else where' run plain-secrets
 check "a relative STRONGBOX_HOME is bad" says 'bad '
+STRONGBOX_HOME='' run plain-secrets
+check "an empty STRONGBOX_HOME is bad" says 'bad STRONGBOX_HOME'
+if [ "$(id -u)" -ne 0 ]; then
+    for folder in "$HOME/.strongbox/local" "$HOME/.strongbox" "$sealed" "${sealed%/*}"; do
+        chmod 000 "$folder"
+        run plain-secrets
+        chmod 755 "$folder"
+        check "a closed ${folder##*/} is bad" says 'bad a folder of secrets cannot be read'
+    done
+fi
+rm -r "$HOME/.strongbox" "$HOME/.config/strongbox-lapis"
+run plain-secrets
+check "no folder of secrets is good" says 'ok '
 run made-up
 check "another word is refused" exits 2
+
+# Messages, which end up in the journal.
+quiet_failure() {
+    check "$1: it fails" exits 1
+    check "$1: one line" [ "$(wc -l <"$work/err")" -eq 1 ]
+    check "$1: the place is named" grep -qF '~/.local/state/strongbox-lapis' "$work/err"
+    check "$1: no login name" not grep -q made-up-login "$work/err"
+}
+fresh
+mkdir -p "$health/in-the-way"
+run
+quiet_failure "a folder in place of the file"
+fresh
+: >"$HOME/.local"
+run
+quiet_failure "a file in place of the folder"
+fresh
+mkdir -p "${health%/*}/.health.lock"
+run
+quiet_failure "a lock that cannot be opened"
+fresh
+mkdir -p "${health%/*}/.health.json.new"
+run
+quiet_failure "a new file that cannot be opened"
 
 # The units, through a link as install.sh makes it.
 if command -v systemd-analyze >/dev/null; then
