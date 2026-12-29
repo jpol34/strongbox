@@ -1,0 +1,31 @@
+[Unit]
+Description=Vaultwarden, open for the first account
+# Only `start --open-signups` starts it.
+Conflicts=vaultwarden.service strongbox-tunnel.service
+After=vaultwarden.service strongbox-tunnel.service
+OnSuccess=vaultwarden.service
+OnFailure=vaultwarden.service
+
+[Service]
+Type=exec
+ExecStart="%Y/../start" --open-signups
+# `start` ends the run a minute earlier.
+RuntimeMaxSec=15min
+
+# Shared by both units: only what a user unit can have without a namespace of its own.
+NoNewPrivileges=yes
+UMask=0077
+LimitCORE=0
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+RuntimeDirectory=strongbox-vaultwarden
+RuntimeDirectoryMode=0700
+# The programs of the system stop when they find Nix's libraries.
+UnsetEnvironment=LD_LIBRARY_PATH LD_PRELOAD BASH_ENV
+# `start` ends the server itself and then removes the opened key.
+KillMode=mixed
+TimeoutStopSec=30

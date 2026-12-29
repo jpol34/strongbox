@@ -382,6 +382,125 @@ jobs:
           bash deploy/lapis/install.sh shared | tee "$RUNNER_TEMP/out"
           grep -qxF 'shared: nothing to change' "$RUNNER_TEMP/out" || fail 'shared is not settled'
 
+      - name: Run Vaultwarden from the set, with made-up accounts
+        run: HOME=$RUNNER_TEMP/home bash Tests/deploy/vaultwarden-real.test.sh
+
+      - name: Run Vaultwarden with the real systemd
+        run: |
+          fail() {
+            echo "NOT OK: $1"
+            systemctl --user status vaultwarden.service vaultwarden-open-signups.service || true
+            sudo journalctl --no-pager _UID="$(id -u)" -n 80 || true
+            exit 1
+          }
+          XDG_RUNTIME_DIR=/run/user/$(id -u)
+          export XDG_RUNTIME_DIR
+          lane=$PWD/deploy/lapis/vaultwarden
+          port=$(cat "$lane/port")
+          ca=$HOME/.local/share/strongbox-lapis/tls/ca.pem
+          key=$XDG_RUNTIME_DIR/strongbox-vaultwarden/tls.key
+          opening=vaultwarden-open-signups.service
+          ask() { curl -s -m 10 -o "$RUNNER_TEMP/body" -w '%{http_code}' --cacert "$ca" "${@:2}" "https://localhost:$port$1"; }
+          soon() {
+            for _ in $(seq 60); do
+              if "$@"; then return; fi
+              sleep 1
+            done
+            fail "not within a minute: $*"
+          }
+          alive() { [ "$(ask /alive)" = 200 ]; }
+          is() { [ "$(systemctl --user is-active "$1")" = "$2" ]; }
+          token() {
+            ask /identity/accounts/register/send-verification-email \
+              -H 'Content-Type: application/json' -d '{"email":"made-up@example.com","name":"Made Up"}'
+          }
+          service_is_back() { is vaultwarden.service active && alive && [ "$(token)" = 400 ]; }
+          open_for_sign_ups() { is "$opening" active && alive && [ "$(token)" = 200 ]; }
+
+          echo 'DOMAIN=https://vault.example' >"$HOME/.config/strongbox-lapis/config.env"
+          bash deploy/lapis/install.sh vaultwarden
+          soon service_is_back
+          systemctl --user is-enabled vaultwarden.service
+          [ "$(stat -c %a "$key")" = 600 ] || fail 'others can read the key'
+          systemd-analyze --user --man=no verify "$HOME/.config/systemd/user/"vaultwarden*.service
+          ls -l "$HOME/.config/strongbox-lapis/sealed"
+
+          systemctl --user stop vaultwarden.service
+          [ ! -e "$key" ] || fail 'the key is there after a stop'
+          systemctl --user start vaultwarden.service
+          soon service_is_back
+          systemctl --user kill --signal=KILL vaultwarden.service
+          sleep 2
+          [ ! -e "$key" ] || fail 'the key is there after a kill'
+          soon service_is_back
+
+          # As after a restart of the device: the user manager starts anew, and nobody signs in.
+          sudo systemctl restart "user@$(id -u).service"
+          soon service_is_back
+
+          # A made-up tunnel.
+          mkdir -p "$HOME/.local/share/systemd/user"
+          printf '[Service]\nExecStart=/usr/bin/sleep infinity\n' >"$HOME/.local/share/systemd/user/strongbox-tunnel.service"
+          systemctl --user daemon-reload
+          systemctl --user start strongbox-tunnel.service
+          if "$lane/start" --open-signups; then fail 'sign-ups open while the tunnel runs'; fi
+          is strongbox-tunnel.service active || fail 'the tunnel was stopped'
+          service_is_back || fail 'the service was stopped'
+          systemctl --user stop strongbox-tunnel.service
+
+          # Each way in which it ends brings the closed service back.
+          "$lane/start" --open-signups &
+          command=$!
+          soon open_for_sign_ups
+          [ "$(systemctl --user show -p RuntimeMaxUSec --value "$opening")" = 15min ] || fail 'systemd sets no end'
+          kill -KILL "$command"
+          sleep 3
+          open_for_sign_ups || fail 'the unit hangs on the command that started it'
+          systemctl --user start strongbox-tunnel.service
+          soon is "$opening" inactive
+          soon service_is_back
+          systemctl --user stop strongbox-tunnel.service
+
+          "$lane/start" --open-signups &
+          command=$!
+          soon open_for_sign_ups
+          kill -HUP "$command"
+          soon service_is_back
+
+          "$lane/start" --open-signups &
+          command=$!
+          soon open_for_sign_ups
+          jq -n --arg token "$(tr -d '"' <"$RUNNER_TEMP/body")" '{
+            email: "made-up@example.com", emailVerificationToken: $token, kdf: 0, kdfIterations: 600000,
+            masterPasswordHash: "bWFkZSB1cA==", key: "2.bWFkZQ==|dXA=|dXA=",
+            keys: { publicKey: "bWFkZQ==", encryptedPrivateKey: "2.bWFkZQ==|dXA=|dXA=" } }' >"$RUNNER_TEMP/account"
+          [ "$(ask /identity/accounts/register/finish -H 'Content-Type: application/json' -d @"$RUNNER_TEMP/account")" = 200 ] ||
+            fail "no account was made: $(head -c 300 "$RUNNER_TEMP/body")"
+          wait "$command" || fail 'the first account does not end it well'
+          soon service_is_back
+          if "$lane/start" --open-signups; then fail 'sign-ups open again'; fi
+          service_is_back || fail 'the service was stopped'
+
+          # A taken port ends in "failed", which the health file shows.
+          systemctl --user stop vaultwarden.service
+          systemctl --user reset-failed vaultwarden.service || true
+          python3 -m http.server --bind 127.0.0.1 "$port" >/dev/null 2>&1 &
+          holder=$!
+          sleep 1
+          systemctl --user start vaultwarden.service || true
+          for _ in $(seq 120); do
+            if is vaultwarden.service failed; then break; fi
+            sleep 1
+          done
+          is vaultwarden.service failed || fail 'it never counts as failed'
+          deploy/lapis/shared/write-health units | tee "$RUNNER_TEMP/out"
+          grep -q '^bad .*vaultwarden.service' "$RUNNER_TEMP/out" || fail 'the health file does not show it'
+          kill "$holder"
+          systemctl --user reset-failed vaultwarden.service
+          systemctl --user start vaultwarden.service
+          soon service_is_back
+          systemctl --user show -p MemoryCurrent,MemoryPeak vaultwarden.service
+
       - name: Compare with the committed lock
         if: ${{ !cancelled() }}
         run: |
