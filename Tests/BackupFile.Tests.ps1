@@ -248,6 +248,35 @@ Describe 'A backup file' {
         "$seen" | Should -Not -Match "$made|AGE-SECRET-KEY"
     }
 
+    It 'is written while another program reads every new file' {
+        $watch = [hashtable]::Synchronized(@{ Folder = $folder; Stop = $false; Read = 0 })
+        $shell = [powershell]::Create()
+        $null = $shell.AddScript({
+            param($watch)
+            while (-not $watch.Stop) {
+                foreach ($path in [System.IO.Directory]::GetFiles($watch.Folder)) {
+                    try { [System.IO.FileStream]::new($path, 'Open', 'Read', 'ReadWrite, Delete').Dispose(); $watch.Read++ } catch { continue }
+                }
+            }
+        }).AddArgument($watch)
+        try {
+            $run = $shell.BeginInvoke()
+            InModuleScope Strongbox -Parameters @{ Folder = $folder } {
+                param($Folder)
+                foreach ($n in 1..2000) {
+                    $path = Join-Path $Folder "$n"
+                    Write-StrongboxPrivateFile -Path $path -Bytes ([byte[]](1, 2, 3))
+                    [System.IO.File]::Delete($path)
+                }
+            }
+        } finally {
+            $watch.Stop = $true
+            if ($run) { $null = $shell.EndInvoke($run) }
+            $shell.Dispose()
+        }
+        $watch.Read | Should -BeGreaterThan 0
+    }
+
     It 'never puts a value on the disk in plain text' {
         $made = New-MadeUpText
         $watch = [hashtable]::Synchronized(@{ Folder = $folder; Text = $made; Stop = $false; Looks = 0; Plain = @(); Fault = $null })
