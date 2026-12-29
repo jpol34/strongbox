@@ -143,6 +143,7 @@ Describe 'run-all.sh' {
         @{ Need = 'nix'; Program = 'nix' }
         @{ Need = 'user-systemd'; Program = 'systemctl' }
         @{ Need = 'vaultwarden'; Program = 'vaultwarden' }
+        @{ Need = 'pwsh'; Program = 'pwsh' }
     ) {
         Add-Stub $Program 0
         Add-ShellTest 'a' "# needs: $Need", 'echo a-ran; exit 1'

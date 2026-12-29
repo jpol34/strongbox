@@ -504,7 +504,7 @@ jobs:
           holder=$!
           sleep 1
           systemctl --user start vaultwarden.service || true
-          health_shows_it() { deploy/lapis/shared/write-health units | grep '^bad .*vaultwarden.service'; }
+          health_shows_it() { deploy/lapis/shared/write-health units | grep '^bad .* vaultwarden\.service'; }
           soon health_shows_it
           started_often() { [ "$(property NRestarts)" -ge 5 ]; }
           for _ in $(seq 300); do
@@ -533,6 +533,154 @@ jobs:
           soon was_restarted
           soon service_is_back
           sudo journalctl --no-pager _UID="$(id -u)" -n 40 | grep -i 'oom\|memory' || true
+
+      - name: Back up the real Vaultwarden with the unit of the timer
+        run: |
+          unit=backup-vaultwarden.service
+          fail() {
+            echo "NOT OK: $1"
+            systemctl --user status "$unit" || true
+            sudo journalctl --no-pager _UID="$(id -u)" -n 60 || true
+            exit 1
+          }
+          XDG_RUNTIME_DIR=/run/user/$(id -u)
+          export XDG_RUNTIME_DIR
+          lanes=$HOME/.local/state/strongbox-lapis
+          shared=$(readlink -e "$lanes/shared/current/bin")
+          sqlite=$(readlink -e "$lanes/vaultwarden/current/bin/sqlite3")
+          data=$HOME/.local/share/strongbox-lapis/vaultwarden
+          backups=$HOME/.strongbox/backups
+          state=$HOME/.strongbox/vaultwarden-backup-state.json
+          place=$RUNNER_TEMP/place
+          plain=("$XDG_RUNTIME_DIR/strongbox-vaultwarden-backup" "$lanes/vaultwarden/backup-work")
+          address=https://localhost:$(cat deploy/lapis/vaultwarden/port)
+          token=''
+          ask() {
+            curl -s -f -m 20 --cacert "$HOME/.local/share/strongbox-lapis/tls/ca.pem" \
+              -H "Authorization: Bearer $token" "${@:2}" "$address$1"
+          }
+          json=(-H 'Content-Type: application/json')
+          save_login() {
+            ask /api/ciphers "${json[@]}" -d '{ "type": 1, "name": "2.bWFkZQ==|dXA=|dXA=", "favorite": false, "reprompt": 0,
+              "login": { "username": "2.bWFkZQ==|dXA=|dXA=", "password": "2.bWFkZQ==|dXA=|dXA=" } }'
+          }
+          # systemd allows 5 starts in 10 seconds, and forgets them with reset-failed.
+          back_up() { systemctl --user reset-failed "$unit" || true; systemctl --user start "$@" "$unit"; }
+          fails() { if back_up; then fail "it ends well: $1"; fi; says bad "$1"; }
+          says() {
+            deploy/lapis/vaultwarden/checks/backup | tee "$RUNNER_TEMP/said"
+            grep -q "^$1 .*$2" "$RUNNER_TEMP/said" || fail "the check does not say $1 $2"
+          }
+          files() { find "$backups" -name '*.age' | wc -l; }
+          nothing_plain() { [ ! -e "${plain[0]}" ] && [ ! -e "${plain[1]}" ]; }
+
+          systemctl --user is-enabled backup-vaultwarden.timer
+          systemctl --user is-active backup-vaultwarden.timer
+          systemctl --user list-timers backup-vaultwarden.timer
+          systemd-analyze --user --man=no verify "$HOME/.config/systemd/user/"backup-vaultwarden.*
+          # From here on only this step starts a run.
+          systemctl --user stop backup-vaultwarden.timer "$unit"
+          fails 'no recovery key'
+
+          # A made-up paper key, and rclone with a folder as its remote.
+          "$shared/age-keygen" -pq=false -o "$RUNNER_TEMP/paper-key"
+          cat >"$RUNNER_TEMP/keys.ps1" <<'PS'
+          $ErrorActionPreference = 'Stop'
+          Import-Module ./Strongbox/Strongbox.psd1 -DisableNameChecking
+          $null = Set-StrongboxRecoveryKey -PublicKey $env:PAPER_KEY
+          Set-StrongboxBackupPlace -Kind rclone -Target made-up -Folder $env:PLACE
+          PS
+          printf '[made-up]\ntype = local\n' |
+            PATH=$shared:$PATH PAPER_KEY=$("$shared/age-keygen" -y "$RUNNER_TEMP/paper-key") PLACE=$place \
+              "$shared/pwsh" -NoProfile -File "$RUNNER_TEMP/keys.ps1"
+          ls -l "$HOME/.strongbox/local"
+
+          # A login with an attachment.
+          token=$(ask /identity/connect/token --data-urlencode username=made-up@example.com \
+            --data-urlencode password=bWFkZSB1cA== -d grant_type=password -d client_id=web \
+            -d 'scope=api offline_access' -d device_identifier=00000000-0000-4000-8000-000000000001 \
+            -d device_name=made-up -d device_type=9 | jq -er .access_token) || fail 'no sign-in'
+          login=$(save_login | jq -er .id) || fail 'no login was saved'
+          head -c 100000 /dev/urandom >"$RUNNER_TEMP/attachment"
+          url=$(ask "/api/ciphers/$login/attachment/v2" "${json[@]}" \
+            -d '{ "key": "2.bWFkZQ==|dXA=|dXA=", "fileName": "2.bWFkZQ==|dXA=|dXA=", "fileSize": 100000 }' | jq -er .url)
+          ask "/api$url" -F "data=@$RUNNER_TEMP/attachment;filename=2.bWFkZQ==|dXA=|dXA=" || fail 'no attachment was saved'
+
+          # While logins are being saved.
+          count() { "$sqlite" "$1/db.sqlite3" 'SELECT count(*) FROM ciphers'; }
+          before=$(count "$data")
+          touch "$RUNNER_TEMP/saving"
+          while [ -e "$RUNNER_TEMP/saving" ]; do save_login >/dev/null || true; done &
+          saving=$!
+          back_up || fail 'no backup is made'
+          rm "$RUNNER_TEMP/saving"
+          wait "$saving"
+          after=$(count "$data")
+          [ "$after" -gt "$before" ] || fail 'no login was saved meanwhile'
+          systemctl --user show -p Result,MemoryPeak,ExecMainStartTimestamp,ExecMainExitTimestamp "$unit"
+          says ok '1 places'
+          nothing_plain || fail 'a plain copy is left'
+          [ "$(files)" -eq 1 ] || fail 'not one file'
+          cmp "$backups/"*.age "$place/"*.age
+
+          opened=$RUNNER_TEMP/opened
+          mkdir "$opened"
+          "$shared/age" -d -i "$RUNNER_TEMP/paper-key" "$place/"*.age | tar -x -C "$opened"
+          (cd "$opened" && find . -type f -exec ls -l {} +)
+          [ "$("$sqlite" "$opened/data/db.sqlite3" 'PRAGMA integrity_check')" = ok ] || fail 'the database is damaged'
+          held=$(count "$opened/data")
+          echo "logins before $before, in the backup $held, after $after"
+          [ "$held" -ge "$before" ] && [ "$held" -le "$after" ] || fail 'the backup has other logins'
+          cmp "$opened/data/attachments/$login/"* "$RUNNER_TEMP/attachment"
+          cmp "$opened/data/rsa_key.pem" "$data/rsa_key.pem"
+          cmp "$opened/config.env" "$HOME/.config/strongbox-lapis/config.env"
+          cat "$opened/versions/vaultwarden"
+          grep -q '^vaultwarden 1\.' "$opened/versions/vaultwarden" || fail 'no version'
+          cmp "$opened/locks/vaultwarden.lock" deploy/lapis/flake.lock
+
+          # An app that refreshes its sign-in changes only its device.
+          save_login >/dev/null
+          back_up || fail 'the second backup'
+          made=$(files) verified=$(jq -r .lastVerifiedAt "$state")
+          "$sqlite" -cmd '.timeout 5000' "$data/db.sqlite3" "UPDATE devices SET updated_at = '2026-01-01 00:00:00'"
+          back_up || fail 'the run without a change'
+          [ "$(files)" -eq "$made" ] || fail 'a file without a change'
+          [[ $(jq -r .lastVerifiedAt "$state") > $verified ]] || fail 'the time did not move'
+
+          # A full disk, and a place that is away.
+          save_login >/dev/null
+          sudo mount -t tmpfs -o "size=64k,mode=700,uid=$(id -u)" tmpfs "$backups"
+          fails 'free space'
+          sudo umount "$backups"
+          mv "$place" "$place.away"
+          touch "$place"
+          fails 'did not answer'
+          rm "$place"
+          mv "$place.away" "$place"
+
+          # A killed run, whose plain copies systemd removes at once.
+          save_login >/dev/null
+          back_up --no-block
+          for _ in $(seq 1000); do
+            if [ -e "${plain[0]}/copy/data/db.sqlite3" ]; then break; fi
+            sleep 0.02
+          done
+          [ -e "${plain[0]}" ] || fail 'no plain copy was seen'
+          systemctl --user kill --signal=KILL "$unit"
+          for _ in $(seq 100); do
+            if [ "$(systemctl --user is-active "$unit")" = failed ]; then break; fi
+            sleep 0.1
+          done
+          [ "$(systemctl --user show -p Result --value "$unit")" = signal ] || fail 'it was not killed'
+          nothing_plain || fail 'a killed run leaves a plain copy'
+          back_up || fail 'the run after it'
+          says ok '1 places'
+          [ "$(find "$place" -name '*.age' | wc -l)" -eq "$(files)" ] || fail 'the place lacks a file'
+          bash deploy/lapis/shared/write-health
+          jq -e '.checks[] | select(.name == "vaultwarden/backup") | .level == "ok"' "$HOME/.local/state/strongbox-lapis/health.json"
+          sudo journalctl --no-pager _UID="$(id -u)" | grep 'backup: ' | tee "$RUNNER_TEMP/said"
+          ! grep -e example -e made-up -e "$place" "$RUNNER_TEMP/said" "$state" || fail 'a name is in the log or the state'
+          systemctl --user start backup-vaultwarden.timer
 
       - name: Compare with the committed lock
         if: ${{ !cancelled() }}

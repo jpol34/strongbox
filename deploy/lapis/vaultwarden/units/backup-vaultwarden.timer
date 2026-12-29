@@ -1,0 +1,11 @@
+[Unit]
+Description=Back up Vaultwarden every hour
+
+[Timer]
+# The first run after a start also removes the plain copies that a power cut left.
+OnStartupSec=2min
+OnCalendar=*:17
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,33 @@
+[Unit]
+Description=Back up Vaultwarden, checked and encrypted
+
+[Service]
+Type=oneshot
+# %Y is the folder of this file in the checkout, also where systemd finds it through a link.
+ExecStart="%h/.local/state/strongbox-lapis/shared/current/bin/pwsh" -NoProfile -NonInteractive -File "%Y/../backup"
+# A killed run leaves its plain copies. While another run holds the lock, they are that run's.
+ExecStopPost=-flock --nonblock "%h/.local/state/strongbox-lapis/vaultwarden/backup.lock" rm -rf "%t/strongbox-vaultwarden-backup" "%h/.local/state/strongbox-lapis/vaultwarden/backup-work"
+# Less than the hour of the timer. What is not sent by then goes with the next run.
+TimeoutStartSec=45min
+
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+# The small plain copies in the run-time folder count too.
+MemoryMax=1G
+OOMPolicy=continue
+
+# Only what a user unit can have without a namespace of its own. That closes off no files: it reads
+# Vaultwarden's data, the backup settings and keys, and ~/.ssh.
+NoNewPrivileges=yes
+UMask=0077
+LimitCORE=0
+LockPersonality=yes
+# ssh and rclone need the network and its names, systemd-creds a socket of the system.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+# The programs of the system stop when they find Nix's libraries.
+UnsetEnvironment=LD_LIBRARY_PATH LD_PRELOAD BASH_ENV

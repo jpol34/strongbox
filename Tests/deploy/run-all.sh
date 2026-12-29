@@ -7,7 +7,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")" || exit 1
 
 has() {
     case "$1" in
-        nix) command -v nix >/dev/null ;;
+        nix | pwsh) command -v "$1" >/dev/null ;;
         user-systemd) systemctl --user show-environment >/dev/null 2>&1 ;;
         vaultwarden)
             command -v vaultwarden >/dev/null ||
