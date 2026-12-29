@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Says whether the tunnel runs and is connected to Cloudflare, and why not.
+set -uo pipefail
+export LC_ALL=C
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P) || exit 1
+unit=strongbox-tunnel.service
+state=$HOME/.local/state/strongbox-lapis/tunnel
+
+if [ ! -e "$HOME/.config/systemd/user/$unit" ]; then
+    # start makes the folder, so without it the tunnel never ran here.
+    if [ -e "$state" ]; then echo "bad $unit is not linked; run install.sh tunnel"
+    else echo 'note the tunnel is not installed on this device'; fi
+    exit
+fi
+command -v curl >/dev/null || { echo 'bad curl is missing on this device'; exit; }
+active=$(systemctl --user show -p ActiveState --value "$unit" 2>/dev/null) ||
+    { echo 'bad systemctl --user does not answer'; exit; }
+ready=$(curl -q -s --noproxy '*' --max-time 5 -o /dev/null -w '%{http_code}' "http://$(<"$here/metrics-address")/ready")
+
+if [ "$active" = active ] && [ "$ready" = 200 ]; then
+    echo 'ok the tunnel is connected to Cloudflare'
+elif [ -s "$state/reason" ]; then
+    echo "bad $(head -n 1 "$state/reason")"
+elif [ "$active" != active ]; then
+    echo "bad the tunnel does not run; see journalctl --user -u $unit"
+elif [ "$ready" = 503 ]; then
+    echo 'bad the tunnel has no connection to Cloudflare; the network may be away'
+else
+    echo 'bad the tunnel runs and does not say whether it is connected'
+fi

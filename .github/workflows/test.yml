@@ -267,7 +267,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/copy/deploy" "$HOME/.config/strongbox-lapis"
           cp -r deploy/lapis "$copy"
           rm -rf "$copy"/*/units
-          touch "$HOME/.config/strongbox-lapis/config.env"
+          printf '%s=https://name.example\n' DOMAIN SYNC_DOMAIN >"$HOME/.config/strongbox-lapis/config.env"
           units=$copy/tunnel/units
           mkdir -p "$units"
           service=$'[Service]\nExecStart=/usr/bin/sleep infinity\n[Install]\nWantedBy=default.target'

@@ -1,0 +1,33 @@
+[Unit]
+Description=The Cloudflare tunnel of the Strongbox server device
+# Never gives up: without the tunnel nobody reaches the device from outside to start it again.
+StartLimitIntervalSec=0
+
+[Service]
+# %Y is the folder of this file in the checkout, also where systemd finds it through a link.
+ExecStart="%Y/../start"
+Restart=always
+RestartSec=5s
+RestartSteps=4
+RestartMaxDelaySec=1min
+# start ends cloudflared itself. What is left after that is killed.
+KillMode=mixed
+TimeoutStopSec=45s
+# Holds the opened token. systemd removes it however the service ends.
+RuntimeDirectory=strongbox-tunnel
+RuntimeDirectoryMode=0700
+# The programs of the system stop when they find Nix's libraries.
+UnsetEnvironment=LD_LIBRARY_PATH LD_PRELOAD
+
+# Only what a user unit can have without a namespace of its own.
+NoNewPrivileges=yes
+UMask=0077
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=default.target
