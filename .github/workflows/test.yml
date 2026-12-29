@@ -122,3 +122,130 @@ jobs:
             Get-ChildItem -LiteralPath $real -Recurse -Force | ForEach-Object FullName
             throw "A test wrote to $real. Tests set STRONGBOX_HOME."
           }
+
+  nix:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      FLAKE: path:${{ github.workspace }}/deploy/lapis
+      # The revision that every program was first proven with on the device.
+      FIRST_PIN: github:NixOS/nixpkgs/08188e72276848880a783b2a36619fe3766f3173
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          install_url: https://releases.nixos.org/nix/nix-2.34.8/install
+          install_sha256: 96c10e102c88809dd9ec0bee89200c4a51eae4c9f6d8698c26b16788d131e078
+
+      - name: Lock the inputs
+        run: |
+          lock=deploy/lapis/flake.lock
+          pins=()
+          if [ -f "$lock" ]; then
+            cp "$lock" "$RUNNER_TEMP/committed.lock"
+          else
+            for lane in shared strongbox vaultwarden; do
+              pins+=(--override-input "nixpkgs-$lane" "$FIRST_PIN")
+            done
+          fi
+          nix flake lock "${pins[@]}" "$FLAKE"
+          echo '----- BEGIN flake.lock -----'
+          cat "$lock"
+          echo '----- END flake.lock -----'
+
+      - name: Evaluate the sets for the device
+        run: |
+          for lane in shared strongbox vaultwarden; do
+            nix eval --raw --no-update-lock-file "$FLAKE#packages.aarch64-linux.$lane.outPath"
+            echo
+            nix eval --raw --no-update-lock-file "$FLAKE#packages.aarch64-linux.$lane.versions"
+          done
+
+      - name: Install every set twice into an empty home folder
+        run: |
+          export HOME="$RUNNER_TEMP/home"
+          mkdir -p "$HOME/.config/strongbox-lapis"
+          echo 'DOMAIN=https://vault.example' >"$HOME/.config/strongbox-lapis/config.env"
+          echo "SETS=$HOME/.local/state/strongbox-lapis" >>"$GITHUB_ENV"
+          for lane in shared strongbox vaultwarden; do
+            bash deploy/lapis/install.sh --dry-run "$lane"
+            bash deploy/lapis/install.sh "$lane"
+            bash deploy/lapis/install.sh "$lane" | tee "$RUNNER_TEMP/second"
+            grep -qxF "$lane: nothing to change" "$RUNNER_TEMP/second"
+          done
+
+      - name: Start every program once
+        run: |
+          start() { echo "\$ $*"; "$SETS/$@"; }
+          start shared/current/bin/pwsh --version
+          start shared/current/bin/age --version
+          start shared/current/bin/age-keygen --version
+          start shared/current/bin/rclone --version
+          start shared/current/bin/ssh -V
+          start shared/current/bin/cloudflared --version
+          start strongbox/current/bin/pwsh --version
+          start strongbox/current/bin/sqlite3 --version
+          start vaultwarden/current/bin/vaultwarden --version
+          start vaultwarden/current/bin/bw --version
+          start vaultwarden/current/bin/sqlite3 --version
+          start vaultwarden/current/bin/age --version
+          start vaultwarden/current/bin/openssl --version
+          test -f "$SETS/vaultwarden/current/share/vaultwarden/vault/index.html"
+
+      - name: Start programs of the system from PowerShell
+        run: |
+          cat >"$RUNNER_TEMP/children.ps1" <<'PS'
+          $ErrorActionPreference = 'Stop'
+          function Test-Child {
+            foreach ($program in '/usr/bin/systemctl', '/usr/bin/curl', '/usr/bin/openssl') {
+              $argument = $program -like '*openssl' ? 'version' : '--version'
+              $output = & $program $argument 2>&1
+              if ($LASTEXITCODE -ne 0) { throw "$program stops: $output" }
+              "$program starts: $(@($output)[0])"
+            }
+          }
+          if ($env:LD_LIBRARY_PATH -ne $env:EXPECTED) { throw "LD_LIBRARY_PATH is '$env:LD_LIBRARY_PATH'." }
+          Test-Child
+          Start-Job -ScriptBlock ${function:Test-Child} | Receive-Job -Wait -AutoRemoveJob
+          # These load Nix's ICU and OpenSSL.
+          if ([cultureinfo]::GetCultureInfo('de-DE').NumberFormat.NumberDecimalSeparator -ne ',') { throw 'ICU is not loaded.' }
+          "https answers $((Invoke-WebRequest -Uri 'https://github.com').StatusCode)"
+          PS
+          unset LD_LIBRARY_PATH
+          EXPECTED='' "$SETS/shared/current/bin/pwsh" -NoProfile -File "$RUNNER_TEMP/children.ps1"
+          sqlite=$SETS/strongbox/current/lib
+          EXPECTED=$sqlite LD_LIBRARY_PATH=$sqlite "$SETS/strongbox/current/bin/pwsh" -NoProfile -File "$RUNNER_TEMP/children.ps1"
+
+          echo 'For comparison, PowerShell as nixpkgs wraps it:'
+          stock=$(nix build --no-link --print-out-paths "$FIRST_PIN#powershell")
+          "$stock/bin/pwsh" -NoProfile -Command '"LD_LIBRARY_PATH=$env:LD_LIBRARY_PATH"; & /usr/bin/openssl version; "exit code $LASTEXITCODE"' || true
+
+      - name: Open a database with the SQLite of the set
+        run: |
+          cat >"$RUNNER_TEMP/sqlite.ps1" <<'PS'
+          $ErrorActionPreference = 'Stop'
+          . ./server/Private/Storage/New-SQLiteConnection.ps1
+          . ./server/Private/Storage/Invoke-SqliteQuery.ps1
+          $file = Join-Path $env:RUNNER_TEMP 'made-up.db'
+          Invoke-SqliteQuery -DataSource $file -Query 'CREATE TABLE t (a TEXT)'
+          Invoke-SqliteQuery -DataSource $file -Query 'INSERT INTO t VALUES (@a)' -SqlParameters @{ a = 'made-up' }
+          $row = Invoke-SqliteQuery -DataSource $file -Query 'SELECT a FROM t'
+          if ($row.a -ne 'made-up') { throw 'The row does not come back.' }
+          $library = Select-String -LiteralPath "/proc/$PID/maps" -Pattern '/\S*libsqlite3\S*' | ForEach-Object { $_.Matches[0].Value } | Select-Object -Unique
+          if ($library -notlike '/nix/store/*') { throw "SQLite comes from '$library'." }
+          "SQLite comes from $library"
+          PS
+          LD_LIBRARY_PATH=$SETS/strongbox/current/lib "$SETS/strongbox/current/bin/pwsh" -NoProfile -File "$RUNNER_TEMP/sqlite.ps1"
+
+      - name: Compare with the committed lock
+        if: ${{ !cancelled() }}
+        run: |
+          if ! cmp "$RUNNER_TEMP/committed.lock" deploy/lapis/flake.lock; then
+            echo 'deploy/lapis/flake.lock is missing or differs from the one printed under "Lock the inputs". Commit that one.'
+            exit 1
+          fi
