@@ -62,7 +62,8 @@ folder=$HOME/.local/share/powershell/Modules/${BASH_REMATCH[1]}/${BASH_REMATCH[2
 mkdir -p "$folder" && : >"$folder/${BASH_REMATCH[1]}.psd1"
 STUB
 
-# FAKE_SYSTEMCTL: absent answers nothing, no-start starts nothing.
+# FAKE_SYSTEMCTL: absent answers nothing, no-start starts nothing, no-list lists nothing, no-state and
+# no-time do not say the state or the start time of an instance.
 cat >"$work/tools/systemctl" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >>"$WORK/systemctl.log"
@@ -94,13 +95,16 @@ case "$command" in
             *NeedDaemonReload*) if [ -e "$state/changed-$unit" ]; then echo yes; else echo no; fi ;;
             *'--timestamp=us+utc -p ExecMainStartTimestamp'*)
                 if [[ $unit == *.service && -e $state/active-$unit ]]; then
-                    date -u -r "$state/active-$unit" '+%a %Y-%m-%d %H:%M:%S.%6N UTC'
+                    [[ ${FAKE_SYSTEMCTL:-} != no-time || $unit != *@* ]] || { echo; exit; }
+                    started=$(date -u -r "$state/active-$unit" '+%a %Y-%m-%d %H:%M:%S.%N')
+                    echo "${started%???} UTC"
                 else echo; fi
                 ;;
             *) exit 1 ;;
         esac
         ;;
     list-units)
+        [ "${FAKE_SYSTEMCTL:-}" != no-list ] || exit 1
         for file in "$state"/active-*; do
             file=${file##*/active-}
             # shellcheck disable=SC2053
@@ -114,6 +118,7 @@ case "$command" in
         ;;
     is-active)
         no_template
+        [[ ${FAKE_SYSTEMCTL:-} != no-state || $unit != *@* ]] || exit 1
         if [ -e "$state/active-$unit" ]; then echo active
         elif known; then echo inactive; exit 3
         else echo inactive; exit 4; fi
@@ -127,6 +132,16 @@ STUB
 cat >"$work/tools/df" <<'STUB'
 #!/usr/bin/env bash
 printf ' Avail\n%s\n' "${FREE:-9000000000}"
+STUB
+# FAKE_DATE=uutils formats %6N as uutils 0.10.0 does, the date of Ubuntu 26.04: without its leading zeros.
+cat >"$work/tools/date" <<'STUB'
+#!/usr/bin/env bash
+real=$(PATH=${PATH#"$WORK/tools:"} command -v date)
+if [[ ${FAKE_DATE:-} == uutils && ${!#} == *%6N* ]]; then
+    digits=$("$real" "${@:1:$#-1}" +%N | sed 's/^0*//' | cut -c1-6)
+    set -- "${@:1:$#-1}" "${!#/\%6N/$(printf %06d "${digits:-0}")}"
+fi
+exec "$real" "$@"
 STUB
 chmod +x "$work/tools/"*
 export PATH=$work/tools:$PATH
@@ -301,6 +316,37 @@ forget
 install vaultwarden
 check "a changed template is read again" called systemctl daemon-reload
 check "a changed template names its running instance" due made-up-copy@one.service
+for fault in no-list no-state no-time; do
+    name=made-up-copy@one.service
+    [ $fault != no-list ] || name=made-up-copy@.service
+    FAKE_SYSTEMCTL=$fault install vaultwarden
+    check "$fault: it succeeds" exits 0
+    check "$fault: what is not known is due" due $name
+    check "$fault: it says that it is not known" prints 'systemd does not say'
+done
+systemctl --user restart made-up-copy@one.service
+FAKE_SYSTEMCTL=no-time install vaultwarden
+check "an instance without a start time is due" due made-up-copy@one.service
+rm "$HOME/systemd/active-made-up-copy@one.service"
+FAKE_SYSTEMCTL=no-time install vaultwarden
+check "an instance that does not run is not named" settled vaultwarden
+systemctl --user start made-up-copy@one.service
+
+# Times ahead of everything else in the made-up home folder.
+second=$(($(date +%s) + 600))
+for start in 000000 000040 062345 100000 299999; do
+    touch -d "@$second.300000" "$repo/vaultwarden/units/made-up-copy@.service"
+    touch -d "@$second.$start" "$HOME/systemd/active-made-up-copy@one.service"
+    for date in '' uutils; do
+        FAKE_DATE=$date install vaultwarden
+        check "started at .$start, changed at .3, date '$date'" due made-up-copy@one.service
+    done
+done
+touch -d "@$second.062345" "$HOME/systemd/active-made-up-copy@one.service"
+touch -d "@$second.050000" "$repo/vaultwarden/units/made-up-copy@.service"
+FAKE_DATE=uutils install vaultwarden
+check "started at .062345, changed at .05" not prints 'restart due: made-up-copy@one.service'
+touch "$repo/vaultwarden/units/made-up-copy@.service"
 systemctl --user restart made-up-copy@one.service
 
 sed -i 's/age 1.4.0/age 1.5.0/' "$repo/flake.lock"
