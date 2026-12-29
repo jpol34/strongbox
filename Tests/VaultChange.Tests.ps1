@@ -19,7 +19,26 @@ BeforeAll {
 
     $letters = -join [char[]](0xE6, 0xDF, 0x17D, 0x3A9, 0x65E5, 0xD83D, 0xDE00)
 
-    function Set-Order([string] $Name) { Set-Content -LiteralPath (Join-Path $orders $Name) -Value '' }
+    function Set-Order([string] $Name, [string] $Text) { Set-Content -LiteralPath (Join-Path $orders $Name) -Value $Text }
+    function Initialize-Store([hashtable] $Values) {
+        # A store with its last good copy, made in this process because each helper takes a second.
+        InModuleScope Strongbox -Parameters @{ Values = $Values } {
+            param($Values)
+            $items = @{}
+            foreach ($name in $Values.Keys) { $items[$name] = @{ value = $Values[$name]; metadata = @{ Owner = 'me' } } }
+            Write-FakeStore $items
+            Open-StrongboxStore
+        }
+    }
+    function Get-StoreName { ((Get-Store).Keys | Sort-Object) -join ' ' }
+    function Get-Told([object[]] $Changes) {
+        # The warnings of a change and then its error, as texts.
+        $told = [System.Collections.Generic.List[string]]::new()
+        try { Invoke-Change $Changes 3>&1 | ForEach-Object { $told.Add("$_") } } catch { $told.Add("ERROR $_") }
+        , $told.ToArray()
+    }
+    function Get-Kept([string] $Filter) { Get-ChildItem -LiteralPath $store -Filter $Filter | Sort-Object Name }
+    function Remove-StoreFile([string[]] $Name) { foreach ($one in $Name) { Remove-Item -LiteralPath (Join-Path $store $one) } }
     function Get-Store { InModuleScope Strongbox { Read-FakeStore } }
     function Invoke-Change([object[]] $Changes) {
         InModuleScope Strongbox -Parameters @{ Changes = $Changes } { param($Changes) Invoke-StrongboxVaultChange -Changes $Changes }
@@ -230,15 +249,19 @@ Describe 'Invoke-StrongboxVaultChange' {
         }
     }
 
-    It 'accepts the date note <Date>, which the store gives back as a date' -ForEach @(
-        @{ Date = '2026-01-02T03:04:05.1234567Z' }
-        @{ Date = '2026-01-02T03:04:05.1234560Z' }
-        @{ Date = '2026-01-02T03:04:05.0000000Z' }
-        @{ Date = '2026-01-02T03:04:05+05:30' }
-        @{ Date = '2026-01-02' }
-    ) {
-        Invoke-Change (New-Set 'tools.A' 'a' @{ LastRotated = $Date }) | Should -BeNullOrEmpty
-        (Get-Store)['tools.A'].metadata.LastRotated | Should -BeExactly $Date
+    It 'accepts date notes, which the store gives back as dates' {
+        $dates = '2026-01-02T03:04:05.1234567Z', '2026-01-02T03:04:05.1234560Z', '2026-01-02T03:04:05.0000000Z',
+            '2026-01-02T03:04:05+05:30', '2026-01-02'
+        $changes = @(foreach ($n in 0..4) { New-Set "tools.N$n" 'a' @{ LastRotated = $dates[$n] } })
+        $lines = @(InModuleScope Strongbox -Parameters @{ Changes = $changes } {
+                param($Changes)
+                $VerbosePreference = 'Continue'
+                Invoke-StrongboxVaultChange -Changes $Changes 4>&1 | Where-Object { "$_" -like 'Save run*' } | ForEach-Object { "$_" }
+            })
+        $lines.Count | Should -Be 1
+        $lines[0] | Should -BeLike 'Save run 1 *all held'
+        $held = Get-Store
+        foreach ($n in 0..4) { $held["tools.N$n"].metadata.LastRotated | Should -BeExactly $dates[$n] }
     }
 
     It 'still sees a date note that is another moment' {
@@ -250,13 +273,13 @@ Describe 'Invoke-StrongboxVaultChange' {
     }
 
     It 'names what differs: <Differs>' -ForEach @(
-        @{ Order = 'spoil-value-always'; Differs = 'the value differs' }
-        @{ Order = 'spoil-note-always'; Differs = 'the notes Owner differ' }
-        @{ Order = 'refuse-value'; Differs = 'it is missing' }
+        @{ Order = 'spoil-value-always'; Differs = 'holds something else now: the value differs' }
+        @{ Order = 'spoil-note-always'; Differs = 'was saved, but the notes Owner differ' }
+        @{ Order = 'refuse-value'; Differs = 'was not saved: it is missing' }
     ) {
         Set-Order $Order
         $thrown = { Invoke-Change (New-Set 'tools.A' 'hidden-value' @{ Owner = 'hidden-note'; RotationDays = 30 }) } |
-            Should -Throw "'tools.A' was not saved*'tools.A': $Differs.*" -PassThru
+            Should -Throw "'tools.A' $Differs.*" -PassThru
         "$thrown" | Should -Not -Match 'hidden-|spoiled'
     }
 
@@ -266,7 +289,7 @@ Describe 'Invoke-StrongboxVaultChange' {
         { Set-StrongboxSecret -Name 'tools.A' -Value 'hidden-value' -Verbose 4>&1 | ForEach-Object { $lines.Add("$_") } } | Should -Throw
         $runs = @($lines | Where-Object { $_ -like 'Save run*' })
         $runs.Count | Should -Be 2
-        $runs[1] | Should -Match "^Save run 2 took \d+ ms: 'tools.A': the value differs$"
+        $runs[1] | Should -Match "^Save run 2 took \d+ ms: 'tools.A' holds something else now: the value differs$"
         $lines -join "`n" | Should -Not -Match 'hidden-'
     }
 
@@ -279,13 +302,13 @@ Describe 'Invoke-StrongboxVaultChange' {
     }
 
     It 'removes an item, also one that is gone already' {
-        Invoke-Change (New-Set 'tools.A' 'a'), (New-Set 'tools.B' 'b')
+        Initialize-Store @{ 'tools.A' = 'a'; 'tools.B' = 'b' }
         Invoke-Change @{ Action = 'remove'; InternalName = 'tools.A' }, @{ Action = 'remove'; InternalName = 'tools.Never' }
         (Get-Store).Keys | Should -Be 'tools.B'
     }
 
     It 'leaves out and names a change whose Expected no longer fits, and makes the others' {
-        Invoke-Change (New-Set 'tools.A' 'old'), (New-Set 'tools.B' 'old'), (New-Set 'tools.C' 'old')
+        Initialize-Store @{ 'tools.A' = 'old'; 'tools.B' = 'old'; 'tools.C' = 'old' }
         $leftOut = Invoke-Change @(
             (New-Set 'tools.A' 'new') + @{ Expected = 'old' }
             (New-Set 'tools.B' 'new') + @{ Expected = 'OLD' }
@@ -313,9 +336,50 @@ Describe 'Invoke-StrongboxVaultChange' {
         Join-Path $store 'storefile' | Should -Not -Exist
     }
 
-    It 'names a change on the second try when the store then holds neither the expected value nor its own' {
+    It 'refuses a text that is not valid Unicode and names the item: <Case>' -ForEach @(
+        @{ Case = 'value'; Name = 'tools.A'; Value = "hidden$([char]0xD83D)"; Note = 'n' }
+        @{ Case = 'note'; Name = 'tools.A'; Value = 'hidden'; Note = "hidden$([char]0xDE00)" }
+        @{ Case = 'name'; Name = "tools.A$([char]0xD83D)"; Value = 'hidden'; Note = 'n' }
+    ) {
+        $thrown = { Invoke-Change (New-Set $Name $Value @{ Owner = $Note }) } | Should -Throw "*'$Name'*not valid Unicode*" -PassThru
+        "$thrown" | Should -Not -BeLike '*hidden*'
+        Join-Path $store 'storefile' | Should -Not -Exist
+    }
+
+    It 'throws and writes nothing on the second try when the store then holds neither the expected value nor its own' {
         Set-Order 'spoil-value'
-        Invoke-Change ((New-Set 'tools.A' 'right') + @{ Expected = $null }) | Should -Be 'tools.A'
+        { Invoke-Change ((New-Set 'tools.A' 'right') + @{ Expected = $null }) } | Should -Throw "'tools.A' holds something else now*"
+        (Get-Store)['tools.A'].value | Should -Be 'spoiled'
+    }
+
+    It 'names in an error also what was left out' {
+        Initialize-Store @{ 'tools.A' = 'old' }
+        Set-Order 'refuse-value'
+        { Invoke-Change ((New-Set 'tools.A' 'new') + @{ Expected = 'other' }), (New-Set 'tools.B' 'b') } |
+            Should -Throw "'tools.B' was not saved*Left out*'tools.A'*"
+    }
+
+    It 'tells the true outcome when a process dies: <Point>' -ForEach @(
+        @{ Point = 'write open'; Holds = 'old'; Told = "ERROR 'tools.A' was not saved. *exit code*" }
+        @{ Point = 'cut write STATE'; Holds = 'old'; Told = "ERROR 'tools.A' was not saved. *exit code*" }
+        @{ Point = 'write set'; Holds = 'old'; Told = "ERROR 'tools.A' was not saved: the value differs. *exit code*" }
+        @{ Point = 'write noted'; Holds = 'new'; Told = $null }
+        @{ Point = 'cut write REPLY'; Holds = 'new'; Told = $null }
+        @{ Point = 'read open'; Holds = 'new'; Told = $null }
+        @{ Point = 'cut read REPLY'; Holds = 'new'; Told = $null }
+    ) {
+        Initialize-Store @{ 'tools.A' = 'old' }
+        Set-Order 'die-at' $Point
+        $heard = Get-Told (New-Set 'tools.A' 'new')
+        Join-Path $orders 'die-at' | Should -Not -Exist
+        if ($Told) { $heard.Count | Should -Be 1; $heard[0] | Should -BeLike $Told } else { $heard | Should -BeNullOrEmpty }
+        (Get-Store)['tools.A'].value | Should -Be $Holds
+    }
+
+    It 'says that a save could not be checked when no read-back works' {
+        Set-Order 'die-at-always' 'read open'
+        { Invoke-Change (New-Set 'tools.A' 'a') } | Should -Throw "'tools.A' may have been saved: it could not be checked*exit code*"
+        (Get-Store)['tools.A'].value | Should -Be 'a'
     }
 
     It 'saves on the second try' {
@@ -324,10 +388,7 @@ Describe 'Invoke-StrongboxVaultChange' {
         (Get-Store)['tools.A'].value | Should -BeExactly 'right'
     }
 
-    It 'throws "was not saved" when the second try does not hold either' {
-        Set-Order 'spoil-value-always'
-        { Invoke-Change (New-Set 'tools.A' 'secret-one'), @{ Action = 'remove'; InternalName = 'tools.B' } } |
-            Should -Throw "'tools.A' was not saved*"
+    It 'throws when the second try does not hold either, and shows no value' {
         Set-Order 'refuse-value'
         $thrown = { Invoke-Change (New-Set 'tools.A' 'secret-one') } | Should -Throw "'tools.A' was not saved*refused*" -PassThru
         "$thrown" | Should -Not -BeLike '*secret-one*'
@@ -342,9 +403,9 @@ Describe 'Invoke-StrongboxVaultChange' {
     }
 
     It 'throws when the helper is killed between the value and the note, and the next save works' {
-        Invoke-Change (New-Set 'tools.Before' 'b')
+        Initialize-Store @{ 'tools.Before' = 'b' }
         Set-Order 'die-before-note'
-        { Invoke-Change (New-Set 'tools.A' 'a') } | Should -Throw "'tools.A' was not saved*exit code*"
+        { Invoke-Change (New-Set 'tools.A' 'a') } | Should -Throw "'tools.A' was saved, but the notes Owner differ*exit code*"
         Invoke-Change (New-Set 'tools.A' 'a2')
         $held = Get-Store
         $held['tools.A'].value | Should -Be 'a2'
@@ -353,36 +414,195 @@ Describe 'Invoke-StrongboxVaultChange' {
     }
 
     It 'leaves a store that opens with every earlier item when the helper is killed while it writes the store' {
-        Invoke-Change (New-Set 'tools.One' '1'), (New-Set 'tools.Two' '2')
+        Initialize-Store @{ 'tools.One' = '1'; 'tools.Two' = '2' }
         Invoke-Change (New-Set 'tools.Three' '3')
         Set-Order 'die-in-write'
-        { Invoke-Change (New-Set 'tools.Four' '4') } | Should -Throw "'tools.Four' was not saved*"
+        { Invoke-Change (New-Set 'tools.Four' '4') } | Should -Throw "'tools.Four' was not saved: it is missing*exit code*"
         $held = Get-Store
         ($held.Keys | Sort-Object) -join ' ' | Should -Be 'tools.One tools.Three tools.Two'
         $held['tools.Three'].metadata.Owner | Should -Be 'me'
     }
 
-    It 'mends a store that another process left cut off, before the next save' {
-        Invoke-Change (New-Set 'tools.One' '1')
-        Invoke-Change (New-Set 'tools.Two' '2')
-        $file = Join-Path $store 'storefile'
-        [System.IO.File]::WriteAllBytes($file, [System.IO.File]::ReadAllBytes($file)[0..80])
-        Invoke-Change (New-Set 'tools.Three' '3')
-        ((Get-Store).Keys | Sort-Object) -join ' ' | Should -Be 'tools.One tools.Three tools.Two'
+    It 'waits 5 seconds before it calls a store damaged' {
+        InModuleScope Strongbox { $script:RealStoreWait.TotalSeconds | Should -Be 5 }
+    }
+
+    It 'puts the last good copy back when <Missing> is missing' -ForEach @(
+        @{ Missing = 'storefile' }
+        @{ Missing = 'storeaux' }
+        @{ Missing = 'storefile and storeaux' }
+    ) {
+        Initialize-Store @{ 'tools.One' = '1' }
+        Remove-StoreFile ($Missing -split ' and ')
+        $told = Get-Told (New-Set 'tools.Two' '2')
+        $told.Count | Should -Be 1
+        $told[0] | Should -BeLike '*last good copy back*'
+        Get-StoreName | Should -Be 'tools.One tools.Two'
+        (Get-Store)['tools.One'].value | Should -Be '1'
+    }
+
+    It 'puts the last good copy back and saves again when the store file vanishes before the read-back' {
+        Initialize-Store @{ 'tools.One' = '1' }
+        Set-Order 'vanish-before-read'
+        $told = Get-Told (New-Set 'tools.Two' '2')
+        $told.Count | Should -Be 1
+        $told[0] | Should -BeLike '*last good copy back*'
+        Get-StoreName | Should -Be 'tools.One tools.Two'
+    }
+
+    It 'makes a new last good copy when the old one is <State>' -ForEach @(
+        @{ State = 'missing' }
+        @{ State = 'cut off' }
+    ) {
+        Initialize-Store @{ 'tools.One' = '1' }
+        $copy = Join-Path $store 'last-good-copy'
+        if ($State -eq 'missing') { Remove-Item -LiteralPath $copy }
+        else { Set-Content -LiteralPath $copy -Value (Get-Content -LiteralPath $copy -Raw).Substring(0, 60) }
+        # What a process that died while it wrote the copy leaves.
+        Set-Content -LiteralPath (Join-Path $store 'new-last-good-copy') -Value 'half'
+        Get-Told (New-Set 'tools.Two' '2') | Should -BeNullOrEmpty
+        Remove-StoreFile 'storefile'
+        Invoke-Change (New-Set 'tools.Three' '3') 3>$null
+        Get-StoreName | Should -Be 'tools.One tools.Three tools.Two'
+    }
+
+    It 'warns and saves when the last good copy cannot be renewed' {
+        Initialize-Store @{ 'tools.One' = '1' }
+        $copy = Get-Content -LiteralPath (Join-Path $store 'last-good-copy') -Raw
+        Set-Order 'fail-file' 'last-good-copy'
+        $told = Get-Told (New-Set 'tools.Two' '2')
+        $told.Count | Should -Be 1
+        $told[0] | Should -BeLike '*could not renew its last good copy*no room*'
+        Get-StoreName | Should -Be 'tools.One tools.Two'
+        Get-Content -LiteralPath (Join-Path $store 'last-good-copy') -Raw | Should -BeExactly $copy
+    }
+
+    It 'makes no copy of files that changed while the store was opened' {
+        Initialize-Store @{ 'tools.One' = '1' }
+        InModuleScope Strongbox {
+            $before = [System.IO.File]::ReadAllText((Join-Path (Get-StrongboxStoreFolder) 'last-good-copy'))
+            $opened = Read-StrongboxStoreFiles
+            $opened.storeaux = [byte[]](1, 2, 3)
+            Save-StrongboxStoreCopy -Opened $opened -Count 5 -Copy (Read-StrongboxStoreCopy)
+            [System.IO.File]::ReadAllText((Join-Path (Get-StrongboxStoreFolder) 'last-good-copy')) | Should -BeExactly $before
+        }
     }
 
     It 'keeps the files it found when the last good ones do not open either' {
-        Invoke-Change (New-Set 'tools.One' '1')
+        Initialize-Store @{ 'tools.One' = '1' }
         Set-Content -LiteralPath (Join-Path $store 'storefile') -Value 'found' -NoNewline
-        Set-Content -LiteralPath (Join-Path $store 'last-good-storefile') -Value 'bad' -NoNewline
+        Set-Content -LiteralPath (Join-Path $store 'storeaux') -Value 'found-key' -NoNewline
+        Set-Content -LiteralPath (Join-Path $store 'last-good-copy') -Value '{"format":1,"count":1,"storefile":"YmFk","storeaux":"YmFk"}'
         { Invoke-Change (New-Set 'tools.Two' '2') } | Should -Throw '*was not saved*integrity*'
         Get-Content -LiteralPath (Join-Path $store 'storefile') -Raw | Should -BeExactly 'found'
-        Get-ChildItem -LiteralPath $store -Filter 'before-repair-*' | Should -BeNullOrEmpty
+        Get-Content -LiteralPath (Join-Path $store 'storeaux') -Raw | Should -BeExactly 'found-key'
+        Get-Kept 'before-repair-*' | Should -BeNullOrEmpty
+        Get-Kept 'notice-*' | Should -BeNullOrEmpty
+    }
+
+    It 'still has the files it found when it dies while it puts them back' {
+        Initialize-Store @{ 'tools.One' = '1' }
+        Set-Content -LiteralPath (Join-Path $store 'storefile') -Value 'found' -NoNewline
+        Set-Content -LiteralPath (Join-Path $store 'last-good-copy') -Value '{"format":1,"count":1,"storefile":"YmFk","storeaux":"YmFk"}'
+        Set-Order 'pass-one'
+        Set-Order 'die-at' 'file storeaux'
+        $told = Get-Told (New-Set 'tools.Two' '2')
+        Join-Path $orders 'die-at' | Should -Not -Exist
+        $told.Count | Should -Be 1
+        $told[0] | Should -BeLike "ERROR 'tools.Two' was not saved. *exit code*"
+        Get-Content -LiteralPath (Get-Kept 'before-repair-*-storefile')[0].FullName -Raw | Should -BeExactly 'found'
+        (Get-Kept 'before-repair-*-storeaux').Count | Should -Be 1
+        Get-Kept 'notice-*' | Should -BeNullOrEmpty
+    }
+
+    It 'loses no item and tells of the repair when the repair dies after it wrote <Point>' -ForEach @(
+        @{ Point = 'before-repair-*-storeaux' }
+        @{ Point = 'before-repair-*-storefile' }
+        @{ Point = 'notice-*' }
+        @{ Point = 'storeaux' }
+        @{ Point = 'storefile' }
+    ) {
+        Initialize-Store @{ 'tools.One' = '1'; 'tools.Two' = '2' }
+        $file = Join-Path $store 'storefile'
+        $damaged = [System.IO.File]::ReadAllBytes($file)[0..80]
+        [System.IO.File]::WriteAllBytes($file, $damaged)
+        Set-Content -LiteralPath (Join-Path $store 'storeaux') -Value 'another key'
+        Set-Order 'die-at' "file $Point"
+        $told = Get-Told (New-Set 'tools.Three' '3')
+        Join-Path $orders 'die-at' | Should -Not -Exist
+        $told[-1] | Should -BeLike "ERROR 'tools.Three' was not saved. *exit code*"
+        $told[0] | Should -BeLike '*last good copy back*'
+        Get-StoreName | Should -Be 'tools.One tools.Two'
+        [System.IO.File]::ReadAllBytes((Get-Kept 'before-repair-*-storefile')[0].FullName) | Should -Be $damaged
+        Get-Told (New-Set 'tools.Three' '3') | Should -BeNullOrEmpty
+        Get-StoreName | Should -Be 'tools.One tools.Three tools.Two'
+    }
+
+    It 'keeps the last good copy with items beside an empty store and warns once' {
+        Initialize-Store @{ 'tools.One' = '1'; 'tools.Two' = '2' }
+        Remove-StoreFile 'storefile', 'storeaux'
+        (Get-Store).Count | Should -Be 0
+        $told = Get-Told (New-Set 'tools.Three' '3')
+        $told.Count | Should -Be 1
+        $told[0] | Should -BeLike '*no items*had 2*'
+        Get-Told (New-Set 'tools.Four' '4') | Should -BeNullOrEmpty
+        Get-StoreName | Should -Be 'tools.Four tools.Three'
+        $kept = Get-Kept 'kept-*'
+        $kept.Count | Should -Be 2
+        foreach ($one in $kept) {
+            $told[0] | Should -BeLike "*$($one.FullName)*"
+            Copy-Item -LiteralPath $one.FullName -Destination (Join-Path $store ($one.Name -split '-')[-1])
+        }
+        Get-StoreName | Should -Be 'tools.One tools.Two'
+    }
+
+    It 'keeps the last good copy when the store file vanishes just before SecretStore opens it' {
+        Initialize-Store @{ 'tools.One' = '1' }
+        Set-Order 'vanish-before-open'
+        $told = Get-Told (New-Set 'tools.Two' '2')
+        $told.Count | Should -Be 1
+        $told[0] | Should -BeLike '*no items*had 1*'
+        Get-StoreName | Should -Be 'tools.Two'
+        foreach ($one in Get-Kept 'kept-*') { Copy-Item -LiteralPath $one.FullName -Destination (Join-Path $store ($one.Name -split '-')[-1]) }
+        Get-StoreName | Should -Be 'tools.One'
+    }
+
+    It 'keeps the last good copy when it cannot be kept under another name' {
+        Initialize-Store @{ 'tools.One' = '1' }
+        $copy = Get-Content -LiteralPath (Join-Path $store 'last-good-copy') -Raw
+        Remove-StoreFile 'storefile', 'storeaux'
+        (Get-Store).Count | Should -Be 0
+        Set-Order 'fail-file' '*-storefile'
+        $told = Get-Told @{ Action = 'remove'; InternalName = 'tools.None' }
+        $told.Count | Should -Be 1
+        $told[0] | Should -BeLike '*could not renew*no room*'
+        Get-Content -LiteralPath (Join-Path $store 'last-good-copy') -Raw | Should -BeExactly $copy
+    }
+
+    It 'still has the items of the last good copy when the helper dies after it wrote <Point>' -ForEach @(
+        @{ Point = 'kept-*-storeaux' }
+        @{ Point = 'kept-*-storefile' }
+        @{ Point = 'notice-*' }
+        @{ Point = 'last-good-copy' }
+    ) {
+        Initialize-Store @{ 'tools.One' = '1'; 'tools.Two' = '2' }
+        Remove-StoreFile 'storefile', 'storeaux'
+        (Get-Store).Count | Should -Be 0
+        Set-Order 'die-at' "file $Point"
+        $told = Get-Told (New-Set 'tools.Three' '3')
+        Join-Path $orders 'die-at' | Should -Not -Exist
+        $told[-1] | Should -BeLike "ERROR 'tools.Three' was not saved. *exit code*"
+        $told[0] | Should -BeLike '*no items*had 2*'
+        Get-Told (New-Set 'tools.Three' '3') | Should -BeNullOrEmpty
+        foreach ($file in 'storefile', 'storeaux') {
+            Copy-Item -LiteralPath (Get-Kept "kept-*-$file")[-1].FullName -Destination (Join-Path $store $file)
+        }
+        Get-StoreName | Should -Be 'tools.One tools.Two'
     }
 
     Context 'When a program outside Strongbox saved an item since the last good copy' {
         BeforeEach {
-            Invoke-Change (New-Set 'tools.One' '1')
+            Initialize-Store @{ 'tools.One' = '1' }
             InModuleScope Strongbox {
                 $items = Read-FakeStore
                 $items['tools.Outside'] = @{ value = 'hidden-outside'; metadata = @{} }
@@ -391,7 +611,7 @@ Describe 'Invoke-StrongboxVaultChange' {
         }
 
         It 'waits for a failure that passes and rolls nothing back' {
-            Set-Content -LiteralPath (Join-Path $orders 'failures-left') -Value 5
+            Set-Content -LiteralPath (Join-Path $orders 'failures-left') -Value 2
             Invoke-Change (New-Set 'tools.Two' '2') 3>&1 | Should -BeNullOrEmpty
             ((Get-Store).Keys | Sort-Object) -join ' ' | Should -Be 'tools.One tools.Outside tools.Two'
             Get-ChildItem -LiteralPath $store -Filter 'before-repair-*' | Should -BeNullOrEmpty
@@ -464,7 +684,7 @@ Describe 'Invoke-StrongboxVaultChange' {
     }
 
     It 'gives a helper whose caller died before the request nothing to write' {
-        Invoke-Change (New-Set 'tools.A' 'a')
+        Initialize-Store @{ 'tools.A' = 'a' }
         $child = Start-Child "& (Join-Path (Split-Path `$ModuleFile) 'Private' 'VaultChange.ps1') -HelperRole write"
         Wait-Until { $child.output.IsCompleted -or -not (InModuleScope Strongbox { $f = Open-StrongboxFileAlone -Path (Get-StrongboxLocalPath -Item 'vault.write.lock'); if ($f) { $f.Dispose(); $true } }) }
         $child.process.StandardInput.Close()
@@ -497,6 +717,6 @@ Describe 'Set-StrongboxSecret' {
 
     It 'throws when the save does not hold' {
         Set-Order 'spoil-value-always'
-        { Set-StrongboxSecret -Name 'tools.A' -Value 'a' } | Should -Throw '*was not saved*'
+        { Set-StrongboxSecret -Name 'tools.A' -Value 'a' } | Should -Throw '*holds something else now*'
     }
 }

@@ -109,7 +109,9 @@ function Invoke-StrongboxVaultChange {
         Sets and removes vault items, and throws when one of them does not hold afterwards.
     .DESCRIPTION
         One fresh process writes and a second one reads back, both under the vault lock. Returns the
-        names of the changes that were left out because Expected no longer fits.
+        names of the changes that were left out because Expected no longer fits. An error says for
+        each name whether it was not saved, was saved without its notes, holds something else now or
+        could not be checked, and it names what was left out.
     .PARAMETER Changes
         Each has Action ('set' or 'remove'), InternalName, Value, Metadata and, when given, Expected:
         the value that must still be there, null for none. A set without Metadata leaves no notes.
@@ -142,7 +144,9 @@ function Invoke-StrongboxVaultChange {
             if ($fields.ContainsKey('Expected')) {
                 $entry.expected = if ($null -ne $fields.Expected) { $fields.Expected.ToString() }
             }
-            ConvertFrom-StrongboxWire (ConvertTo-StrongboxWire $entry)
+            # Half of a surrogate pair does not come back.
+            try { ConvertFrom-StrongboxWire (ConvertTo-StrongboxWire $entry) }
+            catch { throw "The name, the value or a note of '$name' is not valid Unicode text. Nothing was changed." }
         })
     if ($wanted.Count) { Invoke-StrongboxLocked -Do { Save-StrongboxVaultChange -Wanted $wanted } }
 }
@@ -151,39 +155,96 @@ function Save-StrongboxVaultChange {
     param([Parameter(Mandatory)][object[]] $Wanted)
 
     $pending = $Wanted
+    $before = $null
+    $leftOut = @()
+    $outcomes = @()
     $runsWithoutProgress = 0
-    $again = $false
+    $shown = [System.Collections.Generic.HashSet[string]]::new()
     for ($run = 1; $pending.Count; $run++) {
         $clock = [System.Diagnostics.Stopwatch]::StartNew()
-        $list =($pending.name | ForEach-Object { "'$_'" }) -join ', '
-        try {
-            $written = Invoke-StrongboxVaultHelper -Role write -Request @{ again = $again; changes = $pending }
-            $written.leftOut
-            $applied = @($pending | Where-Object { $_.name -notin $written.leftOut })
-            if (-not $applied.Count) { return }
-            $held = @{}
-            foreach ($item in (Invoke-StrongboxVaultHelper -Role read -Request @{ names = @($applied.name) }).items) {
-                $held[$item.name] = $item
-            }
-        } catch {
-            $problem = $_.Exception.Message
-            # A write that was cut off can leave a store that does not open. Opening it mends it.
-            try { Invoke-StrongboxVaultHelper -Role read -Request @{ names = @() } | Out-Null } catch { }
-            throw "$list was not saved. $problem"
+        $written = Invoke-StrongboxVaultHelper -Role write -Request @{ again = $run -gt 1; changes = $pending } -Shown $shown
+        if (-not $written.before) {
+            # The helper tells what the store holds before it writes, so this run wrote nothing.
+            if (-not $outcomes) { $outcomes = @("$(Join-StrongboxName $pending.name) was not saved") }
+            # A helper that died may have left a repair half done. Opening the store finishes it.
+            if ($written.died) { Invoke-StrongboxVaultHelper -Role read -Request @{ names = @() } -Shown $shown | Out-Null }
+            throw Get-StrongboxSaveError -Outcomes $outcomes -Problems $written.problem -LeftOut $leftOut
+        }
+        if (-not $before) {
+            $before = @{}
+            foreach ($item in $written.before.items) { $before[$item.name] = $item }
+            $leftOut = @($pending | Where-Object { -not (Test-StrongboxChangeFits -Change $_ -Item $before[$_.name]) } | ForEach-Object { $_.name })
+            $pending = @($pending | Where-Object { $_.name -notin $leftOut })
+            if (-not $pending.Count) { break }
         }
 
+        $request = @{ names = @($pending.name) }
+        $read = Invoke-StrongboxVaultHelper -Role read -Request $request -Shown $shown
+        if (-not $read.reply) { $read = Invoke-StrongboxVaultHelper -Role read -Request $request -Shown $shown }
+        if (-not $read.reply) {
+            throw Get-StrongboxSaveError -Outcomes "$(Join-StrongboxName $pending.name) may have been saved: it could not be checked" -Problems $written.problem, $read.problem -LeftOut $leftOut
+        }
+        $held = @{}
+        foreach ($item in $read.reply.items) { $held[$item.name] = $item }
+
         $missing = @()
-        $told = @(foreach ($change in $applied) {
-                $difference = Get-StrongboxChangeDifference -Change $change -Item $held[$change.name]
-                if ($difference) { $missing += $change; "'$($change.name)': $difference" }
-            }) -join '; '
-        Write-Verbose "Save run $run took $($clock.ElapsedMilliseconds) ms: $($told ? $told : 'all held')"
-        if ($missing.Count -eq $applied.Count -and ++$runsWithoutProgress -eq 2) {
-            $list = ($missing.name | ForEach-Object { "'$_'" }) -join ', '
-            throw "$list was not saved. Read back, $told. $(@($written.errors)[0])".TrimEnd()
+        $outcomes = @(foreach ($change in $pending) {
+                $outcome = Get-StrongboxChangeOutcome -Change $change -Item $held[$change.name] -Before $before[$change.name]
+                if ($outcome) { $missing += $change; $outcome }
+            })
+        Write-Verbose "Save run $run took $($clock.ElapsedMilliseconds) ms: $($outcomes ? $outcomes -join '; ' : 'all held')"
+        if (-not $missing.Count) { break }
+        if (-not $written.reply -or ($missing.Count -eq $pending.Count -and ++$runsWithoutProgress -eq 2)) {
+            $problem = $written.reply ? @($written.reply.errors)[0] : $written.problem
+            throw Get-StrongboxSaveError -Outcomes $outcomes -Problems $problem -LeftOut $leftOut
         }
         $pending = $missing
-        $again = $true
+    }
+    $leftOut
+}
+
+function Join-StrongboxName([string[]] $Name) { ($Name | ForEach-Object { "'$_'" }) -join ', ' }
+
+function Get-StrongboxSaveError {
+    param([Parameter(Mandatory)][string[]] $Outcomes, [string[]] $Problems, [string[]] $LeftOut)
+
+    $parts = @("$($Outcomes -join '; ').") + @($Problems | Where-Object { $_ } | Select-Object -Unique)
+    if ($LeftOut) { $parts += "Left out, because the store no longer held what was expected: $(Join-StrongboxName $LeftOut)." }
+    $parts -join ' '
+}
+
+function Get-StrongboxChangeOutcome {
+    # Says without any content what the store holds instead of the change. Nothing when the change holds.
+    param([Parameter(Mandatory)][hashtable] $Change, [hashtable] $Item, [hashtable] $Before)
+
+    $difference = Get-StrongboxChangeDifference -Change $Change -Item $Item
+    if (-not $difference) { return }
+    $asBefore = if ($Item -and $Before) {
+        (Test-StrongboxSameValue $Item.value $Before.value) -and -not (Get-StrongboxNoteDifference $Item.metadata $Before.metadata)
+    } else {
+        -not $Item -and -not $Before
+    }
+    if ($asBefore) { return "'$($Change.name)' was not saved: $difference" }
+    if ($Change.action -eq 'set' -and $Item -and (Test-StrongboxSameValue $Item.value $Change.value)) {
+        return "'$($Change.name)' was saved, but $difference"
+    }
+    "'$($Change.name)' holds something else now: $difference"
+}
+
+function Test-StrongboxChangeFits {
+    # Whether the item still is what the change expects.
+    param([Parameter(Mandatory)][hashtable] $Change, [hashtable] $Item)
+
+    if (-not $Change.ContainsKey('expected')) { return $true }
+    if ($null -eq $Change.expected) { return -not $Item }
+    return $Item -and (Test-StrongboxSameValue $Item.value $Change.expected)
+}
+
+function Get-StrongboxNoteDifference([hashtable] $One, [hashtable] $Other) {
+    # Returns the names of the notes that differ.
+    @($One.Keys) + @($Other.Keys) | Sort-Object -Unique | Where-Object {
+        -not $One.ContainsKey($_) -or -not $Other.ContainsKey($_) -or
+        (ConvertTo-StrongboxStoredNote $One[$_]) -cne (ConvertTo-StrongboxStoredNote $Other[$_])
     }
 }
 
@@ -196,10 +257,7 @@ function Get-StrongboxChangeDifference {
         return
     }
     if (-not $Item) { return 'it is missing' }
-    $notes = @(@($Change.metadata.Keys) + @($Item.metadata.Keys) | Sort-Object -Unique | Where-Object {
-            -not $Change.metadata.ContainsKey($_) -or -not $Item.metadata.ContainsKey($_) -or
-            (ConvertTo-StrongboxStoredNote $Change.metadata[$_]) -cne (ConvertTo-StrongboxStoredNote $Item.metadata[$_])
-        })
+    $notes = @(Get-StrongboxNoteDifference $Change.metadata $Item.metadata)
     $differs = @(
         if (-not (Test-StrongboxSameValue $Item.value $Change.value)) { 'the value differs' }
         if ($notes) { "the notes $($notes -join ', ') differ" }
@@ -253,10 +311,13 @@ function ConvertFrom-StrongboxWireElement([System.Text.Json.JsonElement] $Elemen
 }
 
 function Invoke-StrongboxVaultHelper {
-    # Sends one request to a fresh process and returns its answer. The caller holds the vault lock.
+    # Sends one request to a fresh process. The caller holds the vault lock. Returns reply, or problem
+    # and died; and for a write before: what the store held, once the helper was about to write.
     param(
         [Parameter(Mandatory)][ValidateSet('write', 'read')][string] $Role,
-        [Parameter(Mandatory)][hashtable] $Request
+        [Parameter(Mandatory)][hashtable] $Request,
+        # The warnings the caller has seen.
+        [Parameter(Mandatory)][AllowEmptyCollection()][System.Collections.Generic.HashSet[string]] $Shown
     )
     $start = [System.Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME ($IsWindows ? 'pwsh.exe' : 'pwsh')))
     foreach ($argument in '-NoProfile', '-NonInteractive', '-File', $PSCommandPath, $Role) { $start.ArgumentList.Add($argument) }
@@ -266,46 +327,74 @@ function Invoke-StrongboxVaultHelper {
     $start.RedirectStandardInput = $start.RedirectStandardOutput = $start.RedirectStandardError = $true
     $start.StandardInputEncoding = $start.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
-    $process = [System.Diagnostics.Process]::Start($start)
+    try { $process = [System.Diagnostics.Process]::Start($start) }
+    catch { return @{ died = $true; problem = "The helper process did not start. $($_.Exception.GetBaseException().Message)" } }
     $errors = $process.StandardError.ReadToEndAsync()
-    $ready = $null
-    $answer = $null
+    $ready = $false
+    $result = @{}
     try {
-        $ready = Read-StrongboxHelperLine -Process $process -Start 'READY'
-        if ($null -ne $ready) {
-            $process.StandardInput.WriteLine((ConvertTo-StrongboxWire $Request))
-            $process.StandardInput.Flush()
-            $answer = Read-StrongboxHelperLine -Process $process -Start 'REPLY '
+        while ($line = Read-StrongboxHelperLine -Process $process) {
+            if ($line.start -eq 'READY') {
+                $ready = $true
+                $process.StandardInput.WriteLine((ConvertTo-StrongboxWire $Request))
+                $process.StandardInput.Flush()
+            } elseif ($line.start -eq 'STATE') {
+                $result.before = $line.object
+            } else {
+                $result.reply = $line.object
+                break
+            }
         }
     } catch [System.IO.IOException] {
         # The helper is gone. The missing answer says so below.
-        $answer = $null
     } finally {
         try { $process.StandardInput.Dispose() } catch [System.IO.IOException] { }
         $process.StandardOutput.Dispose()
         $process.WaitForExit()
     }
 
-    if ($null -eq $answer) {
+    if (-not $result.reply) {
         # Before READY the helper has seen no value, so its error text can be shown.
-        $why = if ($null -eq $ready) { " $($errors.Result.Trim())" }
-        throw "The helper process ended with exit code $($process.ExitCode) and without an answer.$why"
+        $why = if (-not $ready) { " $($errors.Result.Trim())" }
+        $result.died = $true
+        $result.problem = "The helper process ended with exit code $($process.ExitCode) and without an answer.$why"
+        return $result
     }
-    $reply = ConvertFrom-StrongboxWire $answer
-    if ($reply.warning) { Write-Warning $reply.warning }
-    if ($reply.error) { throw $reply.error }
-    return $reply
+    foreach ($warning in $result.reply.warnings) { if ($Shown.Add($warning)) { Write-Warning $warning } }
+    foreach ($notice in $result.reply.notices) {
+        if ($Shown.Add($notice.text)) { Write-Warning $notice.text }
+        # A notice that cannot be deleted now is shown again by the next call.
+        try { [System.IO.File]::Delete($notice.file) } catch [System.IO.IOException], [System.UnauthorizedAccessException] { }
+    }
+    if ($result.reply.error) {
+        $result.problem = $result.reply.error
+        $result.reply = $null
+    }
+    return $result
 }
 
 function Read-StrongboxHelperLine {
-    # Skips what PowerShell itself prints. Returns nothing when the process ends first.
-    param([Parameter(Mandatory)][System.Diagnostics.Process] $Process, [Parameter(Mandatory)][string] $Start)
+    # Skips what PowerShell itself prints. Returns nothing when the process ends first, also in the
+    # middle of a line.
+    param([Parameter(Mandatory)][System.Diagnostics.Process] $Process)
     while ($true) {
         $read = $Process.StandardOutput.ReadLineAsync()
         while (-not $read.Wait(200)) { }
         if ($null -eq $read.Result) { return }
-        if ($read.Result.StartsWith($Start, [System.StringComparison]::Ordinal)) { return $read.Result.Substring($Start.Length) }
+        if ($read.Result -cnotmatch '^(READY|STATE|REPLY) (.*)$') { continue }
+        $start, $text = $Matches[1], $Matches[2]
+        try { return @{ start = $start; object = ConvertFrom-StrongboxWire $text } } catch { return }
     }
+}
+
+function Write-StrongboxHelperLine {
+    param([Parameter(Mandatory)][ValidateSet('READY', 'STATE', 'REPLY')][string] $Start, [Parameter(Mandatory)][hashtable] $Object)
+
+    $text = ConvertTo-StrongboxWire $Object
+    # The caller must be able to read it. A write starts only after this.
+    ConvertFrom-StrongboxWire $text | Out-Null
+    [Console]::Out.WriteLine("$Start $text")
+    [Console]::Out.Flush()
 }
 
 function Invoke-StrongboxHelperRole {
@@ -320,8 +409,7 @@ function Invoke-StrongboxHelperRole {
         Start-Sleep -Milliseconds 25
     }
     try {
-        [Console]::Out.WriteLine('READY')
-        [Console]::Out.Flush()
+        Write-StrongboxHelperLine -Start READY -Object @{}
         $line = [Console]::In.ReadLine()
         if (-not $line) { return }
         $reply = try {
@@ -333,9 +421,9 @@ function Invoke-StrongboxHelperRole {
         } catch {
             @{ error = $_.Exception.GetBaseException().Message }
         }
-        if ($script:StrongboxStoreWarning) { $reply.warning = $script:StrongboxStoreWarning }
-        [Console]::Out.WriteLine('REPLY ' + (ConvertTo-StrongboxWire $reply))
-        [Console]::Out.Flush()
+        $reply.warnings = $script:StrongboxStoreWarnings.ToArray()
+        $reply.notices = @(Read-StrongboxNotice)
+        Write-StrongboxHelperLine -Start REPLY -Object $reply
     } finally {
         $writeLock.Dispose()
     }
@@ -344,18 +432,17 @@ function Invoke-StrongboxHelperRole {
 function Write-StrongboxStoreChange {
     param([Parameter(Mandatory)][hashtable] $Request)
 
-    $leftOut = [System.Collections.Generic.List[string]]::new()
+    $items = @{}
+    foreach ($change in $Request.changes) { $items[$change.name] = Get-StrongboxStoreItem -Name $change.name }
+    Write-StrongboxHelperLine -Start STATE -Object @{ items = @($items.Values | Where-Object { $_ }) }
+
     $errors = [System.Collections.Generic.List[string]]::new()
     foreach ($change in $Request.changes) {
+        $item = $items[$change.name]
+        # In a later run the earlier one may have saved the value without its notes.
+        $done = $Request.again -and $change.action -eq 'set' -and $item -and (Test-StrongboxSameValue $item.value $change.value)
+        if (-not $done -and -not (Test-StrongboxChangeFits -Change $change -Item $item)) { continue }
         try {
-            $item = Get-StrongboxStoreItem -Name $change.name
-            $itemValue = if ($item) { $item.value }
-            if ($change.ContainsKey('expected')) {
-                $fits = if ($null -eq $change.expected) { -not $item } else { Test-StrongboxSameValue $itemValue $change.expected }
-                # On the second try the first one may have done its part.
-                $done = $Request.again -and $(if ($change.action -eq 'remove') { -not $item } else { Test-StrongboxSameValue $itemValue $change.value })
-                if (-not $fits -and -not $done) { $leftOut.Add($change.name); continue }
-            }
             if ($change.action -eq 'remove') {
                 if ($item) { Remove-Secret -Name $change.name -Vault $script:StrongboxVaultName -ErrorAction Stop }
             } else {
@@ -368,7 +455,7 @@ function Write-StrongboxStoreChange {
             $errors.Add($_.Exception.GetBaseException().Message)
         }
     }
-    @{ leftOut = $leftOut.ToArray(); errors = $errors.ToArray() }
+    @{ errors = $errors.ToArray() }
 }
 
 function Get-StrongboxStoreItem {
@@ -393,33 +480,53 @@ function Get-StrongboxStoreFolder {
     }
 }
 
-$script:StrongboxStoreFiles = 'storefile', 'storeaux'
+# The key file goes back first. A stop after it leaves a store file that still counts as damaged, or a
+# good one that has its key.
+$script:StrongboxStoreFiles = 'storeaux', 'storefile'
+$script:StrongboxStoreCopyName = 'last-good-copy'
 $script:StrongboxStoreWait = [timespan]::FromSeconds(5)
-$script:StrongboxStoreWarning = $null
+$script:StrongboxStoreWarnings = [System.Collections.Generic.List[string]]::new()
 
 function Open-StrongboxStore {
     # SecretStore reads its files at the first call and again after each call that failed. Files that
     # opened are copied, so a write that is cut off later loses no earlier item.
-    $open = {
-        Assert-StrongboxVault
-        Get-SecretInfo -Name '*' -Vault $script:StrongboxVaultName -ErrorAction Stop | Out-Null
-    }
+    $copy = $null
     # Another program can hold the files or be writing them. Only damage that stays is mended.
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
     $damagedBefore = $false
     while ($true) {
-        try { & $open; break } catch {
+        $missing = $false
+        try {
+            $copy = Read-StrongboxStoreCopy
+            $files = try { Read-StrongboxStoreFiles } catch { $null }
+            # SecretStore would make a new and empty store in place of a missing store file.
+            $missing = $copy -and $files -and $null -eq $files.storefile
+            if ($missing) { throw 'The file of the secret store is missing.' }
+            $count = Get-StrongboxStoreCount
+            break
+        } catch {
             $problem = $_
-            $damaged = Test-StrongboxStoreDamage -Exception $problem.Exception
+            $damaged = $missing -or (Test-StrongboxStoreDamage -Exception $problem.Exception)
             if ($clock.Elapsed -ge $script:StrongboxStoreWait -and $damaged -eq $damagedBefore) {
-                if (-not $damaged -or -not (Restore-StrongboxStoreCopy -Open $open)) { throw $problem }
-                break
+                if (-not $damaged -or -not $copy -or -not (Restore-StrongboxStoreCopy -Copy $copy)) { throw $problem }
+                # The copy that was put back is still the last good one.
+                return
             }
             $damagedBefore = $damaged
         }
         Start-Sleep -Milliseconds 500
     }
-    Save-StrongboxStoreCopy
+    try {
+        if ($copy -and $copy.count -and -not $count) { Move-StrongboxStoreCopy -Copy $copy }
+        Save-StrongboxStoreCopy -Opened $files -Count $count -Copy $copy
+    } catch {
+        $script:StrongboxStoreWarnings.Add("Strongbox could not renew its last good copy of the secret store. $($_.Exception.GetBaseException().Message)")
+    }
+}
+
+function Get-StrongboxStoreCount {
+    Assert-StrongboxVault
+    @(Get-SecretInfo -Name '*' -Vault $script:StrongboxVaultName -ErrorAction Stop).Count
 }
 
 function Test-StrongboxStoreDamage {
@@ -432,77 +539,158 @@ function Test-StrongboxStoreDamage {
         # What the bytes of a cut-off key file lead to.
         if ($cause -is [System.Security.Cryptography.CryptographicException] -or
             $cause -is [System.ArgumentException] -or $cause -is [System.OverflowException]) { return $true }
-        # SecretStore says this of a cut-off file and also of one that another program holds.
-        if ($cause.Message -match 'Unable to read from local (store|key) file') { return Test-StrongboxStoreFileFree }
+        # SecretStore says this of a cut-off or missing file and also of one that another program holds.
+        if ($cause.Message -match 'Unable to read from local (store|key) file') {
+            try { Read-StrongboxStoreFiles | Out-Null; return $true } catch { return $false }
+        }
     }
     return $false
 }
 
-function Test-StrongboxStoreFileFree {
+function Read-StrongboxStoreFiles {
+    # Returns the bytes of both files, null for a missing one. Throws when another program holds one.
     $folder = Get-StrongboxStoreFolder
+    $files = @{}
     foreach ($file in $script:StrongboxStoreFiles) {
-        try { [System.IO.File]::OpenRead((Join-Path $folder $file)).Dispose() }
-        catch [System.IO.FileNotFoundException] { continue }
-        catch { return $false }
+        try { $files[$file] = [System.IO.File]::ReadAllBytes((Join-Path $folder $file)) }
+        catch [System.IO.FileNotFoundException], [System.IO.DirectoryNotFoundException] { $files[$file] = $null }
+    }
+    $files
+}
+
+function Test-StrongboxSameStoreFiles([hashtable] $One, [hashtable] $Other) {
+    foreach ($file in $script:StrongboxStoreFiles) {
+        if ($null -eq $One[$file] -or $null -eq $Other[$file]) { return $false }
+        if ([Convert]::ToBase64String($One[$file]) -cne [Convert]::ToBase64String($Other[$file])) { return $false }
     }
     return $true
 }
 
-function Save-StrongboxStoreCopy {
-    $folder = Get-StrongboxStoreFolder
-    foreach ($file in $script:StrongboxStoreFiles) {
-        Copy-StrongboxStoreFile -From (Join-Path $folder $file) -To (Join-Path $folder "last-good-$file")
+function Read-StrongboxStoreCopy {
+    # Returns the last good copy, or nothing when there is none that can be used.
+    $path = Join-Path (Get-StrongboxStoreFolder) $script:StrongboxStoreCopyName
+    if (-not [System.IO.File]::Exists($path)) { return }
+    $text = [System.IO.File]::ReadAllText($path)
+    try {
+        $kept = ConvertFrom-StrongboxWire $text
+        if ($kept.format -ne 1) { return }
+        @{
+            count     = [int]$kept.count
+            storefile = [Convert]::FromBase64String($kept.storefile)
+            storeaux  = [Convert]::FromBase64String($kept.storeaux)
+        }
+    } catch {
+        return
     }
+}
+
+function Save-StrongboxStoreCopy {
+    # Both files and the number of items go into one file, so a copy never mixes two states.
+    param([AllowNull()][hashtable] $Opened, [Parameter(Mandatory)][int] $Count, [AllowNull()][hashtable] $Copy)
+
+    if (-not $Opened) { return }
+    $files = Read-StrongboxStoreFiles
+    if ($null -eq $files.storefile -or $null -eq $files.storeaux) { return }
+    # Files that another program changed since then are not known to open. A store that was not there
+    # yet was made by the opening.
+    if ($null -ne $Opened.storefile -and -not (Test-StrongboxSameStoreFiles $Opened $files)) { return }
+    if ($Copy -and $Copy.count -eq $Count -and (Test-StrongboxSameStoreFiles $Copy $files)) { return }
+    $text = ConvertTo-StrongboxWire ([ordered]@{
+            format    = 1
+            count     = $Count
+            storefile = [Convert]::ToBase64String($files.storefile)
+            storeaux  = [Convert]::ToBase64String($files.storeaux)
+        })
+    Write-StrongboxStoreFile -Name $script:StrongboxStoreCopyName -Bytes ([System.Text.Encoding]::UTF8.GetBytes($text))
+}
+
+function Move-StrongboxStoreCopy {
+    # For a store without items while the copy has some: keeps the copy as the two files it was made of.
+    param([Parameter(Mandatory)][hashtable] $Copy)
+
+    $folder = Get-StrongboxStoreFolder
+    $stamp = [datetime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ')
+    foreach ($file in $script:StrongboxStoreFiles) { Write-StrongboxStoreFile -Name "kept-$stamp-$file" -Bytes $Copy[$file] }
+    Save-StrongboxNotice -Stamp $stamp -Text ("The secret store has no items, while Strongbox's last good copy of it had $($Copy.count). " +
+        "That copy is kept as '$(Join-Path $folder "kept-$stamp-storefile")' and '$(Join-Path $folder "kept-$stamp-storeaux")'.") | Out-Null
+    [System.IO.File]::Delete((Join-Path $folder $script:StrongboxStoreCopyName))
 }
 
 function Restore-StrongboxStoreCopy {
     # Puts the last good files back and returns whether the store opens with them. Where it does not,
     # the files found are put back. After a repair they are kept as before-repair-*.
-    param([Parameter(Mandatory)][scriptblock] $Open)
+    param([Parameter(Mandatory)][hashtable] $Copy)
 
     $folder = Get-StrongboxStoreFolder
     $stamp = [datetime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ')
-    $files = foreach ($file in $script:StrongboxStoreFiles) {
-        @{ now = Join-Path $folder $file; good = Join-Path $folder "last-good-$file"; found = Join-Path $folder "before-repair-$stamp-$file" }
-    }
-    if ($files | Where-Object { -not [System.IO.File]::Exists($_.good) }) { return $false }
-
-    foreach ($file in $files) {
-        $file.wasThere = [System.IO.File]::Exists($file.now)
-        if ($file.wasThere) { Copy-StrongboxStoreFile -From $file.now -To $file.found }
-    }
+    $found = Read-StrongboxStoreFiles
+    $kept = @(foreach ($file in $script:StrongboxStoreFiles) {
+            if ($null -eq $found[$file]) { continue }
+            Write-StrongboxStoreFile -Name "before-repair-$stamp-$file" -Bytes $found[$file]
+            Join-Path $folder "before-repair-$stamp-$file"
+        })
+    $text = 'The secret store was damaged or its file was missing, so Strongbox put its last good copy back. ' +
+        'Items saved since that copy may be missing.'
+    if ($kept) { $text += " The files found are kept as $(Join-StrongboxName $kept)." }
+    $notice = Save-StrongboxNotice -Stamp $stamp -Text $text
     try {
-        foreach ($file in $files) { Copy-StrongboxStoreFile -From $file.good -To $file.now }
-        & $Open
-        $kept = ($files | Where-Object { $_.wasThere } | ForEach-Object { "'$($_.found)'" }) -join ' and '
-        $script:StrongboxStoreWarning = 'The secret store was damaged and did not open, so Strongbox put its last good copy back. ' +
-            "Items saved since that copy may be missing. The damaged files are kept as $kept."
+        foreach ($file in $script:StrongboxStoreFiles) { Write-StrongboxStoreFile -Name $file -Bytes $Copy[$file] }
+        Get-StrongboxStoreCount | Out-Null
         return $true
     } catch {
-        foreach ($file in $files) {
-            if ($file.wasThere) {
-                Copy-StrongboxStoreFile -From $file.found -To $file.now
-                [System.IO.File]::Delete($file.found)
-            }
-            else { [System.IO.File]::Delete($file.now) }
+        [System.IO.File]::Delete($notice)
+        foreach ($file in $script:StrongboxStoreFiles) {
+            if ($null -ne $found[$file]) { Write-StrongboxStoreFile -Name $file -Bytes $found[$file] }
+            else { [System.IO.File]::Delete((Join-Path $folder $file)) }
         }
+        foreach ($path in $kept) { [System.IO.File]::Delete($path) }
         return $false
     }
 }
 
-function Copy-StrongboxStoreFile {
-    # The new file is whole and on the disk before it takes the name of the old one.
-    param([Parameter(Mandatory)][string] $From, [Parameter(Mandatory)][string] $To)
+function Save-StrongboxNotice {
+    # A warning that waits on the disk until a caller has shown it, so it outlives this process.
+    param([Parameter(Mandatory)][string] $Stamp, [Parameter(Mandatory)][string] $Text)
 
-    $new = Join-Path ([System.IO.Path]::GetDirectoryName($To)) "new-$([System.IO.Path]::GetFileName($To))"
+    Write-StrongboxStoreFile -Name "notice-$Stamp" -Bytes ([System.Text.Encoding]::UTF8.GetBytes($Text))
+    Join-Path (Get-StrongboxStoreFolder) "notice-$Stamp"
+}
+
+function Read-StrongboxNotice {
+    $folder = Get-StrongboxStoreFolder
+    if (-not [System.IO.Directory]::Exists($folder)) { return }
+    foreach ($path in [System.IO.Directory]::GetFiles($folder, 'notice-*') | Sort-Object) {
+        # One that cannot be read now waits for the next call.
+        try { @{ file = $path; text = [System.IO.File]::ReadAllText($path) } } catch { continue }
+    }
+}
+
+function Write-StrongboxStoreFile {
+    # The new file is whole and on the disk before it takes the name of the old one.
+    param([Parameter(Mandatory)][string] $Name, [Parameter(Mandatory)][AllowEmptyCollection()][byte[]] $Bytes)
+
+    $folder = Get-StrongboxStoreFolder
+    $path = Join-Path $folder $Name
+    $new = Join-Path $folder "new-$Name"
+    $options = [System.IO.FileStreamOptions]::new()
+    $options.Mode = 'CreateNew'
+    $options.Access = 'Write'
+    $options.Share = 'None'
+    # The key file is among them.
+    if (-not $IsWindows) { $options.UnixCreateMode = 'UserRead, UserWrite' }
     for ($try = 1; ; $try++) {
         try {
-            [System.IO.File]::Copy($From, $new, $true)
-            $stream = [System.IO.FileStream]::new($new, 'Open', 'ReadWrite', 'None')
-            try { $stream.Flush($true) } finally { $stream.Dispose() }
-            [System.IO.File]::Move($new, $To, $true)
+            [System.IO.File]::Delete($new)
+            $stream = [System.IO.FileStream]::new($new, $options)
+            try {
+                $stream.Write($Bytes, 0, $Bytes.Length)
+                $stream.Flush($true)
+            } finally {
+                $stream.Dispose()
+            }
+            [System.IO.File]::Move($new, $path, $true)
             # Other processes that have the store open read it again when its write time changes.
-            [System.IO.File]::SetLastWriteTimeUtc($To, [datetime]::UtcNow)
+            [System.IO.File]::SetLastWriteTimeUtc($path, [datetime]::UtcNow)
             return
         } catch [System.IO.IOException], [System.UnauthorizedAccessException] {
             # A reader has the file open for a moment.
