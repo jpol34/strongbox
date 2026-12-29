@@ -126,6 +126,23 @@ Describe 'Invoke-StrongboxLocked' {
         }
     }
 
+    It 'does not run the block without the lock when the caller silences errors' {
+        # In a process of its own: inside a try, as in a test, no error is silenced.
+        $child = Start-Child @'
+$ErrorActionPreference = 'SilentlyContinue'
+& (Get-Module Strongbox) {
+    $script:StrongboxLockWait = [timespan]::FromSeconds(1)
+    $other = Open-StrongboxFileAlone -Path (Get-StrongboxLocalPath -Item 'vault.lock')
+    Invoke-StrongboxLocked -Do { 'block ran' }
+    'went on'
+}
+'@
+        $child.process.WaitForExit()
+        $child.errors.Result | Should -BeLike '*not free within 1 seconds*'
+        $child.output.Result | Should -Not -BeLike '*block ran*'
+        $child.output.Result | Should -Not -BeLike '*went on*'
+    }
+
     It 'waits for a helper that still writes after its caller died' {
         InModuleScope Strongbox {
             $script:StrongboxLockWait = [timespan]::FromSeconds(1)
@@ -536,6 +553,54 @@ Describe 'Invoke-StrongboxVaultChange' {
         [System.IO.File]::ReadAllBytes((Get-Kept 'before-repair-*-storefile')[0].FullName) | Should -Be $damaged
         Get-Told (New-Set 'tools.Three' '3') | Should -BeNullOrEmpty
         Get-StoreName | Should -Be 'tools.One tools.Three tools.Two'
+    }
+
+    It 'refuses a bad change also when the caller silences errors' {
+        $child = Start-Child @'
+$ErrorActionPreference = 'SilentlyContinue'
+& (Get-Module Strongbox) {
+    Invoke-StrongboxVaultChange -Changes @{ Action = 'set'; InternalName = 'tools.A'; Value = 'a' }, @{ Action = 'set'; InternalName = 'TOOLS.A'; Value = 'b' }
+}
+'@
+        $child.process.WaitForExit()
+        $child.errors.Result | Should -BeLike "*'TOOLS.A' stands twice*"
+        Join-Path $store 'storefile' | Should -Not -Exist
+    }
+
+    It 'removes the only item without a warning and keeps no copy of it' {
+        Initialize-Store @{ 'tools.One' = '1' }
+        Get-Told @{ Action = 'remove'; InternalName = 'tools.One' } | Should -BeNullOrEmpty
+        (Get-Store).Count | Should -Be 0
+        Get-Kept 'kept-*' | Should -BeNullOrEmpty
+        InModuleScope Strongbox { (Read-StrongboxStoreCopy).count | Should -Be 0 }
+        Get-Told (New-Set 'tools.Two' '2') | Should -BeNullOrEmpty
+    }
+
+    It 'keeps a last good copy that has more items than the ones removed' {
+        Initialize-Store @{ 'tools.One' = '1'; 'tools.Two' = '2' }
+        InModuleScope Strongbox { $items = Read-FakeStore; $items.Remove('tools.Two'); Write-FakeStore $items }
+        Set-Order 'fail-file' 'last-good-copy'
+        $told = Get-Told @{ Action = 'remove'; InternalName = 'tools.One' }
+        @($told | Where-Object { $_ -like '*no items*had 2*' }).Count | Should -Be 1
+        @(Get-Kept 'kept-*').Count | Should -Be 2
+    }
+
+    It 'tells the outcome also when warnings stop the caller' {
+        Initialize-Store @{ 'tools.One' = '1' }
+        $file = Join-Path $store 'storefile'
+        $damaged = [System.IO.File]::ReadAllBytes($file)[0..80]
+        $change = { param($Changes) Invoke-StrongboxVaultChange -Changes $Changes -WarningAction Stop }
+
+        [System.IO.File]::WriteAllBytes($file, $damaged)
+        { InModuleScope Strongbox $change -Parameters @{ Changes = (New-Set 'tools.Two' '2'), ((New-Set 'tools.One' 'x') + @{ Expected = 'y' }) } } |
+            Should -Throw "*'tools.Two' was saved.*Left out*'tools.One'*last good copy back*"
+        Get-StoreName | Should -Be 'tools.One tools.Two'
+        Get-Kept 'notice-*' | Should -BeNullOrEmpty
+
+        [System.IO.File]::WriteAllBytes($file, $damaged)
+        Set-Order 'refuse-value'
+        { InModuleScope Strongbox $change -Parameters @{ Changes = @(New-Set 'tools.Three' '3') } } | Should -Throw "'tools.Three' was not saved*refused*"
+        Get-Kept 'notice-*' | Should -BeNullOrEmpty
     }
 
     It 'keeps the last good copy with items beside an empty store and warns once' {
