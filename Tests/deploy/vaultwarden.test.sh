@@ -246,7 +246,7 @@ check "the settings are these and no others" diff "$work/expected" "$work/seen"
 # The certificate and the keys.
 check "plain http gets no answer" not curl -s -m 5 -o /dev/null "http://localhost:$port/alive"
 check "an unknown CA is not trusted" not curl -s -m 5 -o /dev/null "https://localhost:$port/alive"
-check "the address is in the certificate too" curl -s -m 5 -o /dev/null --cacert "$tls/ca.pem" "https://127.0.0.1:$port/alive"
+check "the address is in the certificate too" curl -sS -m 5 -o /dev/null --cacert "$tls/ca.pem" "https://127.0.0.1:$port/alive"
 check "the opened key is for this user only" [ "$(stat -c '%a %a' "$opened" | cut -d' ' -f1)" = 600 ]
 check "its folder is for this user only" [ "$(stat -c %a "$runtime")" = 700 ]
 check "the log is for this user only" [ "$(stat -c %a "$log")" = 600 ]
