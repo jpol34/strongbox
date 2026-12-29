@@ -8,10 +8,11 @@ function Update-StrongboxManifest {
     .SYNOPSIS
         Gives the block the manifest's entries and saves what it returns.
     .DESCRIPTION
-        The block gets the entries as one array argument and returns every entry to keep, so a
-        block that returns nothing empties the manifest. It runs again with fresh entries when a
-        program that does not take the lock changed the file meanwhile, so it has no effects of
-        its own. The file is replaced as a whole or not at all.
+        The block gets the entries as one array argument and returns every entry to keep. It may
+        drop one entry; a result that is shorter by more throws and changes nothing, because a
+        block that forgets to return the entries looks the same. It runs again with fresh entries
+        when a program that does not take the lock changed the file meanwhile, so it has no effects
+        of its own. The file is replaced as a whole or not at all.
     .EXAMPLE
         Update-StrongboxManifest -Edit { param($entries) $entries; $newEntry }
     #>
@@ -29,7 +30,13 @@ function Update-StrongboxManifest {
         do {
             $manifestUpdate.Before = Get-StrongboxManifestText -Path $manifestUpdate.Path
             $manifestUpdate.Entries = @(ConvertFrom-StrongboxManifestText -Text $manifestUpdate.Before -Path $manifestUpdate.Path)
-            $manifestUpdate.After = ConvertTo-StrongboxManifestText -Entries @(& $Edit $manifestUpdate.Entries)
+            $manifestUpdate.Had = $manifestUpdate.Entries.Count
+            $manifestUpdate.Result = @(& $Edit $manifestUpdate.Entries)
+            $manifestUpdate.Lost = $manifestUpdate.Had - $manifestUpdate.Result.Count
+            if ($manifestUpdate.Lost -gt 1) {
+                throw "The edit would lose $($manifestUpdate.Lost) entries of the manifest, and one change may drop one, so the manifest was not changed."
+            }
+            $manifestUpdate.After = ConvertTo-StrongboxManifestText -Entries $manifestUpdate.Result
         } until (Save-StrongboxManifestText -Path $manifestUpdate.Path -Before $manifestUpdate.Before -Text $manifestUpdate.After)
     } finally {
         $manifestUpdate.Lock.Dispose()

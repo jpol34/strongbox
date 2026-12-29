@@ -243,6 +243,26 @@ Update-StrongboxManifest -Edit { param($entries) $entries; [pscustomobject]@{ ne
         [System.IO.File]::ReadAllBytes($manifest) | Should -BeExactly $before
     }
 
+    It 'throws and changes nothing when the block <Case>' -ForEach @(
+        @{ Case = 'returns nothing'; Block = { }; Lost = 3 }
+        @{ Case = 'drops two entries'; Block = { param($entries) $entries[0] }; Lost = 2 }
+    ) {
+        Set-Content -LiteralPath $manifest -Value '[{"newName":"first"},{"newName":"second"},{"newName":"third"}]'
+        $before = [System.IO.File]::ReadAllBytes($manifest)
+        $thrown = { Update-Manifest $Block } | Should -Throw "*$Lost entries*" -PassThru
+        $thrown.Exception.Message | Should -Not -Match 'first|second|third'
+        [System.IO.File]::ReadAllBytes($manifest) | Should -BeExactly $before
+        Get-LeftoverFile | Should -BeExactly 'manifest.json.lock'
+    }
+
+    It 'lets the block drop one entry, also the last one' {
+        Set-Content -LiteralPath $manifest -Value '[{"newName":"a"},{"newName":"b"}]'
+        Update-Manifest { param($entries) $entries | Where-Object newName -ne 'a' }
+        Read-Names | Should -BeExactly 'b'
+        Update-Manifest { param($entries) $entries | Where-Object newName -ne 'b' }
+        (Get-Content -LiteralPath $manifest -Raw).Trim() | Should -BeExactly '[]'
+    }
+
     It 'keeps unknown fields, dates and letters outside ASCII as they are' {
         $accent = [char]0xE9
         $text = '[{"newName":"a","zzz":{"deep":[{"x":[1.50,null,true]}]},"syncedAt":"2026-01-02T03:04:05.1000000+02:00","note":"caf' + $accent + '"}]'
