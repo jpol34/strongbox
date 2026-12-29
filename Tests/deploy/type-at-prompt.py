@@ -1,10 +1,10 @@
 #!/usr/bin/python3
 # type-at-prompt.py <file> <program> [argument]...
-# Runs a program at a terminal of its own, as a person would. Each time it asks for more, with a
-# colon and a blank at the end of its output and with typing hidden, the next line of the file is
-# typed. Prints what the terminal shows, and ends with the program's exit code. The end of the file
-# is a Ctrl-D.
-import os, pty, select, sys, termios
+# Runs a program at a terminal of its own, as a person would. Each time its output ends with a colon
+# and a blank, the next line of the file is typed. Prints what the terminal shows, which holds the
+# typed line too unless the program hides it, and ends with the program's exit code. The end of the
+# file is a Ctrl-D.
+import os, pty, select, sys
 
 with open(sys.argv[1], "rb") as file:
     lines = file.read().splitlines()
@@ -14,11 +14,7 @@ if child == 0:
 
 def is_asked():
     # The output has to stand still for a moment, or a colon in the middle of a text would count.
-    return (
-        shown.endswith(b": ")
-        and not select.select([terminal], [], [], 0.3)[0]
-        and not termios.tcgetattr(terminal)[3] & termios.ECHO
-    )
+    return shown.endswith(b": ") and not select.select([terminal], [], [], 0.3)[0]
 
 shown = b""
 while True:

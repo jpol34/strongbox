@@ -853,6 +853,7 @@ jobs:
           jq '.nodes["nixpkgs-vaultwarden"].locked |= (.lastModified = 1 | .rev = "0000000000000000000000000000000000000000")' \
             deploy/lapis/flake.lock >"$copy/flake.lock"
           grep '^AGE-SECRET-KEY-' "$RUNNER_TEMP/paper-key" | tr 'A-Z' 'a-z' | fold -w 4 | paste -sd ' ' - >"$RUNNER_TEMP/typed-key"
+          echo yes >>"$RUNNER_TEMP/typed-key"
           export HOME=$new_home
           service=$HOME/.local/share/strongbox-lapis/vaultwarden
 
@@ -861,6 +862,8 @@ jobs:
           restored=$(date +%s)
           grep -qF 'Fetching age and sqlite3 with Nix' "$RUNNER_TEMP/said" || fail 'the programs were not fetched with Nix'
           grep -qF " $logins logins" "$RUNNER_TEMP/said" || fail 'it counts other logins'
+          grep -qF ' ma***@e***.com' "$RUNNER_TEMP/said" || fail 'it does not show the account'
+          grep -qE 'newest change: +[0-9-]{10} [0-9:]{5} UTC' "$RUNNER_TEMP/said" || fail 'it does not show the newest change'
           # The commands that it printed, as they stand there.
           sed -n "s/^ *\(bash '.*install\.sh' .*\)/\1/p" "$RUNNER_TEMP/said" >"$RUNNER_TEMP/commands"
           [ "$(wc -l <"$RUNNER_TEMP/commands")" -eq 2 ] || fail 'it does not print two commands'
@@ -887,8 +890,10 @@ jobs:
           jq -e '.login.password == "2.bWFkZQ==|dXA=|dXA="' "$RUNNER_TEMP/login" || fail 'the login has another password'
           url=$(expect 200 "/api/ciphers/$login/attachment/$(jq -er '.attachments[0].id' "$RUNNER_TEMP/login")" | jq -er .url) ||
             fail 'the attachment is not offered'
-          # The url begins with the address of the vault, which leads nowhere here.
-          curl -sS -m 20 --cacert "$HOME/.local/share/strongbox-lapis/tls/ca.pem" -o "$RUNNER_TEMP/downloaded" "$address/${url#https://*/}"
+          # As the browser does: at the address that the server gives, unchanged.
+          echo "the attachment is at ${url%%\?*}"
+          curl -sS -m 20 --cacert "$HOME/.local/share/strongbox-lapis/tls/ca.pem" -o "$RUNNER_TEMP/downloaded" "$url" ||
+            fail 'the address of the attachment leads nowhere'
           cmp "$RUNNER_TEMP/downloaded" "$RUNNER_TEMP/attachment" || fail 'the attachment is another one'
 
           # A second restore stops at the server that runs, which systemd knows nothing about.
