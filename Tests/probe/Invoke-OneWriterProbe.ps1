@@ -8,8 +8,12 @@
     on Linux with HOME in an empty temporary folder. All values are made up.
 .PARAMETER Authentication
     'Password' opens the store with a random password through Unlock-SecretStore.
+.PARAMETER Through
+    'Strongbox' saves with Set-StrongboxSecret of this checkout, which brings its own lock and
+    helper processes. 'Store' saves with the probe's own lock.
 #>
 param(
+    [ValidateSet('Store', 'Strongbox')][string] $Through = 'Store',
     [ValidateSet('None', 'Password')][string] $Authentication = 'None',
     [int] $Rounds = 3,
     [int] $Callers = 8,
@@ -33,6 +37,7 @@ if (-not (Test-ProbeMayRun)) {
     throw 'Refusing to run: this probe erases the SecretStore. Use a GitHub-hosted runner, or Linux with HOME in an empty folder under /tmp.'
 }
 # GUARD-END
+if ($Through -eq 'Strongbox' -and $Authentication -eq 'Password') { throw 'Strongbox does not open a store with a password.' }
 
 $library = @'
 param([string] $Role = 'lib', [string] $Work)
@@ -42,7 +47,7 @@ $script:Utf8 = [Text.UTF8Encoding]::new($false)
 $script:Opened = $false
 
 # STORE-BEGIN
-$script:Vault = 'Probe'
+$script:Vault = 'Strongbox'
 
 function Open-Store([string] $Password) {
     if ($script:Opened) { return }
@@ -63,6 +68,10 @@ function New-Store([string] $Password) {
         $settings.Authentication = 'None'
     }
     Reset-SecretStore @settings | Out-Null
+    # Strongbox would put its last good copy back in place of a store file that is missing.
+    $folder = if ($IsWindows) { Join-Path $env:LOCALAPPDATA 'Microsoft/PowerShell/secretmanagement/localstore' } else { Join-Path $HOME '.secretmanagement/localstore' }
+    Get-ChildItem -Path $folder -File -ErrorAction SilentlyContinue |
+        Where-Object Name -Match '^(last-good-copy$|kept-|before-repair-|notice-)' | Remove-Item -Force
     if (-not (Get-SecretVault -Name $script:Vault -ErrorAction SilentlyContinue)) {
         Register-SecretVault -Name $script:Vault -ModuleName Microsoft.PowerShell.SecretStore
     }
@@ -83,12 +92,30 @@ function Get-ProbeValue([string] $Name) {
 
 function Get-ProbeInfo([string] $Filter) {
     foreach ($info in @(Get-SecretInfo -Name $Filter -Vault $script:Vault)) {
-        @{ name = $info.Name; note = if ($info.Metadata) { $info.Metadata['Note'] } }
+        @{ name = $info.Name; note = if ($info.Metadata) { $info.Metadata['Note'] ?? $info.Metadata['Owner'] } }
     }
 }
 
 function Remove-ProbeValue([string] $Name) {
     Remove-Secret -Name $Name -Vault $script:Vault
+}
+
+function Set-ThroughStrongbox([string] $Name, [string] $Value, [string] $Note) {
+    Import-Module $env:PROBE_MODULE -DisableNameChecking
+    # Returns the lines that tell the time and the outcome of each run.
+    Set-StrongboxSecret -Name $Name -Value $Value -Owner $Note -Verbose 4>&1 | Where-Object { "$_" -like 'Save run*' }
+}
+
+function Invoke-StrongboxBatch([object[]] $Changes) {
+    Import-Module $env:PROBE_MODULE -DisableNameChecking
+    & (Get-Module Strongbox) { param($Changes) Invoke-StrongboxVaultChange -Changes $Changes } $Changes
+}
+
+function Set-HalfStoreFile {
+    Import-Module $env:PROBE_MODULE -DisableNameChecking
+    $file = Join-Path (& (Get-Module Strongbox) { Get-StrongboxStoreFolder }) 'storefile'
+    $bytes = [IO.File]::ReadAllBytes($file)
+    [IO.File]::WriteAllBytes($file, $bytes[0..([int]($bytes.Length / 2))])
 }
 # STORE-END
 
@@ -107,7 +134,12 @@ function Get-Expected([int] $Round, [int] $Caller, [int] $Index) {
 }
 
 function Invoke-Op($Op, [string] $Password) {
-    if ($Op.op -eq 'new') { New-Store $Password; return @{} }
+    switch ($Op.op) {
+        'new' { New-Store $Password; return @{} }
+        'strongbox' { $null = Set-ThroughStrongbox $Op.name $Op.value $Op.note; return @{} }
+        'batch' { return @{ leftOut = @(Invoke-StrongboxBatch $Op.changes) } }
+        'halve' { Set-HalfStoreFile; return @{} }
+    }
     Open-Store $Password
     switch ($Op.op) {
         'set' { Set-ProbeValue $Op.name $Op.value; Set-ProbeNote $Op.name $Op.note; return @{} }
@@ -193,6 +225,31 @@ if ($Role -like 'caller*') {
         $result = @{ caller = $job.caller; index = $index; error = $null; held = $false }
         $clock = [Diagnostics.Stopwatch]::StartNew()
         $lock = $null
+        if ($job.through -eq 'Strongbox') {
+            $runs = [Collections.Generic.List[string]]::new()
+            try {
+                Set-ThroughStrongbox $want.name $want.value $want.note | ForEach-Object { $runs.Add("$_") }
+                $result.held = $true
+            } catch {
+                $result.error = "$_"
+            }
+            # The wait for the lock is a part of this time.
+            $result.saveMs = $clock.ElapsedMilliseconds
+            if ($result.error) {
+                Start-Sleep -Seconds 1
+                $result.runs = @($runs)
+                try {
+                    $back = (Invoke-Fresh $Work $job.password @{ op = 'get'; name = $want.name })[0]
+                    $result.valueRightLater = [string]::Equals($back.value, $want.value, 'Ordinal')
+                    $result.noteRightLater = [string]::Equals($back.note, $want.note, 'Ordinal')
+                } catch {
+                    $result.laterError = "$_"
+                }
+            }
+            $result.doneTicks = [DateTime]::UtcNow.Ticks
+            $result
+            continue
+        }
         try {
             while (-not $lock) {
                 try { $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None') }
@@ -227,6 +284,8 @@ $libraryPath = Join-Path $work 'worker.ps1'
 Set-Content -LiteralPath $libraryPath -Value $library
 . $libraryPath -Role lib -Work $work
 $ErrorActionPreference = 'Stop'
+$env:PROBE_MODULE = (Resolve-Path (Join-Path $PSScriptRoot '..' '..' 'Strongbox' 'Strongbox.psd1')).Path
+$env:STRONGBOX_HOME = Join-Path $work 'home'
 
 $password = if ($Authentication -eq 'Password') { "Probe-$([guid]::NewGuid().ToString('n'))" } else { '' }
 
@@ -317,6 +376,47 @@ function Measure-Careless([string] $Variant) {
     }
 }
 
+# Many changes in one call, then a save after the store file was cut in half.
+function Measure-Strongbox {
+    Reset-ProbeStore
+    $count = 40
+    $wanted = @(foreach ($index in 1..$count) { Get-Expected 0 0 $index })
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $null = Invoke-Store @{ op = 'batch'; changes = @($wanted | ForEach-Object {
+                @{ Action = 'set'; InternalName = $_.name; Value = $_.value; Metadata = @{ Owner = $_.note }; Expected = $null }
+            }) }
+    $batchMs = $clock.ElapsedMilliseconds
+    $leftOut = (Invoke-Store @{ op = 'batch'; changes = @(
+                @{ Action = 'set'; InternalName = $wanted[0].name; Value = 'late'; Metadata = @{}; Expected = 'other' }
+                @{ Action = 'remove'; InternalName = $wanted[1].name; Expected = $wanted[1].value }
+            ) })[0].leftOut
+    $null = Invoke-Store @{ op = 'halve' }
+    $opensWhenHalved = $true
+    try { $null = Invoke-Store @{ op = 'names'; filter = '*' } } catch { $opensWhenHalved = $false }
+    $after = @{ name = 'probe.after'; value = 'after'; note = 'note-after' }
+    $null = Invoke-Store @{ op = 'strongbox'; name = $after.name; value = $after.value; note = $after.note }
+
+    $held = @{}
+    foreach ($item in (Invoke-Store @{ op = 'dump' })[0].items) { $held[$item.name] = $item }
+    $expected = @($wanted[0]) + $wanted[2..($count - 1)] + $after
+    $wrong = @($expected | Where-Object {
+            $item = $held[$_.name]
+            -not $item -or -not [string]::Equals($item.value, $_.value, 'Ordinal') -or -not [string]::Equals($item.note, $_.note, 'Ordinal')
+        }).Count
+    [ordered]@{
+        changes         = $count
+        batchMs         = $batchMs
+        leftOut         = @($leftOut)
+        opensWhenHalved = $opensWhenHalved
+        expected        = $expected.Count
+        held            = $held.Count
+        lostOrWrong     = $wrong
+        unexpected      = @($held.Keys | Where-Object { $_ -notin $expected.name } | Sort-Object)
+        passed          = -not $wrong -and $held.Count -eq $expected.Count -and -not $opensWhenHalved -and
+            "$leftOut" -ceq $wanted[0].name
+    }
+}
+
 function Invoke-Round([int] $Round) {
     Reset-ProbeStore
     $null = Invoke-Store @{ op = 'set'; name = 'probe.marker'; value = 'seed'; note = 'seed' }
@@ -329,7 +429,7 @@ function Invoke-Round([int] $Round) {
                 $role = "caller$caller"
                 Remove-Item -LiteralPath (Join-Path $work "$role.result.json") -ErrorAction SilentlyContinue
                 Set-Content -LiteralPath (Join-Path $work "$role.json") -Value (ConvertTo-Wire @{
-                        caller = $caller; round = $Round; saves = $Saves; password = $password
+                        caller = $caller; round = $Round; saves = $Saves; password = $password; through = $Through
                     })
                 $worker = Start-Worker $role $work
                 $worker.output = $worker.process.StandardOutput.ReadToEndAsync()
@@ -418,6 +518,7 @@ function Invoke-Round([int] $Round) {
         readBackDiffered       = @($results | Where-Object { -not $_.held -and -not $_.error }).Count
         errors                 = $errors.Count
         firstErrors            = @($errors | Select-Object -First 5)
+        failedSaves            = @($results | Where-Object error | Select-Object caller, index, saveMs, error, runs, valueRightLater, noteRightLater, laterError)
         readerWrongAtEnd       = $readerWrong
         readerSawDuringLoad    = $seenDuringLoad
         readerLagMs            = Get-Spread $lags
@@ -427,6 +528,7 @@ function Invoke-Round([int] $Round) {
         saveMs                 = Get-Spread @($results | ForEach-Object saveMs)
         lockWaitMs             = Get-Spread @($results | ForEach-Object waitMs)
         lockWaitsOver60s       = @($results | Where-Object { $_.waitMs -gt 60000 }).Count
+        savesOver60s           = @($results | Where-Object { $_.saveMs -gt 60000 }).Count
         roundSeconds           = [int]$clock.Elapsed.TotalSeconds
     }
 }
@@ -435,7 +537,8 @@ $report = [ordered]@{
     os             = [Runtime.InteropServices.RuntimeInformation]::OSDescription
     pwsh           = "$($PSVersionTable.PSVersion)"
     authentication = $Authentication
-    callers        = $Callers
+    through        = $Through
+    callers       = $Callers
     saves          = $Saves
 }
 $failed = $false
@@ -447,7 +550,11 @@ function Write-Part([string] $Name, $Value) {
 }
 
 try {
-    if (-not $SkipSideProbes) {
+    if ($Through -eq 'Strongbox') {
+        $outcome = Measure-Strongbox
+        Write-Part 'strongbox' $outcome
+        if (-not $outcome.passed) { $failed = $true }
+    } elseif (-not $SkipSideProbes) {
         Write-Part 'letterCase' (Measure-Case)
         Write-Part 'plainSave' (Measure-PlainSave)
         foreach ($variant in 'at-once', 'after-15s', 'wrote-just-before') {
@@ -459,11 +566,11 @@ try {
         Write-Part "round$round" $outcome
         if ($outcome.lost -or $outcome.wrongValue -or $outcome.wrongNote -or $outcome.errors -or
             $outcome.unexpectedNames -or $outcome.readBackDiffered -or $outcome.readerWrongAtEnd -or
-            $outcome.attempted -ne $outcome.expected) { $failed = $true }
+            $outcome.attempted -ne $outcome.expected -or $outcome.savesOver60s) { $failed = $true }
     }
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-if ($failed) { throw 'At least one round lost or changed a value or a note, or a save failed.' }
+if ($failed) { throw 'At least one part lost or changed a value or a note, or a save failed or took over 60 s.' }
 Write-Host 'Every round kept every value and note.'
