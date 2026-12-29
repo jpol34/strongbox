@@ -31,7 +31,7 @@ The server listens on `127.0.0.1` only. Other devices reach it through a proxy t
 - **Failed sign-ins.** An answer 401 counts as a failure of the sender's address, which is the header `CF-Connecting-IP` when present and else the address of the connection. After 10 failures within 10 minutes, the server gives 429 in place of 401 to that address until 10 minutes have passed since the first of them. The token, or the owner's signature on a list, is checked first, and what is valid passes whatever the count says. So nobody can shut a member out by failing at its address. A 429 is not counted. The server keeps the counts of 1,000 addresses. For one more it drops the one whose first failure is the oldest.
 - **Body size.** The server reads a body up to its limit and refuses a longer one: 65,536 bytes for `POST /v2/invites`, `POST /v2/join` and `PUT /v2/devices/:id/health`, and 1 MB (1,048,576 bytes) for all others.
 - **Size of an envelope.** The payload of an item or a kept content has at most 64,000 bytes without its `settles`, and its `ciphertext` at most 72,000. The `ciphertext` of a conflict envelope has at most 750,000 bytes. The server refuses more with 413. A device does not send a larger content and names the item.
-- **Room of a device.** For each device ID the server stores at most 100,000,000 bytes of envelopes and at most 1,000 new items, which are envelopes stored with `expectedRevision` 0. It counts every envelope that came with the token of that ID and is still stored, as JSON text. Beyond either number it answers 507 and stores nothing of the request. No device can use up the room of another. Lists, stops, invites and health reports need no room.
+- **Room of a device.** For each device ID the server stores at most 100,000,000 bytes of envelopes and at most 1,000 new items, which are envelopes stored with `expectedRevision` 0. It counts every envelope that came with the token of that ID and is still stored, as JSON text. Beyond either number it answers 507 and stores nothing of the request. What a device stores takes no room of another. A pick stores what only an open conflict envelope holds in the room of the device on which it is made. Lists, stops, invites and health reports need no room.
 - **Pages.** `GET /v2/items`, `GET /v2/items/:itemId/history` and `GET /v2/conflicts` answer in pages. A page ends with the entry that brings it to 1,000,000 bytes or more. Its `next` is null on the last page, and else a text that gives the page after it when it is sent back as `?after=<next>`. The entries stand in a fixed order: by item ID, by entry number, and by item ID and then device ID. What the server does not hold is known only when the last page was read. When a page with a `next` has no entry, or a `next` comes twice, the run ends.
 - **Answers.** A client reads at most 4 MB of an answer. A longer one counts as no answer.
 - **Log.** The server keeps the newest 20 MB of its log.
@@ -112,10 +112,10 @@ Any JSON text with these fields is a list. The one in the examples has these fie
 Inside the `age` file is the JSON
 
 ```json
-{ "format": 2, "vaultId": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf", "baseKey": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", "keys": [ { "epoch": 1, "key": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=" }, { "epoch": 2, "key": "YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn8=" } ] }
+{ "format": 2, "vaultId": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf", "baseKey": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", "newest": "36f4e5f47709e9b9815f80b5ed01d8a199ccdde8b50d7411393343ac2ecbb710", "keys": [ { "epoch": 1, "key": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=" }, { "epoch": 2, "key": "YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn8=" } ] }
 ```
 
-`keys` holds every vault key, in any order. Exactly one has the version of the list as its epoch: the newest one.
+`keys` holds every vault key, in any order. `newest` is the `keyHash` of the one that this list brought, whose epoch is the version of the list. Other keys can have the same epoch.
 
 A list travels as `list`, the base64 of its exact bytes. **`listHash`** is the hex SHA-256 of these bytes, and `signature` is made with the owner key over
 
@@ -127,12 +127,12 @@ Nobody writes a list anew from its fields to check it. Server and devices keep t
 
 Of two lists the one with the higher version is greater, and at one version the one whose `listHash` is greater, compared as text. The greatest list that a device has seen counts on it, and it never goes back to a lesser one. The same holds for the server. Every device reaches this alone.
 
-A list is right for the server when its signature fits the `ownerKey` that the server has from the first list, its `ownerKey` and `vaultId` are those of the first list, and it has the form above. A device compares with its own list in the same way. It also asks that the list has it as a member with its own two public keys and its token hash, and that the `age` file opens and holds the same `vaultId` and `baseKey` and one key for this version.
+A list is right for the server when its signature fits the `ownerKey` that the server has from the first list, its `ownerKey` and `vaultId` are those of the first list, and it has the form above. A device compares with its own list in the same way. It also asks that the list has it as a member with its own two public keys and its token hash, and that the `age` file opens and holds the same `vaultId` and `baseKey`, and the key that `newest` names, with this version as its epoch.
 
 What a device does with the list that the server shows:
 
 - Without the owner's signature, it is named and passed over. The run goes on with the device's own list.
-- With the signature, greater, and not right in another way, it ends the run. That list may have removed a device, so nothing is sealed with an older key. The way out is a new list, made on a device for which it is right.
+- With the signature, greater, and not right in another way, it ends the run. That list may have removed a device, so nothing is sealed with an older key. The way out is a new list, made on a device for which it is right, or a new vault when there is none.
 - With the signature, greater and right, it is taken. Its entry with this device's keys and token hash gives the `deviceId`, also when the device had another one before, which then is former here. That happens when one join was signed twice.
 
 ### What a device keeps
@@ -143,7 +143,7 @@ The list that counts, with its signature. Three things that only grow with every
 - which of them are **former here**: each that stands in `former` of a list it took, and each that was on one list it took and is no member of a later one. A list that has such an ID as a member again does not change this
 - every vault key
 
-These three are stored as one and written in one step, apart from the list. A list that is put back from a backup can be older than they are, and they still name whom a later one removed. When they are the older ones and lack an ID, a former member or a vault key of the list, the device takes that list again from its own copy, `age` file included. It looks for this before it asks for the server's list, in each run and when a list is made.
+These three are stored as one and written in one step, apart from the list and after it. A list that is put back from a backup can be older than they are, and they still name whom a later one removed. When they lack an ID, a former member or a vault key of the list, the device takes that list again from its own copy, `age` file included. That also makes a run whole that broke off between the two writes. When they are those of another vault, nothing of them is used. The device looks for this before it asks for the server's list, in each run and when a list is made.
 
 And the hashes that it keeps as vouched for: those of a list it takes, in their order, and behind them those it kept before. It keeps the first 2,000.
 
@@ -154,14 +154,14 @@ A device begins each run with `GET /v2/list`.
 1. **200.** The device takes the server's list when it is greater. When it is lesser, the device brings its own with `PUT /v2/list`. A 409 means that the server has a greater one by now, and the device reads again, once.
 2. **401 or 429.** The device brings its own list, whatever the answer reads again, once, and goes on when that gives 200: a restored server had forgotten it. When the bringing gives 404, the server has no list at all. The device says that, changes nothing and ends the run, and nobody is told to leave. After 401 or 429 again it is no member any more: it says so, changes nothing and ends the run. A person has it leave. Any other answer, or none, ends the run and says nothing about the device.
 3. When `stops` names this device, it says who asked for the stop, and ends the run.
-4. When a device that is former here is a member of the list that counts, or is not named in it at all, this device says that the removal has to be made whole on it, and ends the run. It first asks the server to stop such a member. Only an earlier ID of its own may be missing from the list.
+4. When a device that is former here is a member of the list that counts, or is not named in it at all, this device says that the removal has to be made whole on it, and ends the run. It first asks the server to stop such a member. Only an earlier ID of its own may be missing from the list. A device whose own present ID is former here asks for no stop and makes no list: it says that it has to leave and join again, and ends the run.
 5. When the list that counts lacks an ID or a vault key that this device keeps, the device says that the owner has to make a new list on it, and goes on.
 
 Points 4 and 5 happen when two lists were made from one, for example after a restore. Making a new list on the device that says so, as below, joins what the two hold. When two devices say so, it is done on each.
 
 Later in the run, an answer 401, 429 or 403 `stopped` ends it. What was stored stays stored, nothing else changes, and the next run begins with the list. After a 400, 413 or 507 the device names the item, leaves its records and conflicts as they are and goes on with the next item.
 
-**A device seals with one key only:** the newest key of the list that counts.
+**A device seals with one key only:** the one that `newest` names in the list that counts.
 
 ### Making a list
 
@@ -177,7 +177,7 @@ Every change of the members is a new list, made on a member. One list may add on
      1. the hashes that the device keeps as vouched for, in their order. One is dropped when the device knows that its item moved on: it took that envelope or read it in the history of the item, and the one it last saw is another.
      2. the `envelopeHash` that the device last saw of each item whose maker this list removes, the earliest `updatedAt` first
      3. the same for each item whose maker is no member of the list that counts either, such as one that an earlier list left out
-   - The new vault key is 32 random bytes. Each member gets a new `age` file with `baseKey`, every vault key that the device keeps, and the new one.
+   - The new vault key is 32 random bytes. Each member gets a new `age` file with `baseKey`, every vault key that the device keeps, and the new one, which `newest` names.
 4. It signs the list and sends it with `PUT /v2/list`, with `madeFrom` set to the `listHash` of the list that counted.
 5. After 200 it takes the list. After a 409 `conflict` it starts again at 2, three times at most. When the list that counts holds the whole change by then, it is done and no other list is made. A device whose keys stand in the list is not added again. Without an answer it sends the same request again: a list that the server holds already gives 200. When no answer comes at all, it says that this is open; the next run finds the list if it was stored.
 6. It drops the owner key.
@@ -190,10 +190,10 @@ A list with more than ten members is not sent, and neither is one whose request,
 
 | The request that stores the list | Bytes |
 |---|---|
-| 4 members, 20 vault keys, 16 former, 62 hashes | 44,600 |
-| 10 members, 100 vault keys, 90 former, 2,000 hashes | 383,332 |
-| 10 members, 400 vault keys, 390 former, 2,000 hashes | 823,864 |
-| The same, each name with 200 bytes | 925,200 |
+| 4 members, 20 vault keys, 16 former, 62 hashes | 45,156 |
+| 10 members, 100 vault keys, 90 former, 2,000 hashes | 384,664 |
+| 10 members, 400 vault keys, 390 former, 2,000 hashes | 825,200 |
+| The same, each name with 200 bytes | 926,532 |
 
 **A removal always fits.** Each part of a list has a bound, and only the owner key adds to it:
 
@@ -697,7 +697,7 @@ Statuses: 200, 400, 401, 403, 429, 500, 503.
 - **Compare and store.** The server compares `expectedRevision` and stores in one transaction. Of several writers with the same `expectedRevision`, one wins. Within one database no revision number of an item is used twice, also after a removal, because a removal is a revision like any other.
 - **History.** No envelope in the history is ever changed or deleted by a request. A reader opens each as its own kind. The choices of a conflict envelope count as known values, and settle nothing.
 - **Lost answers.** A device that finds the `recordId` of its own change in a revision (kind `item`) of the item's history, with the `base` of that change's content, counts the change as accepted, when the table under "What a signature is worth" lets that revision accept a record. It never sends it again, whatever is current by now. The same `recordId` with another content accepts nothing, because any holder of the vault key can copy it. After `POST /v2/first` a device asks `GET /v2/list` with its new token: 200 means that the list was stored. For an invite whose answer was lost, it makes a new code. All other requests can be sent again as they are; "Making a list" says so for a list.
-- **Keeping the loser.** `alsoKeep` puts values that would otherwise be lost into the history, in the same transaction as the revision that takes their place. What does not fit into that request goes there before it, with `POST /v2/items/:itemId/kept`, in as many requests as it needs.
+- **Keeping the loser.** `alsoKeep` puts values that the history does not hold in an envelope that opens there, in the same transaction as the revision that takes their place. What does not fit into that request goes there before it, with `POST /v2/items/:itemId/kept`, in as many requests as it needs.
 - **Keeping what was found.** A content whose value is known and whose notes alone are unknown goes into the history by itself, with `POST /v2/items/:itemId/kept`, before the device writes over it. It opens no conflict.
 
 ## What a device sends
@@ -748,13 +748,13 @@ A record is a set, a removal or a **pick**, which decides a conflict. It is base
 
 ## Conflicts
 
-A device stores each of its open conflicts with `PUT /v2/conflicts/:itemId` and clears it with `DELETE` once it is closed. After each run the server holds the same conflicts of this device as the device itself.
+A device stores each of its open conflicts with `PUT /v2/conflicts/:itemId` and clears it with `DELETE` once it is closed. After each run the server holds the same conflicts of this device as the device itself. Before choice 0 is replaced, a value in it that the history of the item does not hold in an envelope that opens becomes a kept value.
 
 When not all choices find a place in the envelope, the oldest kept values are left out. They stay open on their device, which says how many there are, and they are shown once the others are settled. There too a pick settles only what was shown.
 
 The server can still show the conflict of a device that is former here, for example after a restore. Each of its choices is shown as written by a removed device, and none of them is the default.
 
-Any device can settle the conflict of any other. It runs the item first. Choice 0 is then what the server has now, whatever the envelope says, and a record of the item that is still open on this device gives a further choice. The pick is an ordinary change: a new revision with the chosen content, a removal included. Its `settles` holds the `base` of every choice the person saw, the chosen one included, and `alsoKeep` holds the other choices. A removal holds no value and need not be kept.
+Any device can settle the conflict of any other. It runs the item first. Choice 0 is then what the server has now, whatever the envelope says, and a record of the item that is still open on this device gives a further choice. The pick is an ordinary change: a new revision with the chosen content, a removal included. Its `settles` holds the `base` of every choice the person saw, the chosen one included, and `alsoKeep` holds those of the others that the history of the item does not hold in an envelope that opens. A removal holds no value and need not be kept.
 
 A device closes a kept value when it equals the server's content, or when a pick settled it. For that, two things must hold: its `base` stands in `settles` of a revision above the one up to which the device has looked for picks, and the history of the item holds the same content. The history holds it as an item, a kept envelope or a choice of a conflict envelope that opens, whether or not it counts. A kept removal holds no value and needs no place in the history. A kept value that the history lacks stays open. Only `settles` in payloads of kind `item` counts, and only when the table under "What a signature is worth" lets that revision settle. That mark starts at the server's revision when the conflict opens, 0 where the server has nothing. After each comparison it becomes the server's revision. For a rewound item it starts at the highest revision this device took or sent whose envelope the server's history still holds, 0 for none, also when the conflict was open before. When no kept value is left, the conflict is closed. So one pick, whose `alsoKeep` puts the other values into the history, closes a conflict on every device that held the same values, also when the item changed again after it.
 
@@ -762,7 +762,7 @@ A device closes a kept value when it equals the server's content, or when a pick
 
 Any valid token can store an envelope that no device can open, and it stays the current one after the token is dead. A person decides what takes its place:
 
-- The device's conflict list shows the item as unreadable on the server, and no other pick is made on it. Before a pick is made, the device begins a run as under "The start of each run" and tries again.
+- The device's conflict list shows the item as unreadable on the server, and no other pick is made on it. Before a pick is made or the item is set aside, the device begins a run as under "The start of each run" and tries again.
 - It says that the server's value could not be read and may be newer than this device's, and gives the date of this device's value, its `lastRotated`. The device may merely lack the key. Devices that could open the newer value take a pick like any other newer value, without a question.
 - The same goes for a current envelope that opens and does not count. The conflict list then says that a removed device wrote it, and gives the date of this device's value. The envelope stays readable in the history, marked with its maker.
 - The choices are these, each content once:
@@ -780,7 +780,7 @@ Any valid token can store an envelope that no device can open, and it stays the 
 
 A device that has joined makes a record based on nothing for each item in its vault that has no open record, and the table above does the rest: the same content is `equal`, and another content or a tombstone is a `conflict`. So an item that was removed while a device was away is never sent again by itself.
 
-A device that leaves asks the server nothing. It keeps its vault, its open records, which are then based on nothing, and its conflicts. The server's content in such a conflict becomes one of the kept values. The mark up to which the device has looked for picks is cleared. Its token, its keys and its list serve no longer. A cleared mark closes nothing by picks, and the first comparison after joining sets it to the server's revision. A new join gives a new device ID and new key pairs. The old ID stays a member until a list removes it. When the device joins another vault, its items have other IDs there.
+A device that leaves asks the server nothing. It keeps its vault, its open records, which are then based on nothing, and its conflicts. The server's content in such a conflict becomes one of the kept values. The mark up to which the device has looked for picks is cleared. Its token, its keys and its list serve no longer. A cleared mark closes nothing by picks, and the first comparison after joining sets it to the server's revision. A new join gives a new device ID and new key pairs. The old ID stays a member until a list removes it. When no member is left that can add the device, it begins a new vault. When the device joins another vault, its items have other IDs there.
 
 ## A restored database
 
@@ -850,7 +850,7 @@ What an honest device can miss:
 
 - A device that slept through a removal, or from which the server withholds it, goes on trusting the removed device until it gets the list.
 - A removal is forgotten when the server was restored to before it and no device names it any more, neither in its list nor among its former members, or only one that the list that counts does not know. After a restore the owner looks at the members and removes again whom they miss there.
-- A device that has used up its own room stores nothing more. Its records and conflicts stay open on it. The way out is one list that removes it and adds it anew, with a new ID.
+- A device that has used up its own room stores nothing more. Its records and conflicts stay open on it. The way out is one list, made on another member, that removes it and adds it anew, with a new ID. When there is no other member, another device joins first.
 - When a part of a device is put back from a backup, what only that part held since is lost: an open record, a kept value, or a vault key whose list stands nowhere else.
 - A content above the size of an envelope is not synced. It stays on its device, and a conflict that holds it stays open there.
 - An item whose current envelope no device can open, and for which no device has a side of its own, stays on the server. A person sets it aside on each device.
