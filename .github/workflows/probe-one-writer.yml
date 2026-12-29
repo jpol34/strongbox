@@ -2,7 +2,7 @@ name: Probe one writer
 
 on:
   push:
-    branches: [lapis-server]
+    branches: [lapis-server, 'probe/**']
     paths:
       - 'Tests/probe/**'
       - 'Strongbox/Private/VaultChange.ps1'
