@@ -556,7 +556,11 @@ function Open-StrongboxStore {
             $problem = $_
             $damaged = $missing -or (Test-StrongboxStoreDamage -Exception $problem.Exception)
             if ($clock.Elapsed -ge $script:StrongboxStoreWait -and $damaged -eq $damagedBefore) {
-                if (-not $damaged -or -not $copy -or -not (Restore-StrongboxStoreCopy -Copy $copy)) { throw $problem }
+                if (-not $damaged -or -not $copy) { throw $problem }
+                if (-not (Test-StrongboxRepairAllowed -Copy $copy)) {
+                    throw (New-StrongboxLockedError 'Its files are damaged or gone, and the password this device keeps is not proven to fit the last good copy.')
+                }
+                if (-not (Restore-StrongboxStoreCopy -Copy $copy)) { throw $problem }
                 # The copy that was put back is still the last good one.
                 return
             }

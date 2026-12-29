@@ -93,7 +93,61 @@ function Get-FakeHash([string] $Text) {
     [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes($Text)))
 }
 
+# A store with a file storeconfig has a password, on Windows too. Its hash depends on the password. As in
+# SecretStore, a process keeps what it read at the unlock and does not see what others write.
+$script:FakePassword = ''
+$script:FakeHeld = $null
+$script:StrongboxOpenWait = [timespan]::FromMilliseconds(300)
+function Test-StrongboxStoreNeedsPassword { [System.IO.File]::Exists((Join-Path $env:FAKE_STORE 'storeconfig')) }
+function Test-StrongboxStoreUnlocked { [bool]$script:FakePassword }
+
+function Unlock-SecretStore {
+    [CmdletBinding()] param([securestring] $Password)
+    [System.IO.File]::AppendAllText((Join-Path $env:FAKE_STORE_ORDERS 'unlocks'), "$script:FakeRole`n")
+    $script:FakePassword = [System.Net.NetworkCredential]::new('', $Password).Password
+    $script:FakeHeld = $null
+    try { $script:FakeHeld = ConvertTo-StrongboxWire (Read-FakeStore) } catch { $script:FakePassword = ''; throw }
+}
+
+function Reset-SecretStore {
+    [CmdletBinding(SupportsShouldProcess)]
+    param($Authentication, $Interaction, [securestring] $Password, $PasswordTimeout, [switch] $Force)
+    $given = $PSBoundParameters
+    $told = foreach ($name in 'Authentication', 'Interaction', 'Password', 'PasswordTimeout', 'Force') {
+        if ($given.ContainsKey($name)) { "$name=$($given[$name])" }
+    }
+    [System.IO.File]::AppendAllText((Join-Path $env:FAKE_STORE_ORDERS 'resets'), "$told`n")
+    if (Test-FakeOrder 'stop-in-reset' -Once) {
+        foreach ($name in 'storeaux', 'storefile') { [System.IO.File]::WriteAllText((Join-Path $env:FAKE_STORE $name), '') }
+        Stop-FakeProcess
+    }
+    Remove-FakeFile 'storefile'
+    if (-not $Password) { return }
+    [System.IO.File]::WriteAllText((Join-Path $env:FAKE_STORE 'storeconfig'), 'settings')
+    $script:FakePassword = [System.Net.NetworkCredential]::new('', $Password).Password
+    Write-FakeStore @{}
+}
+
+function Open-StrongboxPlainStore { Read-FakeStore | Out-Null }
+
+# With the order 'seals' a device seals a new password, slowly the first time.
+function Get-StrongboxSealing { [pscustomobject]@{ State = (Test-FakeOrder 'seals') ? 'works' : 'none'; Why = '' } }
+$script:RealSaveLocalSecret = ${function:Save-StrongboxLocalSecret}
+function Save-StrongboxLocalSecret($Name, $Bytes) {
+    if (Test-FakeOrder 'slow-seal' -Once) {
+        [System.IO.File]::WriteAllText((Join-Path $env:FAKE_STORE_ORDERS 'sealing'), '')
+        Start-Sleep -Seconds 6
+    }
+    & $script:RealSaveLocalSecret -Name $Name -Bytes $Bytes
+}
+
+function Test-StrongboxCopyPassword([hashtable] $Copy, [securestring] $Password) {
+    $hash, $text = [System.Text.Encoding]::UTF8.GetString($Copy.storefile) -split "`n", 2
+    $hash -eq (Get-FakeHash "$([System.Text.Encoding]::UTF8.GetString($Copy.storeaux))$text$([System.Net.NetworkCredential]::new('', $Password).Password)")
+}
+
 function Read-FakeStore {
+    if ($script:FakePassword -and $script:FakeHeld) { return ConvertFrom-StrongboxWire $script:FakeHeld }
     $path = Join-Path $env:FAKE_STORE 'storefile'
     # As in SecretStore, a missing file leads to a new and empty store with a new key.
     if (-not [System.IO.File]::Exists($path)) { Write-FakeStore @{} }
@@ -101,7 +155,10 @@ function Read-FakeStore {
     catch { throw "Unable to read from local store file with error: $($_.Exception.InnerException.Message)" }
     try { $key = [System.IO.File]::ReadAllText((Join-Path $env:FAKE_STORE 'storeaux')) }
     catch { throw "Unable to read from local key file with error: $($_.Exception.InnerException.Message)" }
-    if ($hash -ne (Get-FakeHash "$key$text") -or (Test-FakePassingFailure)) { throw 'Store file integrity check failed.' }
+    if ((Test-StrongboxStoreNeedsPassword) -and -not $script:FakePassword) {
+        throw 'A valid password is required to access the Microsoft.PowerShell.SecretStore vault.'
+    }
+    if ($hash -ne (Get-FakeHash "$key$text$script:FakePassword") -or (Test-FakePassingFailure)) { throw 'Store file integrity check failed.' }
     $items = ConvertFrom-StrongboxWire $text
     # An error that would go away with an older store file.
     $refusal = Join-Path $env:FAKE_STORE_ORDERS 'refuse-with-outside-item'
@@ -114,7 +171,7 @@ function Write-FakeStore([hashtable] $Items) {
     $keyPath = Join-Path $env:FAKE_STORE 'storeaux'
     if (-not [System.IO.File]::Exists($path)) { [System.IO.File]::WriteAllText($keyPath, "key-$([guid]::NewGuid())") }
     $text = ConvertTo-StrongboxWire $Items
-    $bytes = [System.Text.Encoding]::UTF8.GetBytes((Get-FakeHash "$([System.IO.File]::ReadAllText($keyPath))$text") + "`n" + $text)
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes((Get-FakeHash "$([System.IO.File]::ReadAllText($keyPath))$text$script:FakePassword") + "`n" + $text)
     $stream = [System.IO.File]::OpenWrite($path)
     try {
         if (Test-FakeOrder 'die-in-write' -Once) {
@@ -127,6 +184,7 @@ function Write-FakeStore([hashtable] $Items) {
     } finally {
         $stream.Dispose()
     }
+    if ($script:FakePassword) { $script:FakeHeld = $text }
 }
 
 function Set-Secret {
