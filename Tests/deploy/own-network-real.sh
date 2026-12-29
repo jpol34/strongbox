@@ -100,7 +100,19 @@ PY
 # output is the only way out.
 cat >"$work/shown/look.py" <<'PY'
 #!/usr/bin/python3
-import ctypes, os, signal, socket, sys
+import os
+# What it was started with. ctypes opens a file of its own, so it is loaded after this.
+def is_open(number):
+    try:
+        os.fstat(number)
+        return True
+    except OSError:
+        return False
+for number in range(3, 1000):
+    if is_open(number):
+        print("extra file", number, os.fstat(number))
+print("open files", [number for number in range(1000) if is_open(number)], flush=True)
+import ctypes, signal, socket, sys
 
 def reached(kind, where):
     try:
@@ -156,16 +168,6 @@ def walk(folder):
             walk(entry.path)
 if len(sys.argv) > 3:
     walk("/")
-def is_open(number):
-    try:
-        os.fstat(number)
-        return True
-    except OSError:
-        return False
-for number in range(3, 1000):
-    if is_open(number):
-        print("extra file", number, os.fstat(number))
-print("open files", [number for number in range(1000) if is_open(number)], flush=True)
 servers = []
 for address, port in zip(("127.0.0.1", "0.0.0.0"), sys.argv[2:]):
     server = socket.create_server((address, int(port)))
