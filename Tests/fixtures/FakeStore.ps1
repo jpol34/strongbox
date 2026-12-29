@@ -13,6 +13,15 @@ function Test-FakeOrder([string] $Name, [switch] $Once) {
     $given
 }
 
+function Test-FakePassingFailure {
+    # The order file holds how many reads still fail.
+    $path = Join-Path $env:FAKE_STORE_ORDERS 'failures-left'
+    if (-not [System.IO.File]::Exists($path)) { return $false }
+    $left = [int][System.IO.File]::ReadAllText($path)
+    if ($left -gt 0) { [System.IO.File]::WriteAllText($path, "$($left - 1)") }
+    $left -gt 0
+}
+
 function Stop-FakeProcess {
     [System.Diagnostics.Process]::GetCurrentProcess().Kill()
     Start-Sleep -Seconds 60
@@ -36,10 +45,15 @@ function Get-FakeHash([string] $Text) {
 function Read-FakeStore {
     $path = Join-Path $env:FAKE_STORE 'storefile'
     if (-not [System.IO.File]::Exists($path)) { Write-FakeStore @{} }
-    $hash, $text = [System.IO.File]::ReadAllText($path) -split "`n", 2
-    if ($hash -ne (Get-FakeHash $text)) { throw 'Store file integrity check failed.' }
+    try { $hash, $text = [System.IO.File]::ReadAllText($path) -split "`n", 2 }
+    catch { throw "Unable to read from local store file with error: $($_.Exception.InnerException.Message)" }
+    if ($hash -ne (Get-FakeHash $text) -or (Test-FakePassingFailure)) { throw 'Store file integrity check failed.' }
     [System.IO.File]::ReadAllText((Join-Path $env:FAKE_STORE 'storeaux')) | Out-Null
-    ConvertFrom-StrongboxWire $text
+    $items = ConvertFrom-StrongboxWire $text
+    # An error that would go away with an older store file.
+    $refusal = Join-Path $env:FAKE_STORE_ORDERS 'refuse-with-outside-item'
+    if ($items.ContainsKey('tools.Outside') -and [System.IO.File]::Exists($refusal)) { throw [System.IO.File]::ReadAllText($refusal) }
+    $items
 }
 
 function Write-FakeStore([hashtable] $Items) {

@@ -206,19 +206,19 @@ function ConvertTo-StrongboxWire($Object) {
 function ConvertFrom-StrongboxWire([string] $Text) {
     # ConvertFrom-Json turns a text that looks like a date into a date.
     $document = [System.Text.Json.JsonDocument]::Parse($Text)
-    try { ConvertFrom-StrongboxJsonElement $document.RootElement } finally { $document.Dispose() }
+    try { ConvertFrom-StrongboxWireElement $document.RootElement } finally { $document.Dispose() }
 }
 
-function ConvertFrom-StrongboxJsonElement([System.Text.Json.JsonElement] $Element) {
+function ConvertFrom-StrongboxWireElement([System.Text.Json.JsonElement] $Element) {
     switch ("$($Element.ValueKind)") {
         'Object' {
             $map = @{}
-            foreach ($property in $Element.EnumerateObject()) { $map[$property.Name] = ConvertFrom-StrongboxJsonElement $property.Value }
+            foreach ($property in $Element.EnumerateObject()) { $map[$property.Name] = ConvertFrom-StrongboxWireElement $property.Value }
             return $map
         }
         'Array' {
             $list = [System.Collections.Generic.List[object]]::new()
-            foreach ($entry in $Element.EnumerateArray()) { $list.Add((ConvertFrom-StrongboxJsonElement $entry)) }
+            foreach ($entry in $Element.EnumerateArray()) { $list.Add((ConvertFrom-StrongboxWireElement $entry)) }
             return , $list.ToArray()
         }
         'String' { return $Element.GetString() }
@@ -273,6 +273,7 @@ function Invoke-StrongboxVaultHelper {
         throw "The helper process ended with exit code $($process.ExitCode) and without an answer.$why"
     }
     $reply = ConvertFrom-StrongboxWire $answer
+    if ($reply.warning) { Write-Warning $reply.warning }
     if ($reply.error) { throw $reply.error }
     return $reply
 }
@@ -313,6 +314,7 @@ function Invoke-StrongboxHelperRole {
         } catch {
             @{ error = $_.Exception.GetBaseException().Message }
         }
+        if ($script:StrongboxStoreWarning) { $reply.warning = $script:StrongboxStoreWarning }
         [Console]::Out.WriteLine('REPLY ' + (ConvertTo-StrongboxWire $reply))
         [Console]::Out.Flush()
     } finally {
@@ -373,6 +375,8 @@ function Get-StrongboxStoreFolder {
 }
 
 $script:StrongboxStoreFiles = 'storefile', 'storeaux'
+$script:StrongboxStoreWait = [timespan]::FromSeconds(5)
+$script:StrongboxStoreWarning = $null
 
 function Open-StrongboxStore {
     # SecretStore reads its files at the first call and again after each call that failed. Files that
@@ -381,14 +385,48 @@ function Open-StrongboxStore {
         Assert-StrongboxVault
         Get-SecretInfo -Name '*' -Vault $script:StrongboxVaultName -ErrorAction Stop | Out-Null
     }
-    try { & $open } catch {
-        $problem = $_
-        Start-Sleep -Milliseconds 500
-        try { & $open } catch {
-            if (-not (Restore-StrongboxStoreCopy -Open $open)) { throw $problem }
+    # Another program can hold the files or be writing them. Only damage that stays is mended.
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    $damagedBefore = $false
+    while ($true) {
+        try { & $open; break } catch {
+            $problem = $_
+            $damaged = Test-StrongboxStoreDamage -Exception $problem.Exception
+            if ($clock.Elapsed -ge $script:StrongboxStoreWait -and $damaged -eq $damagedBefore) {
+                if (-not $damaged -or -not (Restore-StrongboxStoreCopy -Open $open)) { throw $problem }
+                break
+            }
+            $damagedBefore = $damaged
         }
+        Start-Sleep -Milliseconds 500
     }
     Save-StrongboxStoreCopy
+}
+
+function Test-StrongboxStoreDamage {
+    # Whether SecretStore read its files and found them damaged. Any other error, such as a refused
+    # password or a vault that is not registered, says nothing about the files.
+    param([Parameter(Mandatory)][System.Exception] $Exception)
+
+    for ($cause = $Exception; $cause; $cause = $cause.InnerException) {
+        if ($cause.Message -match 'integrity check failed|Unable to read store json') { return $true }
+        # What the bytes of a cut-off key file lead to.
+        if ($cause -is [System.Security.Cryptography.CryptographicException] -or
+            $cause -is [System.ArgumentException] -or $cause -is [System.OverflowException]) { return $true }
+        # SecretStore says this of a cut-off file and also of one that another program holds.
+        if ($cause.Message -match 'Unable to read from local (store|key) file') { return Test-StrongboxStoreFileFree }
+    }
+    return $false
+}
+
+function Test-StrongboxStoreFileFree {
+    $folder = Get-StrongboxStoreFolder
+    foreach ($file in $script:StrongboxStoreFiles) {
+        try { [System.IO.File]::OpenRead((Join-Path $folder $file)).Dispose() }
+        catch [System.IO.FileNotFoundException] { continue }
+        catch { return $false }
+    }
+    return $true
 }
 
 function Save-StrongboxStoreCopy {
@@ -400,12 +438,13 @@ function Save-StrongboxStoreCopy {
 
 function Restore-StrongboxStoreCopy {
     # Puts the last good files back and returns whether the store opens with them. Where it does not,
-    # the files found stay in place. They are kept as before-repair-* in both cases.
+    # the files found are put back. After a repair they are kept as before-repair-*.
     param([Parameter(Mandatory)][scriptblock] $Open)
 
     $folder = Get-StrongboxStoreFolder
+    $stamp = [datetime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ')
     $files = foreach ($file in $script:StrongboxStoreFiles) {
-        @{ now = Join-Path $folder $file; good = Join-Path $folder "last-good-$file"; found = Join-Path $folder "before-repair-$file" }
+        @{ now = Join-Path $folder $file; good = Join-Path $folder "last-good-$file"; found = Join-Path $folder "before-repair-$stamp-$file" }
     }
     if ($files | Where-Object { -not [System.IO.File]::Exists($_.good) }) { return $false }
 
@@ -416,10 +455,16 @@ function Restore-StrongboxStoreCopy {
     try {
         foreach ($file in $files) { Copy-StrongboxStoreFile -From $file.good -To $file.now }
         & $Open
+        $kept = ($files | Where-Object { $_.wasThere } | ForEach-Object { "'$($_.found)'" }) -join ' and '
+        $script:StrongboxStoreWarning = 'The secret store was damaged and did not open, so Strongbox put its last good copy back. ' +
+            "Items saved since that copy may be missing. The damaged files are kept as $kept."
         return $true
     } catch {
         foreach ($file in $files) {
-            if ($file.wasThere) { Copy-StrongboxStoreFile -From $file.found -To $file.now }
+            if ($file.wasThere) {
+                Copy-StrongboxStoreFile -From $file.found -To $file.now
+                [System.IO.File]::Delete($file.found)
+            }
             else { [System.IO.File]::Delete($file.now) }
         }
         return $false

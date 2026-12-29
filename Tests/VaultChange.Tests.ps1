@@ -149,10 +149,23 @@ Describe 'Invoke-StrongboxLocked' {
         $children = foreach ($caller in 1..8) {
             Start-Child @"
 & (Get-Module Strongbox) {
+    # Notes when the ticket of a turn is open and locked. The fourth ticket of caller 1 comes late.
+    `$script:openAlone = `${function:Open-StrongboxFileAlone}
+    function script:Open-StrongboxFileAlone {
+        param(`$Path, [System.IO.FileOptions] `$Options = 'None')
+        if (`$Options -eq 'DeleteOnClose') {
+            `$script:tries++
+            if ($caller -eq 1 -and `$script:turn -eq 4) { Start-Sleep -Milliseconds 600 }
+        }
+        `$file = & `$script:openAlone -Path `$Path -Options `$Options
+        if (`$file -and `$Options -eq 'DeleteOnClose' -and -not `$script:ticketAt) { `$script:ticketAt = [System.Diagnostics.Stopwatch]::GetTimestamp() }
+        `$file
+    }
     foreach (`$n in 1..12) {
+        `$script:turn = `$n; `$script:tries = 0; `$script:ticketAt = 0
         `$asked = [System.Diagnostics.Stopwatch]::GetTimestamp()
         Invoke-StrongboxLocked -Do {
-            [System.IO.File]::AppendAllText('$log', "$caller `$asked `$([System.Diagnostics.Stopwatch]::GetTimestamp())``n")
+            [System.IO.File]::AppendAllText('$log', "$caller `$n `$asked `$script:ticketAt `$([System.Diagnostics.Stopwatch]::GetTimestamp()) `$script:tries``n")
             Start-Sleep -Milliseconds 40
         }
     }
@@ -161,14 +174,25 @@ Describe 'Invoke-StrongboxLocked' {
         }
         foreach ($child in $children) { Wait-Child $child | Out-Null }
 
-        $turns = @(Get-Content -LiteralPath $log | ForEach-Object { $c, $a, $g = $_ -split ' '; [pscustomobject]@{ Caller = $c; Asked = [long]$a; Got = [long]$g } })
+        $turns = @(Get-Content -LiteralPath $log | ForEach-Object {
+                $c, $n, $a, $t, $g, $tries = $_ -split ' '
+                [pscustomobject]@{ Caller = $c; Turn = $n; Asked = [long]$a; Ticket = [long]$t; Got = [long]$g; Tries = $tries; BeforeTicket = 0; AfterTicket = 0 }
+            })
         $turns.Count | Should -Be 96
-        $most = ($turns | ForEach-Object {
-                $turn = $_
-                @($turns | Where-Object { $_.Got -gt $turn.Asked -and $_.Got -lt $turn.Got }).Count
-            } | Measure-Object -Maximum).Maximum
-        # Seven others wait at most. A process that is slow to take its ticket can see a few more.
-        $most | Should -BeLessOrEqual 14
+        foreach ($turn in $turns) {
+            $turn.BeforeTicket = @($turns | Where-Object { $_.Got -gt $turn.Asked -and $_.Got -le $turn.Ticket }).Count
+            $turn.AfterTicket = @($turns | Where-Object { $_.Got -gt $turn.Ticket -and $_.Got -lt $turn.Got }).Count
+        }
+        $ms = [System.Diagnostics.Stopwatch]::Frequency / 1000
+        Write-Host 'Fairness, the turns that saw the most others served since they asked:'
+        foreach ($turn in $turns | Sort-Object { $_.BeforeTicket + $_.AfterTicket } -Descending | Select-Object -First 6) {
+            Write-Host ('  caller {0} turn {1}: {2} before its ticket ({3:n0} ms), {4} after it ({5:n0} ms), ticket tries {6}' -f $turn.Caller, $turn.Turn,
+                $turn.BeforeTicket, (($turn.Ticket - $turn.Asked) / $ms), $turn.AfterTicket, (($turn.Got - $turn.Ticket) / $ms), $turn.Tries)
+        }
+        $most = ($turns.AfterTicket | Measure-Object -Maximum).Maximum
+        Write-Host "  most served after a ticket: $most; turns that needed more than one ticket try: $(@($turns | Where-Object Tries -ne '1').Count)"
+        # Once the ticket is there, each of the seven others goes first at most once.
+        $most | Should -BeLessOrEqual 7
         Get-ChildItem -LiteralPath (Join-Path $localHome 'vault.queue') | Should -BeNullOrEmpty
     }
 }
@@ -313,6 +337,60 @@ Describe 'Invoke-StrongboxVaultChange' {
         Set-Content -LiteralPath (Join-Path $store 'last-good-storefile') -Value 'bad' -NoNewline
         { Invoke-Change (New-Set 'tools.Two' '2') } | Should -Throw '*was not saved*integrity*'
         Get-Content -LiteralPath (Join-Path $store 'storefile') -Raw | Should -BeExactly 'found'
+        Get-ChildItem -LiteralPath $store -Filter 'before-repair-*' | Should -BeNullOrEmpty
+    }
+
+    Context 'When a program outside Strongbox saved an item since the last good copy' {
+        BeforeEach {
+            Invoke-Change (New-Set 'tools.One' '1')
+            InModuleScope Strongbox {
+                $items = Read-FakeStore
+                $items['tools.Outside'] = @{ value = 'hidden-outside'; metadata = @{} }
+                Write-FakeStore $items
+            }
+        }
+
+        It 'waits for a failure that passes and rolls nothing back' {
+            Set-Content -LiteralPath (Join-Path $orders 'failures-left') -Value 5
+            Invoke-Change (New-Set 'tools.Two' '2') 3>&1 | Should -BeNullOrEmpty
+            ((Get-Store).Keys | Sort-Object) -join ' ' | Should -Be 'tools.One tools.Outside tools.Two'
+            Get-ChildItem -LiteralPath $store -Filter 'before-repair-*' | Should -BeNullOrEmpty
+        }
+
+        It 'throws and rolls nothing back while another program holds the store file' {
+            $holder = [System.IO.FileStream]::new((Join-Path $store 'storefile'), 'Open', 'ReadWrite', 'None')
+            try { { Invoke-Change (New-Set 'tools.Two' '2') } | Should -Throw '*was not saved*Unable to read from local store file*' }
+            finally { $holder.Dispose() }
+            ((Get-Store).Keys | Sort-Object) -join ' ' | Should -Be 'tools.One tools.Outside'
+            Get-ChildItem -LiteralPath $store -Filter 'before-repair-*' | Should -BeNullOrEmpty
+        }
+
+        It 'throws and rolls nothing back when the error is: <Text>' -ForEach @(
+            @{ Text = 'Strongbox vault not registered.' }
+            @{ Text = 'A valid password is required to access the Microsoft.PowerShell.SecretStore vault.' }
+            @{ Text = 'The specified module was not loaded because no valid module file was found.' }
+        ) {
+            Set-Content -LiteralPath (Join-Path $orders 'refuse-with-outside-item') -Value $Text -NoNewline
+            { Invoke-Change (New-Set 'tools.Two' '2') } | Should -Throw "*was not saved*$Text*"
+            Remove-Item -LiteralPath (Join-Path $orders 'refuse-with-outside-item')
+            ((Get-Store).Keys | Sort-Object) -join ' ' | Should -Be 'tools.One tools.Outside'
+            Get-ChildItem -LiteralPath $store -Filter 'before-repair-*' | Should -BeNullOrEmpty
+        }
+
+        It 'warns after a repair, names the kept files and shows no value' {
+            $file = Join-Path $store 'storefile'
+            $damaged = [System.IO.File]::ReadAllBytes($file)[0..80]
+            [System.IO.File]::WriteAllBytes($file, $damaged)
+            $warning = @(Invoke-Change (New-Set 'tools.Two' 'hidden-two') 3>&1)
+            $warning.Count | Should -Be 1
+            $warning[0] | Should -BeOfType [System.Management.Automation.WarningRecord]
+            $kept = @(Get-ChildItem -LiteralPath $store -Filter 'before-repair-*')
+            $kept.Count | Should -Be 2
+            foreach ($one in $kept) { "$($warning[0])" | Should -BeLike "*$($one.FullName)*" }
+            [System.IO.File]::ReadAllBytes(($kept | Where-Object Name -Like '*-storefile').FullName) | Should -Be $damaged
+            "$($warning[0])" | Should -BeLike '*may be missing*'
+            "$($warning[0])" | Should -Not -BeLike '*hidden*'
+        }
     }
 
     It 'shows no value in the arguments or the environment of its processes, nor in the local folder' {
