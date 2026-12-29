@@ -575,14 +575,19 @@ Describe 'Export-StrongboxBackup / Import-StrongboxBackup' {
         "$warned" | Should -BeLike "*Not backed up: 'tools.Example'*"
     }
 
-    It 'writes no backup when the manifest is <Case>' -ForEach @(
-        @{ Case = 'damaged'; Text = '[{ "newName": ' }
-        @{ Case = 'missing'; Text = $null }
-    ) {
-        if ($Text) { Set-Content -LiteralPath $manifestPath -Value $Text } else { Remove-Item -LiteralPath $manifestPath }
-        $backupPath = Join-Path $TestDrive "backup-manifest-$Case.json"
+    It 'writes no backup when the manifest is damaged' {
+        Set-Content -LiteralPath $manifestPath -Value '[{ "newName": '
+        $backupPath = Join-Path $TestDrive 'backup-manifest-damaged.json'
         { Export-StrongboxBackup -Path $backupPath -Passphrase (ConvertTo-SecureString 'pass' -AsPlainText -Force) } | Should -Throw
         Test-Path -LiteralPath $backupPath | Should -BeFalse
+    }
+
+    It 'backs up what the vault holds when the manifest is missing' {
+        Remove-Item -LiteralPath $manifestPath
+        $backupPath = Join-Path $TestDrive 'backup-manifest-missing.json'
+        Export-StrongboxBackup -Path $backupPath -Passphrase (ConvertTo-SecureString 'pass' -AsPlainText -Force) 6>&1 |
+            Should -BeLike 'Backed up 1 secrets*'
+        Test-Path -LiteralPath $backupPath | Should -BeTrue
     }
 
     It 'writes no backup when the vault cannot be listed' {

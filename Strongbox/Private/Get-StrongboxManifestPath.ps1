@@ -1,15 +1,26 @@
 function Get-StrongboxManifestPath {
     <#
     .SYNOPSIS
-        Resolve manifest.json's location. Installed copies of this module carry a
-        manifest-path.txt pointer (written by Install-StrongboxModule.ps1) to the canonical
-        local-admin/strongbox/manifest.json, since only the Strongbox/ subfolder itself gets
-        copied onto $PSModulePath. Falls back to the dev-checkout-relative path when run directly
-        from the source tree (no pointer file yet).
+        Returns the manifest's path. The file may be missing, which counts as an empty manifest.
+    .DESCRIPTION
+        The first that applies: $env:STRONGBOX_MANIFEST; the path in manifest-path.txt, which
+        Install-StrongboxModule.ps1 writes into an installed copy of the module; on Linux
+        manifest.json in the local folder; manifest.json of the checkout. A bad STRONGBOX_MANIFEST
+        throws, so that a second setup never changes the manifest of the first.
     #>
+    if ($null -ne $env:STRONGBOX_MANIFEST) {
+        if (-not [System.IO.Path]::IsPathFullyQualified($env:STRONGBOX_MANIFEST)) {
+            throw "STRONGBOX_MANIFEST must be a full path, but it is '$env:STRONGBOX_MANIFEST'."
+        }
+        if ([System.IO.Directory]::Exists($env:STRONGBOX_MANIFEST)) {
+            throw "STRONGBOX_MANIFEST must name a file, but '$env:STRONGBOX_MANIFEST' is a folder."
+        }
+        return [System.IO.Path]::GetFullPath($env:STRONGBOX_MANIFEST)
+    }
     $pointerFile = Join-Path $PSScriptRoot '..' 'manifest-path.txt'
     if (Test-Path -LiteralPath $pointerFile) {
         return (Get-Content -LiteralPath $pointerFile -Raw).Trim()
     }
-    Join-Path $PSScriptRoot '..' '..' 'manifest.json'
+    if ($IsLinux) { return Get-StrongboxLocalPath -Item 'manifest.json' }
+    [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..' '..' 'manifest.json'))
 }
