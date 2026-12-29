@@ -230,6 +230,46 @@ Describe 'Invoke-StrongboxVaultChange' {
         }
     }
 
+    It 'accepts the date note <Date>, which the store gives back as a date' -ForEach @(
+        @{ Date = '2026-01-02T03:04:05.1234567Z' }
+        @{ Date = '2026-01-02T03:04:05.1234560Z' }
+        @{ Date = '2026-01-02T03:04:05.0000000Z' }
+        @{ Date = '2026-01-02T03:04:05+05:30' }
+        @{ Date = '2026-01-02' }
+    ) {
+        Invoke-Change (New-Set 'tools.A' 'a' @{ LastRotated = $Date }) | Should -BeNullOrEmpty
+        (Get-Store)['tools.A'].metadata.LastRotated | Should -BeExactly $Date
+    }
+
+    It 'still sees a date note that is another moment' {
+        InModuleScope Strongbox {
+            $change = @{ action = 'set'; name = 'tools.A'; value = 'a'; metadata = @{ LastRotated = '2026-01-02T03:04:05.1234560Z' } }
+            $item = @{ value = 'a'; metadata = @{ LastRotated = '2026-01-02T03:04:05.123457Z' } }
+            Get-StrongboxChangeDifference -Change $change -Item $item | Should -Be 'the notes LastRotated differ'
+        }
+    }
+
+    It 'names what differs: <Differs>' -ForEach @(
+        @{ Order = 'spoil-value-always'; Differs = 'the value differs' }
+        @{ Order = 'spoil-note-always'; Differs = 'the notes Owner differ' }
+        @{ Order = 'refuse-value'; Differs = 'it is missing' }
+    ) {
+        Set-Order $Order
+        $thrown = { Invoke-Change (New-Set 'tools.A' 'hidden-value' @{ Owner = 'hidden-note'; RotationDays = 30 }) } |
+            Should -Throw "'tools.A' was not saved*'tools.A': $Differs.*" -PassThru
+        "$thrown" | Should -Not -Match 'hidden-|spoiled'
+    }
+
+    It 'tells the time and the difference of each run in the verbose stream' {
+        Set-Order 'spoil-value-always'
+        $lines = [System.Collections.Generic.List[string]]::new()
+        { Set-StrongboxSecret -Name 'tools.A' -Value 'hidden-value' -Verbose 4>&1 | ForEach-Object { $lines.Add("$_") } } | Should -Throw
+        $runs = @($lines | Where-Object { $_ -like 'Save run*' })
+        $runs.Count | Should -Be 2
+        $runs[1] | Should -Match "^Save run 2 took \d+ ms: 'tools.A': the value differs$"
+        $lines -join "`n" | Should -Not -Match 'hidden-'
+    }
+
     It 'takes objects as well as tables, and a text that came from a file' {
         $file = Join-Path $root 'value.txt'
         Set-Content -LiteralPath $file -Value 'from-file'

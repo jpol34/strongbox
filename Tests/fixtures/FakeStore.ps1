@@ -92,6 +92,7 @@ function Set-SecretInfo {
         $script:FakeNotes++
         if ($script:FakeNotes -gt 2) { throw 'cannot write metadata' }
     }
+    if (Test-FakeOrder 'spoil-note-always') { $Metadata.Owner = 'spoiled-note' }
     $items = Read-FakeStore
     $items[$Name].metadata = $Metadata
     Write-FakeStore $items
@@ -100,7 +101,11 @@ function Set-SecretInfo {
 function Get-SecretInfo {
     [CmdletBinding()] param($Name, $Vault)
     $items = Read-FakeStore
-    foreach ($key in $items.Keys) { if ($key -like $Name) { [pscustomobject]@{ Name = $key; Metadata = $items[$key].metadata } } }
+    foreach ($key in $items.Keys) {
+        if ($key -notlike $Name) { continue }
+        # As in SecretStore, a note that looks like a date comes back as a date.
+        [pscustomobject]@{ Name = $key; Metadata = ConvertTo-StrongboxWire $items[$key].metadata | ConvertFrom-Json -AsHashtable }
+    }
 }
 
 function Get-Secret {

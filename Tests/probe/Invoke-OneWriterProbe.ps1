@@ -98,7 +98,8 @@ function Remove-ProbeValue([string] $Name) {
 
 function Set-ThroughStrongbox([string] $Name, [string] $Value, [string] $Note) {
     Import-Module $env:PROBE_MODULE -DisableNameChecking
-    Set-StrongboxSecret -Name $Name -Value $Value -Owner $Note
+    # Returns the lines that tell the time and the outcome of each run.
+    Set-StrongboxSecret -Name $Name -Value $Value -Owner $Note -Verbose 4>&1 | Where-Object { "$_" -like 'Save run*' }
 }
 
 function Invoke-StrongboxBatch([object[]] $Changes) {
@@ -131,7 +132,7 @@ function Get-Expected([int] $Round, [int] $Caller, [int] $Index) {
 function Invoke-Op($Op, [string] $Password) {
     switch ($Op.op) {
         'new' { New-Store $Password; return @{} }
-        'strongbox' { Set-ThroughStrongbox $Op.name $Op.value $Op.note; return @{} }
+        'strongbox' { $null = Set-ThroughStrongbox $Op.name $Op.value $Op.note; return @{} }
         'batch' { return @{ leftOut = @(Invoke-StrongboxBatch $Op.changes) } }
         'halve' { Set-HalfStoreFile; return @{} }
     }
@@ -221,9 +222,26 @@ if ($Role -like 'caller*') {
         $clock = [Diagnostics.Stopwatch]::StartNew()
         $lock = $null
         if ($job.through -eq 'Strongbox') {
-            try { Set-ThroughStrongbox $want.name $want.value $want.note; $result.held = $true } catch { $result.error = "$_" }
+            $runs = [Collections.Generic.List[string]]::new()
+            try {
+                Set-ThroughStrongbox $want.name $want.value $want.note | ForEach-Object { $runs.Add("$_") }
+                $result.held = $true
+            } catch {
+                $result.error = "$_"
+            }
             # The wait for the lock is a part of this time.
             $result.saveMs = $clock.ElapsedMilliseconds
+            if ($result.error) {
+                Start-Sleep -Seconds 1
+                $result.runs = @($runs)
+                try {
+                    $back = (Invoke-Fresh $Work $job.password @{ op = 'get'; name = $want.name })[0]
+                    $result.valueRightLater = [string]::Equals($back.value, $want.value, 'Ordinal')
+                    $result.noteRightLater = [string]::Equals($back.note, $want.note, 'Ordinal')
+                } catch {
+                    $result.laterError = "$_"
+                }
+            }
             $result.doneTicks = [DateTime]::UtcNow.Ticks
             $result
             continue
@@ -495,6 +513,7 @@ function Invoke-Round([int] $Round) {
         readBackDiffered       = @($results | Where-Object { -not $_.held -and -not $_.error }).Count
         errors                 = $errors.Count
         firstErrors            = @($errors | Select-Object -First 5)
+        failedSaves            = @($results | Where-Object error | Select-Object caller, index, saveMs, error, runs, valueRightLater, noteRightLater, laterError)
         readerWrongAtEnd       = $readerWrong
         readerSawDuringLoad    = $seenDuringLoad
         readerLagMs            = Get-Spread $lags

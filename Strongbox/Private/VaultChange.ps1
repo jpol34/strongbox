@@ -153,8 +153,9 @@ function Save-StrongboxVaultChange {
     $pending = $Wanted
     $runsWithoutProgress = 0
     $again = $false
-    while ($pending.Count) {
-        $list = ($pending.name | ForEach-Object { "'$_'" }) -join ', '
+    for ($run = 1; $pending.Count; $run++) {
+        $clock = [System.Diagnostics.Stopwatch]::StartNew()
+        $list =($pending.name | ForEach-Object { "'$_'" }) -join ', '
         try {
             $written = Invoke-StrongboxVaultHelper -Role write -Request @{ again = $again; changes = $pending }
             $written.leftOut
@@ -171,27 +172,45 @@ function Save-StrongboxVaultChange {
             throw "$list was not saved. $problem"
         }
 
-        $missing = @($applied | Where-Object { -not (Test-StrongboxChangeHeld -Change $_ -Item $held[$_.name]) })
+        $missing = @()
+        $told = @(foreach ($change in $applied) {
+                $difference = Get-StrongboxChangeDifference -Change $change -Item $held[$change.name]
+                if ($difference) { $missing += $change; "'$($change.name)': $difference" }
+            }) -join '; '
+        Write-Verbose "Save run $run took $($clock.ElapsedMilliseconds) ms: $($told ? $told : 'all held')"
         if ($missing.Count -eq $applied.Count -and ++$runsWithoutProgress -eq 2) {
             $list = ($missing.name | ForEach-Object { "'$_'" }) -join ', '
-            throw "$list was not saved. $(@($written.errors)[0])".TrimEnd()
+            throw "$list was not saved. Read back, $told. $(@($written.errors)[0])".TrimEnd()
         }
         $pending = $missing
         $again = $true
     }
 }
 
-function Test-StrongboxChangeHeld {
+function Get-StrongboxChangeDifference {
+    # Says what the store does not hold as wanted, without any content. Returns nothing when all fits.
     param([Parameter(Mandatory)][hashtable] $Change, [hashtable] $Item)
 
-    if ($Change.action -eq 'remove') { return -not $Item }
-    if (-not $Item -or -not (Test-StrongboxSameValue $Item.value $Change.value)) { return $false }
-    if ($Item.metadata.Count -ne $Change.metadata.Count) { return $false }
-    foreach ($key in $Change.metadata.Keys) {
-        if (-not $Item.metadata.ContainsKey($key)) { return $false }
-        if ((ConvertTo-StrongboxWire $Item.metadata[$key]) -cne (ConvertTo-StrongboxWire $Change.metadata[$key])) { return $false }
+    if ($Change.action -eq 'remove') {
+        if ($Item) { 'it is still there' }
+        return
     }
-    return $true
+    if (-not $Item) { return 'it is missing' }
+    $notes = @(@($Change.metadata.Keys) + @($Item.metadata.Keys) | Sort-Object -Unique | Where-Object {
+            -not $Change.metadata.ContainsKey($_) -or -not $Item.metadata.ContainsKey($_) -or
+            (ConvertTo-StrongboxStoredNote $Change.metadata[$_]) -cne (ConvertTo-StrongboxStoredNote $Item.metadata[$_])
+        })
+    $differs = @(
+        if (-not (Test-StrongboxSameValue $Item.value $Change.value)) { 'the value differs' }
+        if ($notes) { "the notes $($notes -join ', ') differ" }
+    )
+    if ($differs) { $differs -join ' and ' }
+}
+
+function ConvertTo-StrongboxStoredNote($Value) {
+    # SecretStore reads its notes with ConvertFrom-Json, which turns a text that looks like a date into
+    # a date. That is the same moment, but its text loses the zeros at the end of the seconds.
+    ConvertTo-StrongboxWire (ConvertFrom-Json (ConvertTo-StrongboxWire @{ note = $Value })).note
 }
 
 function Test-StrongboxSameValue($One, $Other) {
