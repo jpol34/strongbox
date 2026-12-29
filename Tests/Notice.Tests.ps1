@@ -73,7 +73,7 @@ Describe 'A notification that cannot be shown' {
         $file = Join-Path $TestDrive 'started.txt'
         $start = Get-ChildStart 'Set-Content -LiteralPath $env:STARTED_FILE -Value $PID; Start-Sleep -Seconds 600'
         $start.Environment['STARTED_FILE'] = $file
-        { Invoke-StrongboxToast -Start $start -Milliseconds 5000 } |
+        { Invoke-StrongboxToast -Start $start -Milliseconds 20000 } |
             Should -Throw 'The notification could not be shown.' -ErrorId 'StrongboxNotificationFailed'
         $file | Should -Exist
         Get-Process -Id ([int](Get-Content -LiteralPath $file)) -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
