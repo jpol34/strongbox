@@ -736,7 +736,7 @@ esac
         $plain = New-Item -ItemType Directory -Path (Join-Path $TestDrive 'plain')
         $linked = New-Item -ItemType Directory -Path (Join-Path $TestDrive 'linked')
         Set-Content -LiteralPath (Join-Path $plain 'age') -Value 'x'
-        & chmod 644 (Join-Path $plain 'age')
+        [System.IO.File]::SetUnixFileMode((Join-Path $plain 'age'), [System.IO.UnixFileMode]'UserRead, UserWrite')
         New-Item -ItemType SymbolicLink -Path (Join-Path $linked 'age') -Target (Join-Path $stubs 'age') | Out-Null
         $env:PATH = "${plain}:$linked"
         (Read-Report (Invoke-Tool age @('x'))).Arguments | Should -Be 'x'
