@@ -248,31 +248,33 @@ Describe 'A backup file' {
         "$seen" | Should -Not -Match "$made|AGE-SECRET-KEY"
     }
 
-    It 'is written while another program reads every new file' {
-        $watch = [hashtable]::Synchronized(@{ Folder = $folder; Stop = $false; Read = 0 })
-        $shell = [powershell]::Create()
-        $null = $shell.AddScript({
-            param($watch)
-            while (-not $watch.Stop) {
-                foreach ($path in [System.IO.Directory]::GetFiles($watch.Folder)) {
-                    try { [System.IO.FileStream]::new($path, 'Open', 'Read', 'ReadWrite, Delete').Dispose(); $watch.Read++ } catch { continue }
+    It 'is written while other programs open the new file at once' {
+        $watch = [hashtable]::Synchronized(@{ Path = (Join-Path $folder 'new'); Stop = $false; Read = 0 })
+        $readers = foreach ($n in 1..3) {
+            $shell = [powershell]::Create()
+            $null = $shell.AddScript({
+                param($watch)
+                $path = $watch.Path
+                while (-not $watch.Stop) {
+                    if ([System.IO.File]::Exists($path)) {
+                        try { [System.IO.FileStream]::new($path, 'Open', 'Read', 'ReadWrite, Delete').Dispose(); $watch.Read++ } catch { continue }
+                    }
                 }
-            }
-        }).AddArgument($watch)
+            }).AddArgument($watch)
+            @{ Shell = $shell; Run = $shell.BeginInvoke() }
+        }
         try {
-            $run = $shell.BeginInvoke()
-            InModuleScope Strongbox -Parameters @{ Folder = $folder } {
-                param($Folder)
-                foreach ($n in 1..2000) {
-                    $path = Join-Path $Folder "$n"
-                    Write-StrongboxPrivateFile -Path $path -Bytes ([byte[]](1, 2, 3))
-                    [System.IO.File]::Delete($path)
+            InModuleScope Strongbox -Parameters @{ Path = $watch.Path } {
+                param($Path)
+                foreach ($n in 1..5000) {
+                    Write-StrongboxPrivateFile -Path $Path -Bytes ([byte[]](1, 2, 3))
+                    # On Windows a file that is deleted while a reader holds it keeps its name for a moment.
+                    while ([System.IO.File]::Exists($Path)) { try { [System.IO.File]::Delete($Path) } catch [System.IO.IOException], [System.UnauthorizedAccessException] { } }
                 }
             }
         } finally {
             $watch.Stop = $true
-            if ($run) { $null = $shell.EndInvoke($run) }
-            $shell.Dispose()
+            foreach ($reader in $readers) { $null = $reader.Shell.EndInvoke($reader.Run); $reader.Shell.Dispose() }
         }
         $watch.Read | Should -BeGreaterThan 0
     }
