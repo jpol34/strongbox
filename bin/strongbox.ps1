@@ -13,6 +13,13 @@
 #>
 $ErrorActionPreference = 'Stop'
 
+# An unquoted a,b arrives as a list. The message leaves the word out, because it can be a secret.
+foreach ($word in $args) {
+    if ($word -is [System.Collections.IList]) {
+        throw 'Nothing was done: PowerShell made a list of a word with a comma or parentheses. Put single quotes around that word.'
+    }
+}
+
 . (Join-Path $PSScriptRoot 'Strongbox.CliTools.ps1')
 
 # get/reveal --stdout are documented as piping-safe ("Print a secret's value to stdout, for

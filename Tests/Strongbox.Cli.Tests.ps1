@@ -432,6 +432,27 @@ Describe 'The command line' {
         (Invoke-Cli 'get', 'tools.StrongboxSelfTest').Message | Should -BeExactly 'the vault is closed'
     }
 
+    It '65. refuses a word that PowerShell made a list of: <Case>' -ForEach @(
+        @{ Case = 'the value of set'; Call = { & $cliScript set a.B left,right } }
+        @{ Case = 'a number as the value of set'; Call = { & $cliScript set a.B 1,2 } }
+        @{ Case = 'an option of set'; Call = { & $cliScript set a.B v --owner left,right } }
+        @{ Case = 'the name for get'; Call = { & $cliScript get left,right --real } }
+        @{ Case = 'the name for generate'; Call = { & $cliScript generate left,right } }
+        @{ Case = 'the command'; Call = { & $cliScript left,right } }
+    ) {
+        $shown = $null
+        $failure = $null
+        try { $shown = & $Call *>&1 } catch { $failure = $_ }
+        $failure.Exception.Message | Should -BeExactly 'Nothing was done: PowerShell made a list of a word with a comma or parentheses. Put single quotes around that word.'
+        "$shown $($failure | Out-String)" | Should -Not -Match 'left|right'
+        foreach ($name in $moduleFunctions) { Should -Invoke $name -Times 0 }
+    }
+
+    It '66. takes a word with a comma in quotes' {
+        & $cliScript set a.B 'left,right' 6>$null
+        Should -Invoke Set-StrongboxSecret -Times 1 -Exactly -ParameterFilter { $Value -ceq 'left,right' }
+    }
+
     Context 'serve' {
         BeforeAll {
             Mock Start-Process { }
@@ -582,6 +603,14 @@ function Get-StubVersion { "$($MyInvocation.MyCommand.Module.Version)" }
     It '63. passes on words that PowerShell could take for itself' {
         $run = Invoke-Pwsh '-File', $copy, 'madeup', '--', '-c', '-Verbose', '-Rest', '', 'a b', '007'
         $run.Output | Should -BeExactly '1.2.3:<--><-c><-Verbose><-Rest><><a b><007>'
+    }
+
+    It '67. exits 1 for a word that PowerShell made a list of' {
+        $run = Invoke-Pwsh '-Command', "& '$copy' madeup left,right"
+        $run.ExitCode | Should -Be 1
+        $run.Output | Should -BeNullOrEmpty
+        $run.ErrorText -replace '[\s|]+', ' ' | Should -Match 'Put single quotes around that word'
+        $run.ErrorText | Should -Not -Match 'left|right'
     }
 
     It '64. passes on a number as it was typed' {
