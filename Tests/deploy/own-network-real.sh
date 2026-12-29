@@ -358,7 +358,7 @@ until [ -s "$work/later-ready" ]; do sleep 0.1; done
 tunnel=\$!
 until grep -qx started "$work/later" || ! kill -0 \$tunnel; do sleep 0.1; done
 for address in 198.41.192.7 198.41.200.13; do
-    ip link add "net\${address##*.}" type dummy
+    ip tuntap add dev "net\${address##*.}" mode tap
     ip address add \$address/24 dev "net\${address##*.}"
     ip address add 1.1.1.1/32 dev "net\${address##*.}"
     ip address add 8.8.8.8/32 dev "net\${address##*.}"
