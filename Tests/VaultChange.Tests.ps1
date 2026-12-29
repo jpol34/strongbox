@@ -138,7 +138,7 @@ $ErrorActionPreference = 'SilentlyContinue'
 }
 '@
         $child.process.WaitForExit()
-        $child.errors.Result | Should -Match 'not\W+free\W+within\W+1\W+seconds'
+        $child.errors.Result | Should -Match 'in use by another Strongbox process and was not free'
         $child.output.Result | Should -Not -BeLike '*block ran*'
         $child.output.Result | Should -Not -BeLike '*went on*'
     }
