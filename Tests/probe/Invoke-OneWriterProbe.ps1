@@ -68,6 +68,10 @@ function New-Store([string] $Password) {
         $settings.Authentication = 'None'
     }
     Reset-SecretStore @settings | Out-Null
+    # Strongbox would put its last good copy back in place of a store file that is missing.
+    $folder = if ($IsWindows) { Join-Path $env:LOCALAPPDATA 'Microsoft/PowerShell/secretmanagement/localstore' } else { Join-Path $HOME '.secretmanagement/localstore' }
+    Get-ChildItem -Path $folder -File -ErrorAction SilentlyContinue |
+        Where-Object Name -Match '^(last-good-copy$|kept-|before-repair-|notice-)' | Remove-Item -Force
     if (-not (Get-SecretVault -Name $script:Vault -ErrorAction SilentlyContinue)) {
         Register-SecretVault -Name $script:Vault -ModuleName Microsoft.PowerShell.SecretStore
     }
@@ -407,6 +411,7 @@ function Measure-Strongbox {
         expected        = $expected.Count
         held            = $held.Count
         lostOrWrong     = $wrong
+        unexpected      = @($held.Keys | Where-Object { $_ -notin $expected.name } | Sort-Object)
         passed          = -not $wrong -and $held.Count -eq $expected.Count -and -not $opensWhenHalved -and
             "$leftOut" -ceq $wanted[0].name
     }
