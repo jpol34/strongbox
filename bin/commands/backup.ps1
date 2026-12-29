@@ -36,7 +36,8 @@
             }
             $made = New-StrongboxRecoveryKey -Replace:($more -contains '--replace')
             if (-not $made) {
-                Write-Host 'Stopped. Nothing was saved, and the key you were shown opens nothing. Destroy what you wrote down.' -ForegroundColor Red
+                Write-Host 'Stopped. Nothing was saved, and the key you were shown opens nothing. Destroy what you just wrote down.' -ForegroundColor Red
+                if ($more -contains '--replace') { Write-Host 'A key from before still counts: keep its sheets.' }
                 exit 1
             }
             Write-Host "The recovery key is saved. Write its fingerprint on both sheets: $($made.Fingerprint)"
@@ -51,6 +52,7 @@
             if ($more.Count -ne 1) { throw 'Usage: strongbox backup trust <public key>' }
             $trusted = Set-StrongboxRecoveryKey -PublicKey $more[0]
             Write-Host "This device makes its backups for the recovery key with the fingerprint $($trusted.Fingerprint). Compare it with the sheet."
+            Write-Host "If it differs, do not go on: backups made now would not open with the sheet. Run this command again with the public key as the first device printed it."
             if ($trusted.Replaced) { Write-Host "Before, it had the key $($trusted.Replaced). Backups made until now still need the sheet of that key." }
             return
         }

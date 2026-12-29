@@ -276,6 +276,53 @@ Describe 'The recovery key' {
         Get-CheckKey | Should -BeExactly $check
     }
 
+    It 'puts the check key of before back while no other run can save' {
+        $null = Set-StrongboxRecoveryKey -PublicKey (New-TestKey).Public
+        $check = Get-CheckKey
+        $seen = @{ Saves = [System.Collections.Generic.List[bool]]::new() }
+        Mock -ModuleName Strongbox ConvertTo-StrongboxBackupConfigText { throw 'the disk is full' }
+        Mock -ModuleName Strongbox Protect-StrongboxLocalBytes {
+            $isLocked = try { [System.IO.File]::Open((Join-Path $env:STRONGBOX_HOME 'backup-config.json.lock'), 'Open', 'ReadWrite', 'None').Dispose(); $false } catch { $true }
+            $seen.Saves.Add($isLocked)
+            throw 'stopped here'
+        } -ParameterFilter { $seen.Saves.Count -or [System.Text.Encoding]::UTF8.GetString($Bytes) -ceq $check }
+        { Set-StrongboxRecoveryKey -PublicKey (New-TestKey).Public } | Should -Throw
+        $seen.Saves | Should -Be $true
+    }
+
+    It 'says after a failed save which sheets to destroy and which to keep' {
+        Mock -ModuleName Strongbox Save-StrongboxRecoveryPublicKey { throw 'the disk is full' }
+        $run = Invoke-AtTerminal '', $same, $same { Add-Key }
+        $run.Failure.Exception.Message | Should -Match 'the disk is full'
+        $run.Screen | Should -Match 'sheets you just wrote open nothing: destroy them'
+        $run.Screen | Should -Not -Match 'still counts'
+
+        $old = New-TestKey
+        Mock -ModuleName Strongbox Get-StrongboxBackupConfig { [pscustomobject]@{ recoveryPublicKey = $old.Public } }
+        $run = Invoke-AtTerminal '', $same, $same { Add-Key -Replace }
+        $run.Screen | Should -Match "destroy them.*$(Get-Fingerprint $old.Public) still counts: keep its sheets"
+    }
+
+    It 'has no sheet destroyed when it is not known whether the key was saved' {
+        InModuleScope Strongbox {
+            Mock Get-StrongboxBackupConfig { [pscustomobject]@{ recoveryPublicKey = 'age1madeup' } }
+            Get-StrongboxSheetAdvice -PublicKey 'age1madeup' | Should -Match 'Keep all sheets'
+            Mock Get-StrongboxBackupConfig { throw 'damaged' }
+            Get-StrongboxSheetAdvice -PublicKey 'age1madeup' | Should -Match 'Keep all sheets'
+        }
+    }
+
+    It 'is made, replaced and checked through the public function' {
+        Mock -ModuleName Strongbox Assert-StrongboxPersonAtTerminal { }
+        $first = Invoke-AtTerminal '', $same, $same { New-StrongboxRecoveryKey }
+        (Invoke-AtTerminal @() { New-StrongboxRecoveryKey }).Failure.FullyQualifiedErrorId | Should -BeLike 'StrongboxKeyExists*'
+        $second = Invoke-AtTerminal '', $same, $same { New-StrongboxRecoveryKey -Replace }
+        $second.Result.Replaced | Should -BeExactly $first.Result.Fingerprint
+        (Invoke-AtTerminal @($second.Seen) { New-StrongboxRecoveryKey -Check }).Result | Should -BeTrue
+        (Invoke-AtTerminal @($first.Seen) { New-StrongboxRecoveryKey -Check }).Result | Should -BeFalse
+        Should -Invoke -ModuleName Strongbox Assert-StrongboxPersonAtTerminal -Times 5 -Exactly
+    }
+
     It 'is not saved when another run saved one in the meantime' {
         $other = New-TestKey
         $meanwhile = { param($Key) Set-StrongboxRecoveryKey -PublicKey $other.Public | Out-Null; $Key }
@@ -342,11 +389,13 @@ Describe 'New-StrongboxRecoveryKey' {
 
     It 'refuses <Case>, with <Switch>' -ForEach @(
         foreach ($switch in 'None', 'Replace', 'Check') {
-            @{ Case = 'without a terminal'; Switch = $switch; IsTerminal = $false; Says = 'not a terminal' }
-            @{ Case = 'in a session that Claude started'; Switch = $switch; IsTerminal = $true; Says = 'Claude started' }
+            @{ Case = 'without a terminal'; Switch = $switch; IsTerminal = $false; IsUser = $true; Says = 'not a terminal' }
+            @{ Case = 'without an interactive user'; Switch = $switch; IsTerminal = $true; IsUser = $false; Says = 'no interactive user' }
+            @{ Case = 'in a session that Claude started'; Switch = $switch; IsTerminal = $true; IsUser = $true; Says = 'Claude started' }
         }
     ) {
         Mock -ModuleName Strongbox Test-StrongboxTerminal { $IsTerminal }
+        Mock -ModuleName Strongbox Test-StrongboxInteractiveUser { $IsUser }
         if ($IsTerminal) { $env:CLAUDECODE = '1' }
         $given = $Switch -eq 'None' ? @{} : @{ $Switch = $true }
         $failure = { New-StrongboxRecoveryKey @given } | Should -Throw -PassThru
@@ -437,7 +486,9 @@ Describe 'strongbox backup' {
         Mock New-StrongboxRecoveryKey { }
         $run = Invoke-Cli 'backup', 'key'
         $run.Shown | Should -Match 'Nothing was saved'
+        $run.Shown | Should -Not -Match 'from before'
         $run.ExitCode | Should -Be 1
+        (Invoke-Cli 'backup', 'key', '--replace').Shown | Should -Match 'from before still counts: keep its sheets'
     }
 
     It 'key --check exits <ExitCode> for <Answer>' -ForEach @(
@@ -457,6 +508,7 @@ Describe 'strongbox backup' {
         $run = Invoke-Cli 'backup', 'trust', 'age1madeup'
         $run.Shown | Should -Match 'f00d'
         $run.Shown | Should -Match 'beef'
+        $run.Shown | Should -Match 'If it differs, do not go on.*Run this command again with the public key as the first device printed it'
         Should -Invoke Set-StrongboxRecoveryKey -Times 1 -Exactly -ParameterFilter { $PublicKey -ceq 'age1madeup' }
     }
 

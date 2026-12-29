@@ -24,8 +24,15 @@ function Test-StrongboxTerminal {
     -not ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected)
 }
 
+function Test-StrongboxInteractiveUser {
+    # On Windows, false for a service and for a task that runs without a signed-in user. Linux has no such mark.
+    -not $IsWindows -or [Environment]::UserInteractive
+}
+
 function Assert-StrongboxPersonAtTerminal {
+    # A terminal that a program made for itself, as with ssh -tt or tmux, looks like that of a person.
     $why = if (-not (Test-StrongboxTerminal)) { 'this is not a terminal' }
+    elseif (-not (Test-StrongboxInteractiveUser)) { 'this session has no interactive user' }
     elseif ($null -ne $env:CLAUDECODE) { 'Claude started this session' }
     if ($why) {
         throw (New-StrongboxError -Id 'StrongboxPersonNeeded' -Category PermissionDenied -Message "Nothing was done: $why. The recovery key is only for a person at a terminal of their own.")
@@ -40,9 +47,26 @@ function Add-StrongboxRecoveryKey {
         throw (New-StrongboxError -Id 'StrongboxKeyExists' -Category ResourceExists -Message "Nothing was done: there is a recovery key already, with the fingerprint $(Get-StrongboxKeyFingerprint $old). 'strongbox backup key --replace' makes a new one. Backups made until then still need the older sheet, so keep it.")
     }
     $key = New-StrongboxAgeKey
-    if (Confirm-StrongboxPaperKey -Key $key.PrivateKey) {
+    if (-not (Confirm-StrongboxPaperKey -Key $key.PrivateKey)) { return }
+    $isDone = $false
+    try {
         Save-StrongboxRecoveryPublicKey -PublicKey $key.PublicKey -Old $old
+        $isDone = $true
+    } finally {
+        # Written past PowerShell's own output, which takes nothing more after Ctrl+C.
+        if (-not $isDone) { [Console]::WriteLine((Get-StrongboxSheetAdvice -PublicKey $key.PublicKey) -join ' ') }
     }
+}
+
+function Get-StrongboxSheetAdvice {
+    # What to do with the sheets after a save that did not end well.
+    param([string] $PublicKey)
+    $now = try { Get-StrongboxBackupConfig } catch { $null }
+    if (-not $now -or $now.recoveryPublicKey -ceq $PublicKey) {
+        return "The new key may have been saved or not. Keep all sheets, old and new, until 'strongbox backup key --check' tells which one is right."
+    }
+    'The new key was not saved. The sheets you just wrote open nothing: destroy them.'
+    if ($now.recoveryPublicKey) { "The key with the fingerprint $(Get-StrongboxKeyFingerprint $now.recoveryPublicKey) still counts: keep its sheets." }
 }
 
 function Test-StrongboxTypedRecoveryKey {

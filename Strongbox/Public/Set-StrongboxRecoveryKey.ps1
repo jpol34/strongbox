@@ -35,26 +35,21 @@ function Save-StrongboxRecoveryPublicKey {
     param([Parameter(Mandatory)] [string] $PublicKey, [AllowNull()] $Old)
     $ErrorActionPreference = 'Stop'
     # One variable, because the block below sees the variables of Update-StrongboxBackupConfig first.
-    $recoveryChange = @{ PublicKey = $PublicKey; Old = $Old; Check = New-StrongboxAgeKey; Before = $null; Touched = $false; Done = $false }
-    try {
-        Update-StrongboxBackupConfig -Edit {
-            param($config)
-            if ("$($config.recoveryPublicKey)" -cne "$($recoveryChange.Old)") {
-                throw (New-StrongboxError -Id 'StrongboxKeyExists' -Category ResourceExists -Message 'Nothing was saved: another run changed the recovery key in the meantime.')
-            }
-            # A check key that does not open is no loss.
-            $recoveryChange.Before = try { Read-StrongboxLocalSecret -Name 'backup-check-key' } catch { $null }
-            $recoveryChange.Touched = $true
-            Save-StrongboxLocalSecret -Name 'backup-check-key' -Bytes ([System.Text.Encoding]::UTF8.GetBytes((ConvertTo-StrongboxPlainKey $recoveryChange.Check.PrivateKey)))
-            $config.recoveryPublicKey = $recoveryChange.PublicKey
-            $config.checkPublicKey = $recoveryChange.Check.PublicKey
-            $config
+    $recoveryChange = @{ PublicKey = $PublicKey; Old = $Old; Check = New-StrongboxAgeKey; Before = $null }
+    Update-StrongboxBackupConfig -Edit {
+        param($config)
+        if ("$($config.recoveryPublicKey)" -cne "$($recoveryChange.Old)") {
+            throw (New-StrongboxError -Id 'StrongboxKeyExists' -Category ResourceExists -Message 'Nothing was saved: another run changed the recovery key in the meantime.')
         }
-        $recoveryChange.Done = $true
-    } finally {
-        # The settings still name the check key from before, also after Ctrl+C.
-        if ($recoveryChange.Touched -and -not $recoveryChange.Done -and $recoveryChange.Before -and
-            (Get-StrongboxBackupConfig).checkPublicKey -cne $recoveryChange.Check.PublicKey) {
+        # A check key that does not open is no loss.
+        $recoveryChange.Before = try { Read-StrongboxLocalSecret -Name 'backup-check-key' } catch { $null }
+        Save-StrongboxLocalSecret -Name 'backup-check-key' -Bytes ([System.Text.Encoding]::UTF8.GetBytes((ConvertTo-StrongboxPlainKey $recoveryChange.Check.PrivateKey)))
+        $config.recoveryPublicKey = $recoveryChange.PublicKey
+        $config.checkPublicKey = $recoveryChange.Check.PublicKey
+        $config
+    } -Undo {
+        # Ctrl+C can come right after the settings were replaced; then they name the new check key.
+        if ($recoveryChange.Before -and (Get-StrongboxBackupConfig).checkPublicKey -cne $recoveryChange.Check.PublicKey) {
             Save-StrongboxLocalSecret -Name 'backup-check-key' -Bytes $recoveryChange.Before
         }
     }
