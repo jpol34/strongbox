@@ -13,11 +13,13 @@ BeforeAll {
     $moduleFile = (Resolve-Path (Join-Path $PSScriptRoot '..' 'Strongbox' 'Strongbox.psd1')).Path
     $savedHome = $env:STRONGBOX_HOME
     $savedPath = $env:PATH
+    $savedLibraries = $env:LD_LIBRARY_PATH
     $env:STRONGBOX_HOME = Join-Path $TestDrive 'before-each-test'
     Import-Module $moduleFile -Force
 
     # The stub seals with a checksum over the name and the bytes, and logs its arguments and its stdin.
-    # STUB_MODE: 'broken' never seals, 'refuses' seals only the module's trial text, 'forgets' seals other bytes.
+    # STUB_MODE: 'broken' never seals, 'refuses' seals only the module's trial text, 'forgets' seals other bytes,
+    # 'old' has no --user, 'dead' fails at everything.
     $stubs = Join-Path $TestDrive 'stub folder'
     $nowhere = Join-Path $TestDrive 'empty folder'
     New-Item -ItemType Directory -Path $stubs, $nowhere | Out-Null
@@ -28,7 +30,13 @@ $stdin = [System.IO.MemoryStream]::new()
 [Console]::OpenStandardInput().CopyTo($stdin)
 $in = $stdin.ToArray()
 [System.IO.File]::AppendAllText($env:STUB_LOG, ($args -join ' ') + '|' + [Convert]::ToBase64String($in) + "`n")
-if ($args.Count -ne 5 -or $args[1] -ne '--user' -or $args[2] -notlike '--name=?*' -or $args[3] -ne '-' -or $args[4] -ne '-') { exit 9 }
+if ($env:LD_LIBRARY_PATH -or $env:STUB_MODE -eq 'dead') { [Console]::Error.Write('a library was not found'); exit 1 }
+if ($args[0] -eq '--help') {
+    '  -h --help            Show this help'
+    if ($env:STUB_MODE -ne 'old') { '     --user            Select user-scoped credential encryption' }
+    exit 0
+}
+if ($env:STUB_MODE -eq 'old' -or $args.Count -ne 5 -or $args[1] -ne '--user' -or $args[2] -notlike '--name=?*' -or $args[3] -ne '-' -or $args[4] -ne '-') { exit 9 }
 $name = $args[2].Substring(7)
 function Get-Sum([byte[]] $Data) { , [System.Security.Cryptography.SHA256]::HashData([byte[]]([System.Text.Encoding]::UTF8.GetBytes("$name|") + $Data)) }
 function Edit-Bytes([byte[]] $Data) { , [byte[]]@($Data | ForEach-Object { $_ -bxor 0x5A }) }
@@ -45,7 +53,7 @@ if ($args[0] -eq 'encrypt') {
 }
 $blob = [Convert]::FromBase64String([System.Text.Encoding]::ASCII.GetString($in))
 $data = Edit-Bytes $blob[32..($blob.Length - 1)]
-if ([Convert]::ToBase64String((Get-Sum $data)) -ne [Convert]::ToBase64String($blob[0..31])) { exit 1 }
+if ([Convert]::ToBase64String((Get-Sum $data)) -cne [Convert]::ToBase64String($blob[0..31])) { exit 1 }
 $out.Write($data)
 '@
     $pwsh = (Get-Process -Id $PID).Path
@@ -92,6 +100,7 @@ AfterAll {
     $env:STRONGBOX_HOME = $savedHome
     $env:PATH = $savedPath
     $env:STUB_LOG = $env:STUB_MODE = $null
+    $env:LD_LIBRARY_PATH = $savedLibraries
 }
 
 Describe 'A device secret' {
@@ -185,7 +194,7 @@ Describe 'A device secret' {
         Join-Path $local 'sync-token.dpapi' | Should -Not -Exist
     }
 
-    It 'has no name that leads to another folder, such as <_>' -ForEach '../x', 'a/b', 'a\b', '.', 'a.b', "a`n" {
+    It 'refuses the name <_>' -ForEach '../x', 'a/b', 'a\b', '.', 'a.b', "a`n", 'Sync-Token' {
         { Save-Secret $_ $made } | Should -Throw
         { Read-Secret $_ } | Should -Throw
         $env:STRONGBOX_HOME | Should -Not -Exist
@@ -195,8 +204,8 @@ Describe 'A device secret' {
         BeforeEach {
             Use-Way $Way
             if ($Way -like 'the way*' -and $IsLinux) {
-                $works = InModuleScope Strongbox { (Test-StrongboxSealing).Works }
-                if (-not $works) { Set-ItResult -Skipped -Because 'systemd-creds --user does not seal here' }
+                $state = InModuleScope Strongbox { (Get-StrongboxSealing).State }
+                if ($state -eq 'none') { Set-ItResult -Skipped -Because 'this system has no systemd-creds --user' }
             }
             Save-Secret 'sync-token' $made
             $file = (Get-ChildItem -LiteralPath $local -Force).FullName
@@ -239,8 +248,8 @@ Describe 'A device secret' {
 
     It 'goes through the real systemd-creds on Linux' {
         if (-not $IsLinux) { Set-ItResult -Skipped -Because 'systemd-creds is there on Linux only' }
-        $sealing = InModuleScope Strongbox { Test-StrongboxSealing }
-        if (-not $sealing.Works) { Set-ItResult -Skipped -Because "systemd-creds --user does not seal here: $($sealing.Why)" }
+        $sealing = InModuleScope Strongbox { Get-StrongboxSealing }
+        if ($sealing.State -eq 'none') { Set-ItResult -Skipped -Because "this system has no systemd-creds --user: $($sealing.Why)" }
         Save-Secret 'sync-token' $made
         Get-FileName | Should -BeExactly 'sync-token.cred'
         $direct = & systemd-creds decrypt --user --name=sync-token (Join-Path $local 'sync-token.cred') -
@@ -269,17 +278,52 @@ Describe 'A device secret' {
 
         It 'is a plain file where systemd-creds is <Case>' -ForEach @(
             @{ Case = 'missing'; Do = { $env:PATH = $nowhere } }
-            @{ Case = 'there and cannot seal'; Do = { $env:STUB_MODE = 'broken' } }
+            @{ Case = 'too old for --user'; Do = { $env:STUB_MODE = 'old' } }
         ) {
             & $Do
             Save-Secret 'sync-token' $made
             Get-FileName | Should -BeExactly 'sync-token.plain'
+            InModuleScope Strongbox { (Get-StrongboxSealing).State } | Should -BeExactly 'none'
             Get-Hex ([System.IO.File]::ReadAllBytes((Join-Path $local 'sync-token.plain'))) | Should -BeExactly (Get-Hex $made)
         }
 
-        It 'is sealed by the next save once the device can seal, and the plain file goes' {
+        It 'is not saved at all where systemd-creds <Case>' -ForEach @(
+            @{ Case = 'cannot seal'; Mode = 'broken'; Says = 'exit code 1*no service' }
+            @{ Case = 'fails at --help'; Mode = 'dead'; Says = 'exit code 1*a library was not found' }
+        ) {
+            $env:STUB_MODE = $Mode
+            $failure = Get-Failure { Save-Secret 'sync-token' $made }
+            $failure.FullyQualifiedErrorId | Should -BeLike 'StrongboxLocalSecretFailed*'
+            "$failure" | Should -BeLike "*'sync-token' was not saved*$Says*"
+            "$failure" | Should -Not -Match $madeText
+            Get-FileName | Should -BeNullOrEmpty
+            InModuleScope Strongbox { (Get-StrongboxSealing).State } | Should -BeExactly 'broken'
+        }
+
+        It 'is sealed and opened by a systemd-creds that LD_LIBRARY_PATH would break' {
+            $env:LD_LIBRARY_PATH = Join-Path $TestDrive 'libraries'
+            try {
+                Save-Secret 'sync-token' $made
+                Get-Hex (Read-Secret 'sync-token') | Should -BeExactly (Get-Hex $made)
+                InModuleScope Strongbox { (Get-StrongboxSealing).State } | Should -BeExactly 'works'
+            } finally {
+                $env:LD_LIBRARY_PATH = $savedLibraries
+            }
+            Get-FileName | Should -BeExactly 'sync-token.cred'
+        }
+
+        It 'says that it was saved when only the plain file cannot be removed' {
+            New-Item -ItemType Directory -Path (Join-Path $local 'sync-token.plain') | Out-Null
+            $failure = Get-Failure { Save-Secret 'sync-token' $made }
+            $failure.FullyQualifiedErrorId | Should -BeLike 'StrongboxLocalSecretPlainLeft*'
+            "$failure" | Should -BeLike "*'sync-token' was saved*sync-token.plain*"
+            Get-Hex (Read-Secret 'sync-token') | Should -BeExactly (Get-Hex $made)
+        }
+
+        It 'is sealed by the next save once the device can seal, and the plain file goes, with what a killed save left' {
             $env:PATH = $nowhere
             Save-Secret 'sync-token' (New-MadeUpBytes)
+            Copy-Item -LiteralPath (Join-Path $local 'sync-token.plain') -Destination (Join-Path $local 'sync-token.plain.0.tmp')
             $env:PATH = $stubs
             Save-Secret 'sync-token' $made
             Get-FileName | Should -BeExactly 'sync-token.cred'
@@ -288,12 +332,13 @@ Describe 'A device secret' {
 
         It 'never becomes a plain file on a device that has sealed before' {
             Save-Secret 'change-key' $made
-            $env:STUB_MODE = 'broken'
+            $env:PATH = $nowhere
             foreach ($name in 'change-key', 'sync-token') {
                 $failure = Get-Failure { Save-Secret $name (New-MadeUpBytes) }
-                "$failure" | Should -BeLike "*'$name' was not saved*has sealed secrets before*exit code 1*"
+                "$failure" | Should -BeLike "*'$name' was not saved*has sealed secrets before*systemd-creds was not found*"
             }
             Get-FileName | Should -BeExactly 'change-key.cred'
+            $env:PATH = $stubs
             Get-Hex (Read-Secret 'change-key') | Should -BeExactly (Get-Hex $made)
         }
 
