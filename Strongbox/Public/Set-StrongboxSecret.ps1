@@ -2,6 +2,8 @@ function Set-StrongboxSecret {
     <#
     .SYNOPSIS
         Write a secret to the Strongbox vault, stamping LastRotated metadata on every call.
+    .DESCRIPTION
+        Throws when the value and its notes cannot be read back afterwards.
     .PARAMETER Scope
         'Global' (the default) writes under $Name unchanged. 'Project' writes a project-scoped
         secret that shadows any global entry of the same name while inside that project.
@@ -26,10 +28,10 @@ function Set-StrongboxSecret {
         $internalName = Resolve-StrongboxSecretStoreName -Name $Name -Scope 'project' -Project $Project
     }
 
-    Set-Secret -Name $internalName -Secret $Value -Vault $script:StrongboxVaultName -ErrorAction Stop
-
     $metadata = @{ LastRotated = (Get-Date).ToUniversalTime().ToString('o') }
     if ($Owner) { $metadata.Owner = $Owner }
     if ($RotationDays) { $metadata.RotationDays = $RotationDays }
-    Set-SecretInfo -Name $internalName -Vault $script:StrongboxVaultName -Metadata $metadata
+    Invoke-StrongboxVaultChange -Changes @{
+        Action = 'set'; InternalName = $internalName; Value = $Value; Metadata = $metadata
+    }
 }

@@ -7,8 +7,10 @@ BeforeAll {
 
     # Every test mocks Assert-StrongboxVault as a no-op, Get-SecretInfo as an empty vault, and Get-StrongboxManifestPath to point at
     # a per-test fixture in TestDrive - nothing here ever touches a real vault or manifest.json.
+    # Invoke-StrongboxVaultChange is mocked for all, because its helper processes know no mocks.
     Mock -ModuleName Strongbox Assert-StrongboxVault { }
     Mock -ModuleName Strongbox Get-SecretInfo { }
+    Mock -ModuleName Strongbox Invoke-StrongboxVaultChange { }
 }
 
 Describe 'Get-StrongboxSecret' {
@@ -35,35 +37,30 @@ Describe 'Get-StrongboxSecret' {
 
 Describe 'Set-StrongboxSecret' {
     It 'writes the value and stamps LastRotated metadata' {
-        Mock -ModuleName Strongbox Set-Secret { }
-        Mock -ModuleName Strongbox Set-SecretInfo { }
+        Mock -ModuleName Strongbox Invoke-StrongboxVaultChange { }
 
         Set-StrongboxSecret -Name 'tools.Example' -Value 'abc'
 
-        Should -Invoke -ModuleName Strongbox Set-Secret -Times 1 -ParameterFilter {
-            $Name -eq 'tools.Example' -and $Secret -eq 'abc'
-        }
-        Should -Invoke -ModuleName Strongbox Set-SecretInfo -Times 1 -ParameterFilter {
-            $Metadata.ContainsKey('LastRotated')
+        Should -Invoke -ModuleName Strongbox Invoke-StrongboxVaultChange -Times 1 -Exactly -ParameterFilter {
+            $Changes.Action -eq 'set' -and $Changes.InternalName -eq 'tools.Example' -and $Changes.Value -eq 'abc' -and
+            $Changes.Metadata.ContainsKey('LastRotated')
         }
     }
 
     It 'includes Owner and RotationDays in metadata when supplied' {
-        Mock -ModuleName Strongbox Set-Secret { }
-        Mock -ModuleName Strongbox Set-SecretInfo { }
+        Mock -ModuleName Strongbox Invoke-StrongboxVaultChange { }
 
         Set-StrongboxSecret -Name 'tools.Example' -Value 'abc' -Owner 'tools' -RotationDays 90
 
-        Should -Invoke -ModuleName Strongbox Set-SecretInfo -Times 1 -ParameterFilter {
-            $Metadata.Owner -eq 'tools' -and $Metadata.RotationDays -eq 90
+        Should -Invoke -ModuleName Strongbox Invoke-StrongboxVaultChange -Times 1 -ParameterFilter {
+            $Changes.Metadata.Owner -eq 'tools' -and $Changes.Metadata.RotationDays -eq 90
         }
     }
 }
 
 Describe 'New-StrongboxPassword' {
     BeforeEach {
-        Mock -ModuleName Strongbox Set-Secret { }
-        Mock -ModuleName Strongbox Set-SecretInfo { }
+        Mock -ModuleName Strongbox Invoke-StrongboxVaultChange { }
         Mock -ModuleName Strongbox Get-SecretInfo { }
         Mock -ModuleName Strongbox Resolve-StrongboxProjectScope { $null }
         $manifestPath = Join-Path $TestDrive 'generate-manifest.json'
@@ -84,7 +81,7 @@ Describe 'New-StrongboxPassword' {
         '[{"newName":"tools.Example","status":"keep","scope":"project","project":"owner/myapp","synced":true}]' | Set-Content -LiteralPath $manifestPath
         Mock -ModuleName Strongbox Resolve-StrongboxProjectScope { 'owner/myapp' }
         { New-StrongboxPassword -Name 'tools.Example' } | Should -Throw '*would hide*'
-        Should -Invoke -ModuleName Strongbox Set-Secret -Times 0
+        Should -Invoke -ModuleName Strongbox Invoke-StrongboxVaultChange -Times 0
     }
 
     It 'warns to push after replacing a synced password' {
@@ -96,7 +93,7 @@ Describe 'New-StrongboxPassword' {
     It 'refuses a name that is synced but absent from this vault' {
         '[{"newName":"tools.Example","status":"keep","synced":true,"syncVersion":3}]' | Set-Content -LiteralPath $manifestPath
         { New-StrongboxPassword -Name 'tools.Example' } | Should -Throw '*sync server*'
-        Should -Invoke -ModuleName Strongbox Set-Secret -Times 0
+        Should -Invoke -ModuleName Strongbox Invoke-StrongboxVaultChange -Times 0
     }
 
     It 'prefers the manifest rotation policy to vault metadata, and revives a retired entry' {
@@ -111,53 +108,53 @@ Describe 'New-StrongboxPassword' {
     It 'does not touch the vault when the manifest cannot be written' {
         Mock -ModuleName Strongbox Set-Content { throw 'manifest locked' }
         { New-StrongboxPassword -Name 'tools.Example' } | Should -Throw '*manifest locked*'
-        Should -Invoke -ModuleName Strongbox Set-Secret -Times 0
+        Should -Invoke -ModuleName Strongbox Invoke-StrongboxVaultChange -Times 0
     }
 
     It 'refuses a global password that a project entry would hide' {
         Mock -ModuleName Strongbox Resolve-StrongboxProjectScope { 'owner/myapp' }
         Mock -ModuleName Strongbox Get-SecretInfo { [pscustomobject]@{ Name = 'tools.Example::owner/myapp' } }
         { New-StrongboxPassword -Name 'tools.Example' } | Should -Throw '*would hide*'
-        Should -Invoke -ModuleName Strongbox Set-Secret -Times 0
+        Should -Invoke -ModuleName Strongbox Invoke-StrongboxVaultChange -Times 0
     }
 
     It 'keeps the stored owner and rotation policy when replacing' {
         Mock -ModuleName Strongbox Get-SecretInfo { [pscustomobject]@{ Name = 'tools.Example'; Metadata = @{ Owner = 'me'; RotationDays = 90 } } }
         New-StrongboxPassword -Name 'tools.Example' -Force
-        Should -Invoke -ModuleName Strongbox Set-SecretInfo -Times 1 -Exactly -ParameterFilter {
-            $Metadata.Owner -eq 'me' -and $Metadata.RotationDays -eq 90
+        Should -Invoke -ModuleName Strongbox Invoke-StrongboxVaultChange -Times 1 -Exactly -ParameterFilter {
+            $Changes.Metadata.Owner -eq 'me' -and $Changes.Metadata.RotationDays -eq 90
         }
     }
 
     It 'makes vault write errors terminating and leaves the name tracked' {
-        Mock -ModuleName Strongbox Set-Secret { throw 'store rejected the write' } -ParameterFilter { $PesterBoundParameters.ErrorAction -eq 'Stop' }
+        Mock -ModuleName Strongbox Invoke-StrongboxVaultChange { throw 'store rejected the write' }
         { New-StrongboxPassword -Name 'tools.Example' } | Should -Throw '*store rejected*'
         @(Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json).Count | Should -Be 1
     }
 
     It 'stores a password of the requested length and returns nothing' {
         New-StrongboxPassword -Name 'tools.Example' -Length 32 | Should -BeNullOrEmpty
-        Should -Invoke -ModuleName Strongbox Set-Secret -Times 1 -Exactly -ParameterFilter {
-            $Name -eq 'tools.Example' -and $Secret.Length -eq 32
+        Should -Invoke -ModuleName Strongbox Invoke-StrongboxVaultChange -Times 1 -Exactly -ParameterFilter {
+            $Changes.InternalName -eq 'tools.Example' -and $Changes.Value.Length -eq 32
         }
     }
 
     It 'refuses to replace an existing secret without -Force' {
         Mock -ModuleName Strongbox Get-SecretInfo { [pscustomobject]@{ Name = 'tools.Example' } }
         { New-StrongboxPassword -Name 'tools.Example' } | Should -Throw '*already exists*'
-        Should -Invoke -ModuleName Strongbox Set-Secret -Times 0
+        Should -Invoke -ModuleName Strongbox Invoke-StrongboxVaultChange -Times 0
     }
 
     It 'replaces an existing secret with -Force' {
         Mock -ModuleName Strongbox Get-SecretInfo { [pscustomobject]@{ Name = 'tools.Example' } }
         New-StrongboxPassword -Name 'tools.Example' -Force
-        Should -Invoke -ModuleName Strongbox Set-Secret -Times 1 -Exactly
+        Should -Invoke -ModuleName Strongbox Invoke-StrongboxVaultChange -Times 1 -Exactly
     }
 
     It 'stores nothing when the vault cannot be listed' {
         Mock -ModuleName Strongbox Get-SecretInfo { throw 'vault locked' }
         { New-StrongboxPassword -Name 'tools.Example' } | Should -Throw '*vault locked*'
-        Should -Invoke -ModuleName Strongbox Set-Secret -Times 0
+        Should -Invoke -ModuleName Strongbox Invoke-StrongboxVaultChange -Times 0
     }
 
     It 'always includes every character class, even at the minimum length' {
@@ -260,44 +257,40 @@ Describe 'Resolve-StrongboxSecretStoreName' {
 
 Describe 'Set-StrongboxSecret project scope' {
     It 'writes under the project-scoped internal name when -Scope Project is given' {
-        Mock -ModuleName Strongbox Set-Secret { }
-        Mock -ModuleName Strongbox Set-SecretInfo { }
+        Mock -ModuleName Strongbox Invoke-StrongboxVaultChange { }
 
         Set-StrongboxSecret -Name 'tools.Example' -Value 'abc' -Scope Project -Project 'owner/myapp'
 
-        Should -Invoke -ModuleName Strongbox Set-Secret -Times 1 -ParameterFilter {
-            $Name -eq 'tools.Example::owner/myapp' -and $Secret -eq 'abc'
+        Should -Invoke -ModuleName Strongbox Invoke-StrongboxVaultChange -Times 1 -ParameterFilter {
+            $Changes.InternalName -eq 'tools.Example::owner/myapp' -and $Changes.Value -eq 'abc'
         }
     }
 
     It 'infers the project from the current repo when -Project is not given' {
-        Mock -ModuleName Strongbox Set-Secret { }
-        Mock -ModuleName Strongbox Set-SecretInfo { }
+        Mock -ModuleName Strongbox Invoke-StrongboxVaultChange { }
         Mock -ModuleName Strongbox Resolve-StrongboxProjectScope { 'owner/myapp' }
 
         Set-StrongboxSecret -Name 'tools.Example' -Value 'abc' -Scope Project
 
-        Should -Invoke -ModuleName Strongbox Set-Secret -Times 1 -ParameterFilter {
-            $Name -eq 'tools.Example::owner/myapp'
+        Should -Invoke -ModuleName Strongbox Invoke-StrongboxVaultChange -Times 1 -ParameterFilter {
+            $Changes.InternalName -eq 'tools.Example::owner/myapp'
         }
     }
 
     It 'throws when -Scope Project is given outside any repo and without -Project' {
-        Mock -ModuleName Strongbox Set-Secret { }
-        Mock -ModuleName Strongbox Set-SecretInfo { }
+        Mock -ModuleName Strongbox Invoke-StrongboxVaultChange { }
         Mock -ModuleName Strongbox Resolve-StrongboxProjectScope { $null }
 
         { Set-StrongboxSecret -Name 'tools.Example' -Value 'abc' -Scope Project } | Should -Throw
     }
 
     It 'defaults to global scope, unchanged from prior behavior, when -Scope is not given' {
-        Mock -ModuleName Strongbox Set-Secret { }
-        Mock -ModuleName Strongbox Set-SecretInfo { }
+        Mock -ModuleName Strongbox Invoke-StrongboxVaultChange { }
 
         Set-StrongboxSecret -Name 'tools.Example' -Value 'abc'
 
-        Should -Invoke -ModuleName Strongbox Set-Secret -Times 1 -ParameterFilter {
-            $Name -eq 'tools.Example' -and $Secret -eq 'abc'
+        Should -Invoke -ModuleName Strongbox Invoke-StrongboxVaultChange -Times 1 -ParameterFilter {
+            $Changes.InternalName -eq 'tools.Example' -and $Changes.Value -eq 'abc'
         }
     }
 }
