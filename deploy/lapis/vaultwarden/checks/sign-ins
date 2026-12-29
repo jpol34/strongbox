@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Counts the failed sign-ins of the last 24 hours in Vaultwarden's log, which `start` writes and cuts
+# off. The lines hold addresses, so only the count is shown.
+set -uo pipefail
+export LC_ALL=C
+unset TZ # Vaultwarden writes the time of the device
+
+most=20 # a person who mistypes does not get there
+state=$HOME/.local/state/strongbox-lapis/vaultwarden
+log=$state/vaultwarden.log
+
+[ -e "$state/current" ] || { echo 'note Vaultwarden is not installed on this device'; exit; }
+files=()
+for file in "$log.1" "$log"; do
+    [ -e "$file" ] || continue
+    [[ -f $file && -r $file ]] || { echo 'bad the log of Vaultwarden cannot be read'; exit; }
+    files+=("$file")
+done
+[ ${#files[@]} -gt 0 ] || { echo 'bad Vaultwarden has no log, so failed sign-ins cannot be counted'; exit; }
+since=$(date -d '24 hours ago' '+%F %T') && until=$(date -d '1 hour' '+%F %T') ||
+    { echo 'bad the time cannot be read'; exit; }
+
+# A line begins with [<date> <time>.<milliseconds>][<part of the program>][ERROR]. A wrong name or
+# password, a wrong second factor and a try past the limit each write one.
+found=$(awk -v since="$since" -v until="$until" '
+    { time = substr($0, 2, 19) }
+    NR == 1 { first = time }
+    time < since || time > until { next }
+    index($0, "][vaultwarden::api::identity][ERROR] ") && (/ IP: / || /Two-step token is invalid/) { count++; next }
+    index($0, "][vaultwarden::api::core::two_factor::") && (/ IP: / || /Credential not present/) { count++; next }
+    index($0, "][vaultwarden::ratelimit][ERROR] Too many login requests") { count++ }
+    END { print count + 0, (first >= since) }' "${files[@]}" 2>/dev/null) &&
+    [[ $found =~ ^([0-9]+)\ ([01])$ ]] || { echo 'bad the log of Vaultwarden cannot be read'; exit; }
+count=${BASH_REMATCH[1]}
+if [ "$count" -gt "$most" ]; then
+    echo "bad $count failed sign-ins to Vaultwarden in the last 24 hours; somebody may be guessing, see ${log/#"$HOME"/\~}"
+elif [ ${#files[@]} -eq 2 ] && [ "${BASH_REMATCH[2]}" = 1 ]; then
+    # `start` keeps two files, and both hold less than a day.
+    echo "bad the log of Vaultwarden fills up within a day, so not every failed sign-in is counted; see ${log/#"$HOME"/\~}"
+else
+    echo "ok $count failed sign-ins to Vaultwarden in the last 24 hours"
+fi

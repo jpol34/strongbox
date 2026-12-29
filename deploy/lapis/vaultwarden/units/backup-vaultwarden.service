@@ -10,8 +10,9 @@ ExecStart="%h/.local/state/strongbox-lapis/shared/current/bin/pwsh" -NoProfile -
 # A killed run leaves its plain copies. While another run holds the lock, they are that run's.
 ExecStopPost=-flock --nonblock "%h/.local/state/strongbox-lapis/vaultwarden/backup.lock" rm -rf "%t/strongbox-vaultwarden-backup" "%h/.local/state/strongbox-lapis/vaultwarden/backup-work"
 # Only 0 and 20 are the script's own word. After anything else, also the 1 of pwsh, the last verdict is
-# set aside, where the next run still finds which file was made last.
-ExecStopPost=-sh -c 'case "$$EXIT_CODE:$$EXIT_STATUS" in exited:0|exited:20) exit;; esac; state="$${STRONGBOX_HOME-$$HOME/.strongbox}/vaultwarden-backup-state.json"; [ ! -e "$$state" ] || mv -f "$$state" "$$state.broke-off" || rm -f "$$state"'
+# set aside, where the next run still finds which file was made last. While another run holds the lock,
+# the verdict is that run's.
+ExecStopPost=-sh -c 'case "$$EXIT_CODE:$$EXIT_STATUS" in exited:0|exited:20) exit;; esac; flock --nonblock --conflict-exit-code 99 "%h/.local/state/strongbox-lapis/vaultwarden/backup.lock" true; [ $$? -ne 99 ] || exit 0; state="$${STRONGBOX_HOME-$$HOME/.strongbox}/vaultwarden-backup-state.json"; [ ! -e "$$state" ] || mv -f "$$state" "$$state.broke-off" || rm -f "$$state"'
 # Less than the hour of the timer. What is not sent by then goes with the next run.
 TimeoutStartSec=45min
 
