@@ -117,6 +117,28 @@ function Reset-SecretStore {
         if ($given.ContainsKey($name)) { "$name=$($given[$name])" }
     }
     [System.IO.File]::AppendAllText((Join-Path $env:FAKE_STORE_ORDERS 'resets'), "$told`n")
+    if (Test-FakeOrder 'stop-in-reset' -Once) {
+        foreach ($name in 'storeaux', 'storefile') { [System.IO.File]::WriteAllText((Join-Path $env:FAKE_STORE $name), '') }
+        Stop-FakeProcess
+    }
+    Remove-FakeFile 'storefile'
+    if (-not $Password) { return }
+    [System.IO.File]::WriteAllText((Join-Path $env:FAKE_STORE 'storeconfig'), 'settings')
+    $script:FakePassword = [System.Net.NetworkCredential]::new('', $Password).Password
+    Write-FakeStore @{}
+}
+
+function Open-StrongboxPlainStore { Read-FakeStore | Out-Null }
+
+# With the order 'seals' a device seals a new password, slowly the first time.
+function Get-StrongboxSealing { [pscustomobject]@{ State = (Test-FakeOrder 'seals') ? 'works' : 'none'; Why = '' } }
+$script:RealSaveLocalSecret = ${function:Save-StrongboxLocalSecret}
+function Save-StrongboxLocalSecret($Name, $Bytes) {
+    if (Test-FakeOrder 'slow-seal' -Once) {
+        [System.IO.File]::WriteAllText((Join-Path $env:FAKE_STORE_ORDERS 'sealing'), '')
+        Start-Sleep -Seconds 6
+    }
+    & $script:RealSaveLocalSecret -Name $Name -Bytes $Bytes
 }
 
 function Test-StrongboxCopyPassword([hashtable] $Copy, [securestring] $Password) {

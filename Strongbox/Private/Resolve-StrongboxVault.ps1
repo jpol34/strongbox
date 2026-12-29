@@ -1,3 +1,6 @@
+# New-StrongboxLinuxStore also starts this file as a script, in a fresh pwsh with MakeStore.
+param([switch] $MakeStore)
+
 $script:StrongboxVaultName = 'Strongbox'
 
 function Assert-StrongboxVault {
@@ -52,14 +55,15 @@ $script:StrongboxOpenWait = [timespan]::FromSeconds(2)
 $script:StrongboxOpenedStamp = $null
 
 function Get-StrongboxStoreStamp {
-    # The store file starts with a hash over all the rest, so its first bytes change with every change.
+    # The store file starts with a hash over all the rest. The same content gives the same hash, so the
+    # write time tells a file that was changed and changed back.
     # Returns nothing when the file is gone or cannot be opened now.
     try {
         $stream = [System.IO.FileStream]::new((Join-Path (Get-StrongboxStoreFolder) 'storefile'), 'Open', 'Read', 'ReadWrite, Delete')
         try {
             $start = [byte[]]::new(36)
             $count = $stream.Read($start, 0, 36)
-            [Convert]::ToHexString($start, 0, $count)
+            "$([System.IO.File]::GetLastWriteTimeUtc($stream.SafeFileHandle).Ticks) $([Convert]::ToHexString($start, 0, $count))"
         } finally {
             $stream.Dispose()
         }
@@ -93,10 +97,10 @@ function Get-StrongboxNewVaultPassword {
     .SYNOPSIS
         Returns the password for a new store and keeps it sealed, or returns nothing where a store gets none.
     .DESCRIPTION
-        One that is kept already is used again, because older files of the store may need it.
+        One that is kept already is used again, because older files of the store may need it. The
+        caller holds the vault lock, or two callers would each keep one.
     #>
     $ErrorActionPreference = 'Stop'
-    if ($IsWindows) { return }
     $sealing = Get-StrongboxSealing
     if ($sealing.State -eq 'none') { return }
     if ($sealing.State -ne 'works') { throw "No vault was made, because this device cannot seal its password now. $($sealing.Why)" }
@@ -109,35 +113,67 @@ function Get-StrongboxNewVaultPassword {
 function Test-StrongboxStoreExists {
     # Settings alone are what a registration leaves that was stopped before it made the store.
     $folder = Get-StrongboxStoreFolder
-    [System.IO.File]::Exists((Join-Path $folder 'storefile')) -or
-    [System.IO.File]::Exists((Join-Path $folder $script:StrongboxStoreCopyName))
+    foreach ($file in 'storefile', $script:StrongboxStoreCopyName) {
+        $path = Join-Path $folder $file
+        if ([System.IO.File]::Exists($path) -and -not (Test-StrongboxStoppedFile $path)) { return $true }
+    }
+    $false
+}
+
+function Test-StrongboxStoppedFile([string] $Path) {
+    # Whether this is an empty file left by a stop while Strongbox made this very store. SecretStore
+    # makes its files empty before it writes them.
+    $ErrorActionPreference = 'Stop'
+    if ([System.IO.Path]::GetFileName($Path) -cnotin $script:StrongboxStoreFiles) { return $false }
+    $file = [System.IO.FileInfo]::new($Path)
+    if (-not $file.Exists -or $file.LinkTarget -or $file.Length) { return $false }
+    $marker = Get-StrongboxLocalPath -Item 'making-store'
+    [System.IO.File]::Exists($marker) -and [System.IO.File]::ReadAllText($marker) -ceq (Get-StrongboxStoreFolder)
 }
 
 function New-StrongboxLinuxStore {
     <#
     .SYNOPSIS
-        Makes the store of a device that has none, with the password or without one, and never prompts.
+        Makes the store of a device that has none, and never prompts. Returns 'password' or 'none' for
+        what protects it, or 'exists' when there is a store already.
     .DESCRIPTION
-        Set-SecretStoreConfiguration asks a person for a password when there are no settings yet.
-        Reset-SecretStore does not, but it deletes a store file. It stands here only, behind a check
-        that throws, and the vault lock keeps every other Strongbox process from making a store
-        between the check and the reset.
+        SecretStore keeps the HOME it saw first in a process, and this one may have used it under
+        another HOME. So a fresh process, the end of this file, looks for a store and makes it.
     #>
-    param([securestring] $Password)
     $ErrorActionPreference = 'Stop'
-    Invoke-StrongboxLocked -Do {
-        $settings = $Password ? @{ Authentication = 'Password'; Password = $Password; PasswordTimeout = -1 } : @{ Authentication = 'None' }
-        Assert-StrongboxNoStore
-        Reset-SecretStore @settings -Interaction None -Force -Confirm:$false -WarningAction SilentlyContinue -ErrorAction Stop | Out-Null
-    }
+    $start = [System.Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME ($IsWindows ? 'pwsh.exe' : 'pwsh')))
+    foreach ($argument in '-NoProfile', '-NonInteractive', '-File', $PSCommandPath, '-MakeStore') { $start.ArgumentList.Add($argument) }
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.Environment['NO_COLOR'] = '1'
+    $start.RedirectStandardInput = $start.RedirectStandardOutput = $start.RedirectStandardError = $true
+    $start.StandardOutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    $process = [System.Diagnostics.Process]::Start($start)
+    $process.StandardInput.Dispose()
+    $errors = $process.StandardError.ReadToEndAsync()
+    $line = Read-StrongboxHelperLine -Process $process
+    $process.StandardOutput.Dispose()
+    $process.WaitForExit()
+    if (-not $line) { throw "The process that makes the secret store ended with exit code $($process.ExitCode) and without an answer. $($errors.Result.Trim())" }
+    if ($line.object.error) { throw $line.object.error }
+    $line.object.made
+}
+
+function Open-StrongboxPlainStore {
+    # Opens a store without a password, and makes its files when there are only settings. GetInstance
+    # without a cmdlet never prompts.
+    [Microsoft.PowerShell.SecretStore.LocalSecretStore]::GetInstance() | Out-Null
 }
 
 function Assert-StrongboxNoStore {
-    # Throws for anything a store or its owner may have left. Only settings may be there.
+    # Throws for anything a store or its owner may have left. Only settings may be there, and what a
+    # stopped making left empty.
     $ErrorActionPreference = 'Stop'
     $folder = Get-StrongboxStoreFolder
     $left = @(if ([System.IO.Directory]::Exists($folder)) {
-            [System.IO.Directory]::GetFileSystemEntries($folder) | Where-Object { [System.IO.Path]::GetFileName($_) -ne 'storeconfig' }
+            [System.IO.Directory]::GetFileSystemEntries($folder) | Where-Object {
+                [System.IO.Path]::GetFileName($_) -ne 'storeconfig' -and -not (Test-StrongboxStoppedFile $_)
+            }
         })
     $manifest = Get-StrongboxManifestPath
     if ([System.IO.File]::Exists($manifest)) { $left += $manifest }
@@ -222,4 +258,41 @@ function Test-StrongboxCopyPassword {
     $hmac = [System.Security.Cryptography.HMACSHA256]::new([byte[]]$key)
     try { $hash = $hmac.ComputeHash($file, 36, $file.Length - 36) } finally { $hmac.Dispose() }
     [Convert]::ToHexString($hash) -ceq [Convert]::ToHexString($file, 4, 32)
+}
+
+if ($MakeStore) {
+    # Stands in no function, so that no process can call it that has used SecretStore before: the reset
+    # deletes the store under the HOME that SecretStore saw first.
+    $ErrorActionPreference = 'Stop'
+    if ([Environment]::GetCommandLineArgs()[-1] -cne '-MakeStore' -or 'Microsoft.PowerShell.SecretStore.LocalSecretStore' -as [type]) {
+        throw 'A secret store is made in a process of its own only. Run Register-StrongboxVault.ps1.'
+    }
+    & (Import-Module (Join-Path $PSScriptRoot '..' 'Strongbox.psd1') -PassThru -DisableNameChecking) {
+        $reply = try {
+            # One lock from the look for a store and a kept password to the end, so that two
+            # registrations never make two passwords.
+            $made = Invoke-StrongboxLocked -Do {
+                if (Test-StrongboxStoreExists) { return 'exists' }
+                Assert-StrongboxNoStore
+                $password = Get-StrongboxNewVaultPassword
+                $settings = $password ? @{ Authentication = 'Password'; Password = $password; PasswordTimeout = -1 } : @{ Authentication = 'None' }
+
+                foreach ($file in $script:StrongboxStoreFiles) {
+                    $path = Join-Path (Get-StrongboxStoreFolder) $file
+                    if (Test-StrongboxStoppedFile $path) { [System.IO.File]::Delete($path) }
+                }
+                $marker = Get-StrongboxLocalPath -Item 'making-store'
+                [System.IO.File]::WriteAllText($marker, (Get-StrongboxStoreFolder))
+                # Set-SecretStoreConfiguration asks a person for a password when there are no settings yet.
+                Reset-SecretStore @settings -Interaction None -Force -Confirm:$false -WarningAction SilentlyContinue -ErrorAction Stop | Out-Null
+                if ($password) { Open-StrongboxVault } else { Open-StrongboxPlainStore }
+                [System.IO.File]::Delete($marker)
+                $password ? 'password' : 'none'
+            }
+            @{ made = $made }
+        } catch {
+            @{ error = $_.Exception.GetBaseException().Message }
+        }
+        Write-StrongboxHelperLine -Start REPLY -Object $reply
+    }
 }

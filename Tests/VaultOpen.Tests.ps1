@@ -119,6 +119,16 @@ Describe 'Open-StrongboxVault' {
         Get-StrongboxSecret -Name tools.One -Optional | Should -BeNullOrEmpty
     }
 
+    It 'reads a store again that was changed and changed back' {
+        Initialize-PasswordStore
+        Get-StrongboxSecret -Name tools.One | Should -BeExactly '1'
+        # SecretStore's own watcher loaded the state in between, and the file holds its old bytes again.
+        InModuleScope Strongbox { $script:FakeHeld = ConvertTo-StrongboxWire @{ 'tools.Gone' = @{ value = '2'; metadata = @{} } } }
+        [System.IO.File]::SetLastWriteTimeUtc((Join-Path $env:FAKE_STORE 'storefile'), [datetime]::UtcNow.AddSeconds(5))
+        Get-StrongboxSecret -Name tools.Gone -Optional | Should -BeNullOrEmpty
+        Get-StrongboxSecret -Name tools.One | Should -BeExactly '1'
+    }
+
     It 'opens an unchanged store once' {
         Initialize-PasswordStore
         Remove-Item -LiteralPath (Join-Path $env:FAKE_STORE_ORDERS 'unlocks')
@@ -235,42 +245,103 @@ Describe 'New-StrongboxLinuxStore' {
         $savedManifest = $env:STRONGBOX_MANIFEST
         $env:STRONGBOX_MANIFEST = Join-Path $env:STRONGBOX_HOME 'manifest.json'
         $resets = Join-Path $env:FAKE_STORE_ORDERS 'resets'
+        $marker = Join-Path $env:STRONGBOX_HOME 'making-store'
+        function New-Store { InModuleScope Strongbox { New-StrongboxLinuxStore } }
     }
     AfterEach { $env:STRONGBOX_MANIFEST = $savedManifest }
 
-    It 'makes a store with and without a password and lets nobody be asked' {
-        InModuleScope Strongbox {
-            New-StrongboxLinuxStore
-            New-StrongboxLinuxStore -Password (ConvertTo-StrongboxPassword 'made-up')
-        }
-        Get-Content -LiteralPath $resets | Should -Be @(
-            'Authentication=None Interaction=None Force=True'
-            'Authentication=Password Interaction=None Password=System.Security.SecureString PasswordTimeout=-1 Force=True'
-        )
+    It 'makes a store without a password and lets nobody be asked' {
+        New-Store | Should -BeExactly 'none'
+        Get-Content -LiteralPath $resets | Should -Be 'Authentication=None Interaction=None Force=True'
+        Join-Path $env:FAKE_STORE 'storefile' | Should -Exist
+        $marker | Should -Not -Exist
+        New-Store | Should -BeExactly 'exists'
+        @(Get-Content -LiteralPath $resets).Count | Should -Be 1
+    }
+
+    It 'makes one store and one password when two processes start at once' {
+        if (-not $IsWindows) { Set-ItResult -Skipped -Because 'the block with the real store does this on Linux' }
+        foreach ($order in 'seals', 'slow-seal') { Set-Content -LiteralPath (Join-Path $env:FAKE_STORE_ORDERS $order) -Value '' }
+        $script = Join-Path $env:FAKE_STORE_ORDERS 'make.ps1'
+        Set-Content -LiteralPath $script -Value "& (Import-Module '$repoCopy/Strongbox/Strongbox.psd1' -PassThru -DisableNameChecking) { New-StrongboxLinuxStore }"
+        $run = { param($Name) Start-Process (Get-Process -Id $PID).Path -ArgumentList '-NoProfile', '-File', "`"$script`"" -PassThru -WindowStyle Hidden -RedirectStandardOutput (Join-Path $env:FAKE_STORE_ORDERS $Name) }
+        $slow = & $run 'slow'
+        $clock = [System.Diagnostics.Stopwatch]::StartNew()
+        while (-not (Test-Path (Join-Path $env:FAKE_STORE_ORDERS 'sealing')) -and $clock.Elapsed.TotalSeconds -lt 60) { Start-Sleep -Milliseconds 50 }
+        $fast = & $run 'fast'
+        $slow.WaitForExit(); $fast.WaitForExit()
+
+        Get-Content -LiteralPath (Join-Path $env:FAKE_STORE_ORDERS 'slow') | Should -BeExactly 'password'
+        Get-Content -LiteralPath (Join-Path $env:FAKE_STORE_ORDERS 'fast') | Should -BeExactly 'exists'
+        Get-Content -LiteralPath $resets | Should -Be 'Authentication=Password Interaction=None Password=System.Security.SecureString PasswordTimeout=-1 Force=True'
+        InModuleScope Strongbox { { Open-StrongboxVault } | Should -Not -Throw }
     }
 
     It 'resets nothing where there is <Left>' -ForEach @(
-        @{ Left = 'storefile' }
+        @{ Left = 'storefile'; Exists = $true }
+        @{ Left = 'last-good-copy'; Exists = $true }
         @{ Left = 'storeaux' }
-        @{ Left = 'last-good-copy' }
         @{ Left = 'kept-20260101T000000000Z-storefile' }
         @{ Left = 'manifest.json' }
     ) {
+        # Not even when an earlier making was stopped.
+        Set-Content -LiteralPath $marker -Value $env:FAKE_STORE -NoNewline
         $path = Join-Path ($Left -eq 'manifest.json' ? $env:STRONGBOX_HOME : $env:FAKE_STORE) $Left
         Set-Content -LiteralPath $path -Value 'made up'
-        InModuleScope Strongbox { { New-StrongboxLinuxStore } | Should -Throw '*No new secret store was made*' }
+        if ($Exists) { New-Store | Should -BeExactly 'exists' }
+        else { { New-Store } | Should -Throw "*No new secret store was made*$Left*move these files away*" }
         $resets | Should -Not -Exist
         Get-Content -LiteralPath $path | Should -BeExactly 'made up'
     }
 
-    It 'is the only code of Strongbox that resets a store' {
+    It 'goes on after a stop that left empty files' {
+        Set-Content -LiteralPath (Join-Path $env:FAKE_STORE_ORDERS 'stop-in-reset') -Value ''
+        { New-Store } | Should -Throw '*without an answer*'
+        (Get-Item -LiteralPath (Join-Path $env:FAKE_STORE 'storefile')).Length | Should -Be 0
+        New-Store | Should -BeExactly 'none'
+        $marker | Should -Not -Exist
+        (Get-Item -LiteralPath (Join-Path $env:FAKE_STORE 'storefile')).Length | Should -BeGreaterThan 0
+    }
+
+    It 'takes no empty file for its own <Case>' -ForEach @(
+        @{ Case = 'without the marker'; Marked = '' }
+        @{ Case = 'when the marker names another store'; Marked = '/made/up' }
+    ) {
+        if ($Marked) { Set-Content -LiteralPath $marker -Value $Marked -NoNewline }
+        $path = Join-Path $env:FAKE_STORE 'storeaux'
+        [System.IO.File]::WriteAllText($path, '')
+        { New-Store } | Should -Throw '*No new secret store was made*storeaux*'
+        $resets | Should -Not -Exist
+        $path | Should -Exist
+    }
+
+    It 'is the only code of Strongbox that resets a store, in no function' {
         $files = @(Get-ChildItem -LiteralPath $repoRoot -File -Filter '*.ps1') +
             @('Strongbox', 'bin', 'ui', 'server' | ForEach-Object { Get-ChildItem -LiteralPath (Join-Path $repoRoot $_) -Recurse -File -Filter '*.ps1' })
         $found = @(foreach ($file in $files) {
                 $tree = [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$null)
-                $tree.FindAll({ $args[0] -is [System.Management.Automation.Language.CommandAst] -and $args[0].GetCommandName() -eq 'Reset-SecretStore' }, $true) | ForEach-Object { $file.Name }
+                foreach ($call in $tree.FindAll({ $args[0] -is [System.Management.Automation.Language.CommandAst] -and $args[0].GetCommandName() -eq 'Reset-SecretStore' }, $true)) {
+                    for ($around = $call.Parent; $around -and $around -isnot [System.Management.Automation.Language.FunctionDefinitionAst]; $around = $around.Parent) { }
+                    "$($file.Name)$($around ? " in $($around.Name)" : '')"
+                }
             })
         $found | Should -Be 'Resolve-StrongboxVault.ps1'
+    }
+
+    It 'resets nothing in a process that was not started for it' {
+        { & (Join-Path $repoCopy 'Strongbox' 'Private' 'Resolve-StrongboxVault.ps1') -MakeStore } | Should -Throw '*process of its own*'
+        $resets | Should -Not -Exist
+    }
+}
+
+Describe 'Test-StrongboxStoreNeedsPassword' {
+    It 'says no on Windows without a look at the store' {
+        if (-not $IsWindows) { Set-ItResult -Skipped -Because 'a store on Linux can have a password' }
+        # Outside the module, where the stand-in hides this function.
+        . (Join-Path $repoRoot 'Strongbox' 'Private' 'Resolve-StrongboxVault.ps1')
+        function Get-StrongboxStoreFolder { throw 'It looked for the store.' }
+        function Import-Module { throw 'It loaded SecretStore.' }
+        Test-StrongboxStoreNeedsPassword | Should -BeFalse
     }
 }
 
@@ -308,7 +379,8 @@ Describe 'Register-StrongboxVault.ps1 on a device that seals no password' {
             foreach ($name in 'Get-SecretVault', 'Register-SecretVault', 'Set-SecretStoreConfiguration', 'Get-SecretInfo', 'Set-Secret', 'Set-SecretInfo') {
                 (Get-Command $name).CommandType | Should -Be 'Function' -Because 'a real store must stay out of reach'
             }
-            & (Join-Path $repoCopy 'Register-StrongboxVault.ps1') 6>&1 | Out-Null
+            # In this process, where the functions above stand in for the vault.
+            & (Join-Path $repoCopy 'Register-StrongboxVault.ps1') -InFreshProcess 6>&1 | Out-Null
         }
     }
     BeforeEach {
@@ -555,6 +627,54 @@ $reads -gt 5
         Invoke-Good $vaultHome $tell.Replace('DO', 'Open-StrongboxStore') | Should -Be 'went through'
         Invoke-Good $vaultHome $readSelfTest | Should -BeLike 'THIS IS A SAFE TEST VALUE*'
         Get-ChildItem -LiteralPath (Get-StoreFolder $vaultHome) -Filter 'before-repair-*' | Should -Not -BeNullOrEmpty
+    }
+
+    It 'resets no store that this process opened under another HOME' {
+        $live = New-Home
+        Invoke-Good $live '& (Join-Path $Repo "Register-StrongboxVault.ps1") 6>&1 | Out-Null'
+        $trial = New-Home
+        $before = Get-Snapshot (Get-StoreFolder $live)
+        Invoke-Good $live @"
+Get-StrongboxSecret -Name tools.StrongboxSelfTest | Out-Null
+`$env:HOME = '$trial'; `$env:STRONGBOX_HOME = '$trial/.strongbox'; `$env:STRONGBOX_MANIFEST = '$trial/manifest.json'
+& (Join-Path `$Repo 'Register-StrongboxVault.ps1') 6>&1 | Out-Null
+"@ | Out-Null
+        Get-Snapshot (Get-StoreFolder $live) | Should -BeExactly $before
+        Invoke-Good $live $readSelfTest | Should -BeLike 'THIS IS A SAFE TEST VALUE*'
+        Invoke-Good $trial $readSelfTest | Should -BeLike 'THIS IS A SAFE TEST VALUE*'
+    }
+
+    It 'opens after two registrations at once' {
+        $both = New-Home
+        $slow = "$linuxRoot/slow"
+        New-Item -ItemType Directory -Path $slow | Out-Null
+        [System.IO.File]::WriteAllText("$slow/systemd-creds", @"
+#!/bin/sh
+if [ "`$1 `$3" = 'encrypt --name=vault-password' ]; then touch '$both/sealing'; sleep 25; fi
+exec '$stubs/systemd-creds' "`$@"
+"@.Replace("`r", ''))
+        [System.IO.File]::SetUnixFileMode("$slow/systemd-creds", [System.IO.UnixFileMode]'UserRead, UserWrite, UserExecute')
+        $path = "${stubs}:$env:PATH"
+        Invoke-Good $both @"
+`$run = { param(`$Path) `$env:PATH = `$Path; Start-Process (Get-Process -Id `$PID).Path -ArgumentList '-NoProfile', '-File', "`$Repo/Register-StrongboxVault.ps1" -PassThru }
+`$slow = & `$run '${slow}:$path'
+while (-not (Test-Path '$both/sealing')) { Start-Sleep -Milliseconds 100 }
+`$fast = & `$run '$path'
+`$fast.WaitForExit(); `$slow.WaitForExit()
+if (`$fast.ExitCode -or `$slow.ExitCode) { throw "One failed: `$(`$fast.ExitCode) `$(`$slow.ExitCode)" }
+"@ $path | Out-Null
+        Invoke-Good $both $readSelfTest $path | Should -BeLike 'THIS IS A SAFE TEST VALUE*'
+    }
+
+    It 'is made after a stop that left empty files' {
+        $stopped = New-Home
+        $folder = Get-StoreFolder $stopped
+        New-Item -ItemType Directory -Path $folder, "$stopped/.strongbox" | Out-Null
+        foreach ($file in 'storeaux', 'storefile') { [System.IO.File]::WriteAllText("$folder/$file", '') }
+        [System.IO.File]::WriteAllText("$stopped/.strongbox/making-store", $folder)
+        Invoke-Good $stopped '& (Join-Path $Repo "Register-StrongboxVault.ps1") 6>&1 | Out-Null'
+        Invoke-Good $stopped $readSelfTest | Should -BeLike 'THIS IS A SAFE TEST VALUE*'
+        "$stopped/.strongbox/making-store" | Should -Not -Exist
     }
 
     It 'is not rolled back after a person gave it another password' {
