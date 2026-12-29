@@ -8,7 +8,7 @@ An **item** is one secret with its notes. A **device** is one machine that joine
 
 - Every route lies under `/v2`. Bodies are JSON in UTF-8, with `Content-Type: application/json`. A reader ignores fields it does not know.
 - `<...>` stands for a value. In text that goes into an HMAC, a signature or associated data, numbers are decimal without leading zeros.
-- The examples hold made-up values. A ciphertext that ends in `...` is shortened; the one under "Envelope" stands in full.
+- The examples hold made-up values. A ciphertext that ends in `...` is shortened; one envelope of each kind stands in full, under "Envelope" and "Worked example".
 - Bytes are standard base64 with padding, unless this file says hex. Hex is lowercase.
 - `vaultId`, `deviceId` and `recordId` are 16 random bytes in hex. `itemId` is 32 bytes in hex, `inviteId` 16 bytes in hex.
 - Times are UTC text such as `2030-01-05T09:30:00Z`. The server's clock decides about invites and failed sign-ins.
@@ -39,6 +39,7 @@ An error answer is `{ "error": "<word>" }` and holds no other detail, but for th
 | 401 | `unauthorized` | No valid token |
 | 403 | `forbidden` | A valid token, but for something that belongs to another device |
 | 404 | `not-found` | No such route, device or live invite |
+| 409 | `too-many-devices` | The vault has ten active devices, the most it takes. Nothing was stored |
 | 409 | `conflict` | The stored state is not the one the request was made for. Nothing was stored |
 | 413 | `too-large` | The body is above the limit |
 | 429 | `too-many-failures` | Too many failed sign-ins from this address |
@@ -62,6 +63,12 @@ Keys derived with HKDF:
 |---|---|---|
 | Item ID key | `baseKey` | `strongbox-sync/2 item-id` |
 | Base key | `baseKey` | `strongbox-sync/2 base` |
+
+**`keyHash`** names a vault key without showing it. It is the hex SHA-256 of the UTF-8 text
+
+`strongbox-sync/2|vault-key|<vaultId>|<epoch>|<vault key in base64>`
+
+A vault key is 32 random bytes, so the hash gives no way to find it that is better than guessing 256 bits; it only shows which envelopes and epochs belong to one key. A device knows each of its vault keys by epoch and `keyHash`, because two keys can have one epoch number after a restore of the server.
 
 **Wrapped keys.** `wrappedKeys` is the base64 of an `age` file, encrypted to one device's public key. Inside is the JSON
 
@@ -146,10 +153,11 @@ All the server and the proxy see of an item:
   "itemId": "699a5395fa7245554ed33352ee3584864ad3a29574fec2543be445121d515273",
   "revision": 1,
   "keyEpoch": 1,
+  "keyHash": "8de20f6a7cbb2c6b87efcb821f7207c986f1d0b8b57c8833b041abce594bae7d",
   "nonce": "QEFCQ0RFRkdISUpL",
   "tag": "FSRyNKGRN7tX71lCYDXmCA==",
   "ciphertext": "uXbb7iIbpH9wCGIEpyE4HHesp6GcNMKzTNK2aRSPokuuMSU8AOWYR3ikBLH7sYTd6q3cBYmPtM5N1/xSQ8BnJA3UkL4hQlgxiy5oEQe2AAJrdhbahtGdp3UEF6IRPFFG5SAioR7Xve2G/ZMlZQxravZhi2fz7GPI5+Oj2hj+CJLNc/EMm+QUdGTPAX7MmgMzODUsqeJ2Pznp9N3WTZXmizXgZFNv75XoU/13y3hmVOi6aQ6dn1ghodmABZ+Oy4Bix51cB6x9sh4N0uM1lwFgn/mLUVbzylEEnQdjEjEK79w43AIu8fMraPK7kTyGG9NFdMErtvjqFRLHNxZG6NE4au1fBm3pv8Wph71wD0orKhG7FTIzzpRYW1M8nQ8akL+6jgsHl8qP4PdMPZsxud5x97EPi1Hr3TrcqJ4lEPjShC5eUHtHeVTnRbmrE2VjBSbEmWWNPACHvtM0rz3dvAg7uCgE0snFfsJiaOj+xZ5ls9MnCI+Q0zJs6sv1PbRRf6G1UecrY16J0GxMsDxpN3kCA33X/6xMbPupHwKHyxLzYFV4dc8wvc8B5uoQJFFlFxp7u2BBT2v87ODafffCLEH2D0Ftqt6nARQ3crvLfuGaUlSYH2yG1A==",
-  "signature": "roNRjzpg3ZzNUGKekuLJ6D1u4gHO2Gux/3SxNEbehNgllaO6UMgjN4kQrx3PfVmkLK+U0QfTLAdN1gjOkvdAVw==",
+  "signature": "YSVQU3dmV0XEfEnLTMv3Iixe+T/2g0wCdp9WAAexEauy1+gP+IJBBItdHb6Y5rYhAfQdvkmiB0nxPjYfa9BBhA==",
   "deviceId": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
   "updatedAt": "2030-01-05T09:30:01Z"
 }
@@ -157,9 +165,10 @@ All the server and the proxy see of an item:
 
 - The plaintext is the payload as JSON in UTF-8. The cipher is AES-256-GCM with the vault key of `keyEpoch`, a fresh random 12-byte `nonce` for every envelope, and a 16-byte `tag`. A reader refuses other lengths.
 - The associated data is the UTF-8 text `strongbox-sync/2|<vaultId>|<itemId>|<revision>|<keyEpoch>`. So an envelope opens only as the item, the revision, the vault and the epoch it was made for.
-- A client sends `itemId`, `revision`, `keyEpoch`, `nonce`, `tag`, `ciphertext` and `signature`. The server adds `deviceId`, from the token, and `updatedAt`, from its clock. A `deviceId` sent along must be the sender's own, else the answer is 403. A sent `updatedAt` is ignored.
+- A client sends `itemId`, `revision`, `keyEpoch`, `keyHash`, `nonce`, `tag`, `ciphertext` and `signature`. The server adds `deviceId`, from the token, and `updatedAt`, from its clock. A `deviceId` sent along must be the sender's own, else the answer is 403. A sent `updatedAt` is ignored.
 - `signature` is made by the device that makes the envelope, whatever its kind, steps after a restore included. It goes over
-  `strongbox-sync/2|envelope|<kind>|<vaultId>|<itemId>|<revision>|<keyEpoch>|<deviceId>|<hex SHA-256 of nonce, tag and ciphertext>`, where `kind` is the one in the payload and the hash goes over the bytes of the three, one after the other. So `deviceId` is proven by the signature. `updatedAt` is the server's word.
+  `strongbox-sync/2|envelope|<kind>|<vaultId>|<itemId>|<revision>|<keyEpoch>|<keyHash>|<deviceId>|<hex SHA-256 of nonce, tag and ciphertext>`, where `kind` is the one in the payload and the hash goes over the bytes of the three, one after the other. So `deviceId` is proven by the signature. `updatedAt` is the server's word.
+- `keyHash` is that of the vault key the envelope is sealed with. Before it opens an envelope, a reader looks for the key it holds with this `keyEpoch` and `keyHash`, and tries no other. So an envelope opens to one content only, whatever keys its maker had.
 - **`envelopeHash`** is the hex SHA-256 of the UTF-8 text that `signature` goes over. It is not sent: each reader computes it. For an envelope that does not open, `kind` in that text is the kind the reader asked for. Two envelopes are the same when their `envelopeHash` is the same, and "the same envelope" means this everywhere in this file. Nothing else identifies an envelope. The `tag` does not, because who holds the vault key can make a second envelope with the same item, revision, epoch and `tag` and with other content. The revision and the hash of the ciphertext alone do not either.
 - Which device made a change is told by `changedBy` in the payload. It is the word of the maker, is shown to people and plays no part in any decision. It differs from `deviceId` only in a rewrite, see "Rewriting after a revocation".
 - An envelope of kind `item` has a revision from 1 up. A **kept envelope** and a **conflict envelope** have revision 0.
@@ -185,11 +194,11 @@ Kept envelopes and conflict envelopes are no revisions. They accept and settle n
 **Which key.** A device seals with the vault key of the highest epoch that counts on it ("Key epochs") and whose `revoked` names every ID that its own list marks as revoked. It makes a new epoch first, and seals nothing until that is stored, in two cases: where there is no such epoch, and where `GET /v2/keys` holds no entry for the newest epoch of the server. A device can hold two keys with the same epoch number, after a restore of the server. Then:
 
 - It seals with the key that the server's present `GET /v2/keys` holds for that number, in an entry that counts and names those IDs. An entry with a `previousEpoch` goes before the one the device got when it was added. In an entry with two keys of its own number, the last one counts. Where the server holds none for that number, the device uses the one it took last.
-- It opens envelopes with each key it holds under that number, until one fits.
+- It opens an envelope with the one of them that the `keyHash` of the envelope names.
 
 ### Worked example
 
-Made-up inputs: `baseKey` is the bytes 00 to 1f, the vault key of epoch 1 the bytes 20 to 3f, the nonce the bytes 40 to 4b. `vaultId` is `a0a1a2a3a4a5a6a7a8a9aaabacadaeaf`.
+Made-up inputs: `baseKey` is the bytes 00 to 1f, the vault key of epoch 1 the bytes 20 to 3f, that of epoch 2 in the later examples the bytes 60 to 7f, the nonce the bytes 40 to 4b. `vaultId` is `a0a1a2a3a4a5a6a7a8a9aaabacadaeaf`.
 
 | | |
 |---|---|
@@ -221,7 +230,41 @@ The payload, encrypted without the line feed at its end:
 {"format":2,"kind":"item","itemId":"699a5395fa7245554ed33352ee3584864ad3a29574fec2543be445121d515273","recordId":"e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1","name":"demo.Api_Key","project":"shop","value":"made-up-01","deleted":false,"notes":{"purpose":null,"usedBy":["web","worker"],"owner":null,"rotationDays":90,"status":"keep","oldName":null},"lastRotated":"2030-01-05T09:29:00Z","changedAt":"2030-01-05T09:29:00Z","changedBy":"d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1","settles":[]}
 ```
 
-With `revision` 1 and `keyEpoch` 1 it gives the envelope shown under "Envelope". Its `envelopeHash` is `64ae8a503e1f98a7d909f1a3717e0c46e322fb4f6e0f035e6523da9ad4042f03`. Its signature is checked with the `signingKey` shown under `POST /v2/first`.
+With `revision` 1 and `keyEpoch` 1 it gives the envelope shown under "Envelope". Its `envelopeHash` is `c1e31d13be1fe5516925c3957449106e29817b507f9ae3088b6794013eced780`. Its signature is checked with the `signingKey` shown under `POST /v2/first`. The `keyHash` is that of the vault key above.
+
+A complete kept envelope, made by the same device. It holds the same content with the value `made-up-00`. Its `envelopeHash` is `c4d0a2a768f73f5dbc6a1c011b14f4d28a6ca15acb523d4f609bd60802b9861b`:
+
+```json
+{
+  "itemId": "699a5395fa7245554ed33352ee3584864ad3a29574fec2543be445121d515273",
+  "revision": 0,
+  "keyEpoch": 1,
+  "keyHash": "8de20f6a7cbb2c6b87efcb821f7207c986f1d0b8b57c8833b041abce594bae7d",
+  "nonce": "UFFSU1RVVldYWVpb",
+  "tag": "wNDrXYaDWG7deCg0hyioOQ==",
+  "ciphertext": "yoLOfUNCFnkWNTg2T2LqwbjOdR0Tkwl0gND6M8RvTXCF5Hz6UBiAExChVXOJopjoz2UPe0dfrgFomDwSK6pGYJJJOsL0Y1iIvZQdrdDMVqyMKMHWMG9VnbAuCSA4W+JBPcpZSECtktjsy7eXNhd8xOxZyUKuIgmmAtuXmARzTTlGSRJmIGXdBFSD1uo5MfbXKrJIK977vRg69sxiMEMtbi0HpX2xwJuBXP0PnfzuQM+s+fotOtOGwPiDSGFj7Er253inpJprEGwP/K4kbf482bMoIB6NXjn8oxF+wXyl/+Cb8H6bLtXzvnLIEr7lMCNHMXypYu7/AxTdpLs5t6+eyCRn0JxDNPhL1hksm4VZ/XdFIPjGUQEKBqKBexAPqSarvKlCn0iLx3WhopU+wLahVcXhbrDUEgZLpRQKNb/qPtAowNM8ICRNppV/8TkjuuvJhbc04s5TWbZg0SVCiIB+rWgvhfLTPmqJciiHwrbCPypN4dqLvCdzph7c72zE06Haxp4a6GucF7JPIpnITS0zXnW7PRVet/Bdb9rgbxzz7Z2ZJEb+iWiHb9QJEbb8fV2t7Stgrwuw+w==",
+  "signature": "o/cYPfSOE6wfffNGwAO/L4N+wf1ohEHL4DHpvnELGoXjHnb8gpXOX+WpvcgyczGNl1LKrVVd7wL2TN3GMQ6O7Q==",
+  "deviceId": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
+  "updatedAt": "2030-01-05T09:30:01Z"
+}
+```
+
+A complete conflict envelope, made by the second device. Its signature is checked with the `signingKey` shown under `POST /v2/join`. Choice 0 is the item above, and choice 1 is a kept content with the value `made-up-00`. Its `envelopeHash` is `a8428b788dd62808f8bb44a0310c057b568ec0ad15e054c7a3f8faf50691db51`:
+
+```json
+{
+  "itemId": "699a5395fa7245554ed33352ee3584864ad3a29574fec2543be445121d515273",
+  "revision": 0,
+  "keyEpoch": 1,
+  "keyHash": "8de20f6a7cbb2c6b87efcb821f7207c986f1d0b8b57c8833b041abce594bae7d",
+  "nonce": "cHFyc3R1dnd4eXp7",
+  "tag": "X9Bp15YtWupyPVE652539g==",
+  "ciphertext": "ElwEBKXFpioKIRJsSplpfQxp+o1qdw6ZrYgCPPZDu3SW/4K4l/ZmTpAiJFA2t/nDj8wgC5VWvkBF6pw+CW4K6OH9T8NfPjitcdX4M1/cuR6wx4i0BEeCUENDjj/XQtWvIESsUWnG/uByCO1ra8o07bUNNi1GKmUWhPeQSdmhc0tE45mlP8kNOrKtFXXzwibQ5y/HnkJFamxj6jVFbIU0VzV3gcVq5K440NGJRxwJFyX8Doojm6H4Tmpc/UeAQghJylstVXKa9+ikrMW20PjiosrFyOCW0w6C4yszOuFUPUEkIAzv8CaWCs5PWdN5gisYfugtYcDI2RpjDf6hm9nn1/ko1sypqf6K5I+IG3RP3ySi9Ctaj40ZTD82XaK8M7dZTOmgkXdHHR7fS4DxKpiKZn5/cC3ESAiWLLXDfRJ5Rctp3sY0r5zciBeUKbvBdZeyv32ksD1bQK4gann3qj0UF5epDYYlPUL9brVrhTij5qGxkEcgL/Mgtmryh9wAI0Hfjgdt5kemXPWksheLdj0ghXe6DPSdOTb0En3hu8Mhre+w2k/b7S3O709q4JLNoBxgtOYfo0XknkTCnncuLkpS/UY73KnYKmo114r55uGLe7mJSYSUdn/2m3MdDIJOM6FEcEW7m3ZaMTvZ2qUkCSxcdlLk6BHjf3gJINTvCYtPUEyo9fp2nN6yZU3eNMJFR4l7AdiitKX+QzeA4jrtPWXeOMKPwTX4gSr/ry/LAn09LHlTV5v5l9qvPpwcKWs3w6+Kd0Y7agtGBD/jfJLmrH0sLuD7K/NB1CVBgAkGycOAXgk0TrbV0HodV2sHyZ8xXPHoqX/ZFKf5weizBEV25xUVLCgnR9cZUgAaXc4FqPLx/r2Tf6kwJK+LjkndkoYDHTDF/INks9gaQPmNxZBrhnlgTBSW2Tj+EUQAabrLNN/jsKY60TYtIe71weFdmwK9R6jTj90lgn01S3DS0eBUvdisur67FIhazB4zq1VX4Q/4k5VmsaRgoODS+hWe4Fv2DVylm5cJlrTv7UrGNUWV970hy7zhHIYUeNuEntUmAsrUTT20tmIxxDWasEgqXGiAM4eWTjd2E93kE5Dy2Gv4Xn2Qik+jamdaESf7aa4Ou19SpaYC8tUP2UC3HY4AbJpmK/f+UGIt3aVNxdtYLtAQPDapvHP/8hY9NsXpA/PzLLteody7wIW0a3jFcsw4h5g0MHLSPAr7DXJeQl/wu/3YdDaqBhwltGkCN311TUiU5Gessm7ZVDta+r9xJ9QyyaP/fkfIxrxnuTw5DYye/+DQ2Krwx2NrhFUd/2AEy30CLf4FkQKw1z3DjE/eiDB5PK9Sn2fSOukIgLdtJOPnzWS4PnoMmOzRt0OFK4zaDLWWLTX664qSRXV63jsA6kPtzm9WqCy1ldhCA8Scr9mVF4lFWrSfbvl3G4+hAY8zbdowbcW7r7u9N966SSnEFjBDpypgCVWot3Lehf+rn2nIiDOd2Tq0cI+O9jerhur5YvI/vXqrsa83PviYaYqUmN94sf1Bw60RhkE0LB02vR8=",
+  "signature": "zsFWlnRF2EzpshfIH3vUUcHfwKS6Her2+L8rUjcRK9Eshh2SHh9Ox+tsWHd+zKZ35p5AMpvxJkuAGgOIMnJEug==",
+  "deviceId": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2",
+  "updatedAt": "2030-01-05T09:30:01Z"
+}
+```
 
 ## Item routes
 
@@ -232,7 +275,7 @@ The current envelope of every item, tombstones included. The server cannot tell 
 Answer 200, one stored envelope for each item, all in one answer:
 
 ```json
-{ "items": [ { "itemId": "699a5395fa7245554ed33352ee3584864ad3a29574fec2543be445121d515273", "revision": 1, "keyEpoch": 1, "nonce": "QEFCQ0RFRkdISUpL", "tag": "FSRyNKGRN7tX71lCYDXmCA==", "ciphertext": "uXbb7iIbpH9wCGIE...", "signature": "roNRjzpg3ZzNUGKekuLJ6D1u4gHO2Gux/3SxNEbehNgllaO6UMgjN4kQrx3PfVmkLK+U0QfTLAdN1gjOkvdAVw==", "deviceId": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "updatedAt": "2030-01-05T09:30:01Z" } ] }
+{ "items": [ { "itemId": "699a5395fa7245554ed33352ee3584864ad3a29574fec2543be445121d515273", "revision": 1, "keyEpoch": 1, "keyHash": "8de20f6a7cbb2c6b87efcb821f7207c986f1d0b8b57c8833b041abce594bae7d", "nonce": "QEFCQ0RFRkdISUpL", "tag": "FSRyNKGRN7tX71lCYDXmCA==", "ciphertext": "uXbb7iIbpH9wCGIE...", "signature": "YSVQU3dmV0XEfEnLTMv3Iixe+T/2g0wCdp9WAAexEauy1+gP+IJBBItdHb6Y5rYhAfQdvkmiB0nxPjYfa9BBhA==", "deviceId": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "updatedAt": "2030-01-05T09:30:01Z" } ] }
 ```
 
 Statuses: 200, 401, 429, 500, 503.
@@ -244,8 +287,8 @@ Stores a new revision. The body holds `envelope`, `expectedRevision`, which is t
 ```json
 {
   "expectedRevision": 0,
-  "envelope": { "itemId": "699a5395fa7245554ed33352ee3584864ad3a29574fec2543be445121d515273", "revision": 1, "keyEpoch": 1, "nonce": "QEFCQ0RFRkdISUpL", "tag": "FSRyNKGRN7tX71lCYDXmCA==", "ciphertext": "uXbb7iIbpH9wCGIE...", "signature": "roNRjzpg3ZzNUGKekuLJ6D1u4gHO2Gux/3SxNEbehNgllaO6UMgjN4kQrx3PfVmkLK+U0QfTLAdN1gjOkvdAVw==" },
-  "alsoKeep": [ { "itemId": "699a5395fa7245554ed33352ee3584864ad3a29574fec2543be445121d515273", "revision": 0, "keyEpoch": 1, "nonce": "UFFSU1RVVldYWVpb", "tag": "wNDrXYaDWG7deCg0hyioOQ==", "ciphertext": "yoLOfUNCFnkWNTg2...", "signature": "UwrMPkQ5atweYwJW86hmg5kZvKGQKIyWbZe+KOYn4HSl0Mo3bQUrAP8GecBAz9jEzxFHTULLsvNMj8MpqpM9nA==" } ]
+  "envelope": { "itemId": "699a5395fa7245554ed33352ee3584864ad3a29574fec2543be445121d515273", "revision": 1, "keyEpoch": 1, "keyHash": "8de20f6a7cbb2c6b87efcb821f7207c986f1d0b8b57c8833b041abce594bae7d", "nonce": "QEFCQ0RFRkdISUpL", "tag": "FSRyNKGRN7tX71lCYDXmCA==", "ciphertext": "uXbb7iIbpH9wCGIE...", "signature": "YSVQU3dmV0XEfEnLTMv3Iixe+T/2g0wCdp9WAAexEauy1+gP+IJBBItdHb6Y5rYhAfQdvkmiB0nxPjYfa9BBhA==" },
+  "alsoKeep": [ { "itemId": "699a5395fa7245554ed33352ee3584864ad3a29574fec2543be445121d515273", "revision": 0, "keyEpoch": 1, "keyHash": "8de20f6a7cbb2c6b87efcb821f7207c986f1d0b8b57c8833b041abce594bae7d", "nonce": "UFFSU1RVVldYWVpb", "tag": "wNDrXYaDWG7deCg0hyioOQ==", "ciphertext": "yoLOfUNCFnkWNTg2...", "signature": "o/cYPfSOE6wfffNGwAO/L4N+wf1ohEHL4DHpvnELGoXjHnb8gpXOX+WpvcgyczGNl1LKrVVd7wL2TN3GMQ6O7Q==" } ]
 }
 ```
 
@@ -256,7 +299,7 @@ Answer 200: `{ "revision": 1, "updatedAt": "2030-01-05T09:30:01Z" }`
 Answer 409, with the envelope the server has, or null where it has none:
 
 ```json
-{ "error": "conflict", "stored": { "itemId": "699a5395fa7245554ed33352ee3584864ad3a29574fec2543be445121d515273", "revision": 1, "keyEpoch": 1, "nonce": "QEFCQ0RFRkdISUpL", "tag": "FSRyNKGRN7tX71lCYDXmCA==", "ciphertext": "uXbb7iIbpH9wCGIE...", "signature": "roNRjzpg3ZzNUGKekuLJ6D1u4gHO2Gux/3SxNEbehNgllaO6UMgjN4kQrx3PfVmkLK+U0QfTLAdN1gjOkvdAVw==", "deviceId": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "updatedAt": "2030-01-05T09:30:01Z" } }
+{ "error": "conflict", "stored": { "itemId": "699a5395fa7245554ed33352ee3584864ad3a29574fec2543be445121d515273", "revision": 1, "keyEpoch": 1, "keyHash": "8de20f6a7cbb2c6b87efcb821f7207c986f1d0b8b57c8833b041abce594bae7d", "nonce": "QEFCQ0RFRkdISUpL", "tag": "FSRyNKGRN7tX71lCYDXmCA==", "ciphertext": "uXbb7iIbpH9wCGIE...", "signature": "YSVQU3dmV0XEfEnLTMv3Iixe+T/2g0wCdp9WAAexEauy1+gP+IJBBItdHb6Y5rYhAfQdvkmiB0nxPjYfa9BBhA==", "deviceId": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "updatedAt": "2030-01-05T09:30:01Z" } }
 ```
 
 Statuses: 200, 400, 401, 403, 409, 413, 429, 500, 503.
@@ -268,7 +311,7 @@ Every envelope ever stored for the item, the current one included: revisions, ke
 Answer 200:
 
 ```json
-{ "entries": [ { "entry": 41, "envelope": { "itemId": "699a5395fa7245554ed33352ee3584864ad3a29574fec2543be445121d515273", "revision": 1, "keyEpoch": 1, "nonce": "QEFCQ0RFRkdISUpL", "tag": "FSRyNKGRN7tX71lCYDXmCA==", "ciphertext": "uXbb7iIbpH9wCGIE...", "signature": "roNRjzpg3ZzNUGKekuLJ6D1u4gHO2Gux/3SxNEbehNgllaO6UMgjN4kQrx3PfVmkLK+U0QfTLAdN1gjOkvdAVw==", "deviceId": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "updatedAt": "2030-01-05T09:30:01Z" } } ] }
+{ "entries": [ { "entry": 41, "envelope": { "itemId": "699a5395fa7245554ed33352ee3584864ad3a29574fec2543be445121d515273", "revision": 1, "keyEpoch": 1, "keyHash": "8de20f6a7cbb2c6b87efcb821f7207c986f1d0b8b57c8833b041abce594bae7d", "nonce": "QEFCQ0RFRkdISUpL", "tag": "FSRyNKGRN7tX71lCYDXmCA==", "ciphertext": "uXbb7iIbpH9wCGIE...", "signature": "YSVQU3dmV0XEfEnLTMv3Iixe+T/2g0wCdp9WAAexEauy1+gP+IJBBItdHb6Y5rYhAfQdvkmiB0nxPjYfa9BBhA==", "deviceId": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "updatedAt": "2030-01-05T09:30:01Z" } } ] }
 ```
 
 Statuses: 200, 400, 401, 429, 500, 503.
@@ -278,7 +321,7 @@ Statuses: 200, 400, 401, 429, 500, 503.
 Adds kept envelopes to the history and changes no current revision. The server need not know the item. Sending a content twice stores two entries, which does no harm.
 
 ```json
-{ "envelopes": [ { "itemId": "699a5395fa7245554ed33352ee3584864ad3a29574fec2543be445121d515273", "revision": 0, "keyEpoch": 1, "nonce": "UFFSU1RVVldYWVpb", "tag": "wNDrXYaDWG7deCg0hyioOQ==", "ciphertext": "yoLOfUNCFnkWNTg2...", "signature": "UwrMPkQ5atweYwJW86hmg5kZvKGQKIyWbZe+KOYn4HSl0Mo3bQUrAP8GecBAz9jEzxFHTULLsvNMj8MpqpM9nA==" } ] }
+{ "envelopes": [ { "itemId": "699a5395fa7245554ed33352ee3584864ad3a29574fec2543be445121d515273", "revision": 0, "keyEpoch": 1, "keyHash": "8de20f6a7cbb2c6b87efcb821f7207c986f1d0b8b57c8833b041abce594bae7d", "nonce": "UFFSU1RVVldYWVpb", "tag": "wNDrXYaDWG7deCg0hyioOQ==", "ciphertext": "yoLOfUNCFnkWNTg2...", "signature": "o/cYPfSOE6wfffNGwAO/L4N+wf1ohEHL4DHpvnELGoXjHnb8gpXOX+WpvcgyczGNl1LKrVVd7wL2TN3GMQ6O7Q==" } ] }
 ```
 
 Answer 200, in the order of the request: `{ "entries": [ 42 ] }`
@@ -302,7 +345,7 @@ Adds the first device. It needs the admin token. The device makes the vault ID, 
 ```json
 {
   "vaultId": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
-  "device": { "deviceId": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "name": "device-one", "publicKey": "age1madeupkeyofdeviceone", "signingKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEXESaVWUAB22dLZ51ozDc5AB+oqMlaPvL1k1ij9SUx4tDf/qN+8abujkeR9TFtfFf51VTym0UpCmwjMbL38nuJg==", "approvedBy": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "signature": "ImvEX10mJ2yg2fxU9vrBGuZ19bY77UPc2WOXeCYiKsxOfPXQ02fXdQ68qcWusGRxR9vbxGEg1gI7+xKH+vZuxw==" },
+  "device": { "deviceId": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "name": "device-one", "publicKey": "age1madeupkeyofdeviceone", "signingKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE+aRvoirsGCrVTU14I1YOm8TYabmqKPI/ziIW6ScgMsC73nEW7Tg0QOQHno5a6is09fyE1qrcG2tp3VLrklkdlg==", "approvedBy": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "signature": "9bLizoTT3az7HmGGyGEXkdXvDVF86R/AyzZ/os6YTTssvHjl73frRPeXmPoYu0w9RZVtM/Dxgongcq+byq3Uhw==" },
   "tokenHash": "c57cc3b55d39f9a6f772f508e3821e0a280822352c0d0f0d259fba63b74da9a0",
   "wrappedKeys": "bWFkZS11cCBhZ2UgZmlsZSAx"
 }
@@ -337,13 +380,13 @@ A new device asks to join.
   "inviteId": "08352beb8e2c2e15770b23fa66cb9c17",
   "name": "device-two",
   "publicKey": "age1madeupkeyofdevicetwo",
-  "signingKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE2dudS/eyLhirFr2jTWzh6Sg95QYEciX8SbBhXz/qgKRrCVDK8igaE5T41d7VCQI4T0d5mRwcAylxCQetutxgwg==",
+  "signingKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE5T4g1WX39LlVzMFHBl2usGKr2Ukp6E0WKO7NBLuZFpEgVL4NhlvbsBGJHR8ZEMvkj6j8GYPexyLJjPAr9Tx6+A==",
   "tokenHash": "9d7032a81a4759803fd46d974e594bcd4f7a3b8a5c07270e58e9e12c14fd4cf0",
-  "hmac": "6ff4c10b8e1cd21193bd0fa7c0c3445d2c78a087dcc2da62b94d4cf56d5f04c1"
+  "hmac": "a96866cc8262d48199191d827200d16cdcc4f6eed75494301367874ee9ec9be1"
 }
 ```
 
-Answer 200: `{ "state": "waiting" }`. Answer 404: the invite is unknown, expired or already used, without saying which. Answer 409: the server holds 1,000 device records, the most it takes, revoked ones included.
+Answer 200: `{ "state": "waiting" }`. Answer 404: the invite is unknown, expired or already used, without saying which. Answer 409 `too-many-devices`: the vault has ten active devices. Answer 409 `conflict`: the server holds 1,000 device records, the most it takes, revoked ones included.
 
 Statuses: 200, 400, 404, 409, 413, 429, 500, 503.
 
@@ -369,7 +412,7 @@ Answer 200 while the invite lives, one of:
   "approvedBy": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
   "keyEpoch": 1,
   "wrappedKeys": "bWFkZS11cCBhZ2UgZmlsZSAy",
-  "hmac": "5c40fe72dd7464349183f92281c0041de5856a6c0c423deb3b377008cd86ede1"
+  "hmac": "2a79a5b14a68bd48b051ad27b36fa22bffd4473fe9b31e4e888b28deef8e3291"
 }
 ```
 
@@ -385,8 +428,8 @@ Answer 200:
 
 ```json
 { "joins": [ { "inviteId": "08352beb8e2c2e15770b23fa66cb9c17", "name": "device-two", "publicKey": "age1madeupkeyofdevicetwo",
-  "signingKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE2dudS/eyLhirFr2jTWzh6Sg95QYEciX8SbBhXz/qgKRrCVDK8igaE5T41d7VCQI4T0d5mRwcAylxCQetutxgwg==",
-  "tokenHash": "9d7032a81a4759803fd46d974e594bcd4f7a3b8a5c07270e58e9e12c14fd4cf0", "hmac": "6ff4c10b8e1cd21193bd0fa7c0c3445d2c78a087dcc2da62b94d4cf56d5f04c1", "askedAt": "2030-01-05T09:31:00Z" } ] }
+  "signingKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE5T4g1WX39LlVzMFHBl2usGKr2Ukp6E0WKO7NBLuZFpEgVL4NhlvbsBGJHR8ZEMvkj6j8GYPexyLJjPAr9Tx6+A==",
+  "tokenHash": "9d7032a81a4759803fd46d974e594bcd4f7a3b8a5c07270e58e9e12c14fd4cf0", "hmac": "a96866cc8262d48199191d827200d16cdcc4f6eed75494301367874ee9ec9be1", "askedAt": "2030-01-05T09:31:00Z" } ] }
 ```
 
 Statuses: 200, 401, 429, 500, 503.
@@ -397,10 +440,10 @@ Lets the waiting device in. `:id` is the invite ID, and only the device that mad
 
 ```json
 {
-  "device": { "deviceId": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2", "name": "device-two", "publicKey": "age1madeupkeyofdevicetwo", "signingKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE2dudS/eyLhirFr2jTWzh6Sg95QYEciX8SbBhXz/qgKRrCVDK8igaE5T41d7VCQI4T0d5mRwcAylxCQetutxgwg==", "approvedBy": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "signature": "5szaLtAwIpf94jiDtRZS7KF/h9gaPATXMvqy78cj2bhZqK18YEqKz1pLF4KMtsUmeCm5x9CLtSJXbk1CAShMww==" },
+  "device": { "deviceId": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2", "name": "device-two", "publicKey": "age1madeupkeyofdevicetwo", "signingKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE5T4g1WX39LlVzMFHBl2usGKr2Ukp6E0WKO7NBLuZFpEgVL4NhlvbsBGJHR8ZEMvkj6j8GYPexyLJjPAr9Tx6+A==", "approvedBy": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "signature": "0x5f3PWC+6c1tM3SHKZ7ZtiIFBF5oSCMnG/xnTQ6p0mElUj70LlMPSOI2osUebkBp68/xcdw87xirc/seiOEjQ==" },
   "keyEpoch": 1,
   "wrappedKeys": "bWFkZS11cCBhZ2UgZmlsZSAy",
-  "hmac": "5c40fe72dd7464349183f92281c0041de5856a6c0c423deb3b377008cd86ede1"
+  "hmac": "2a79a5b14a68bd48b051ad27b36fa22bffd4473fe9b31e4e888b28deef8e3291"
 }
 ```
 
@@ -408,7 +451,7 @@ Lets the waiting device in. `:id` is the invite ID, and only the device that mad
 
 Answer 200: `{ "deviceId": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2" }`
 
-Answer 403: another device made the invite. Answer 404: no live invite with a join has this ID. Answer 409: the join is approved already, or the server holds 1,000 device records.
+Answer 403: another device made the invite. Answer 404: no live invite with a join has this ID. Answer 409 `too-many-devices`: the vault has ten active devices by now. Answer 409 `conflict`: the join is approved already, or the server holds 1,000 device records.
 
 `keyEpoch` is the epoch that the approving device seals with. The server does not compare it with its newest epoch, and an approval does not change what the newest epoch is. When another device adds an epoch at the same moment, the new device may get no key for it. It then skips the items sealed with that epoch and names them. It gets the key with the epoch that the approving device then makes, see step 5 under "Joining".
 
@@ -421,8 +464,8 @@ Every device record, revoked ones included. No request body.
 Answer 200:
 
 ```json
-{ "devices": [ { "deviceId": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "name": "device-one", "publicKey": "age1madeupkeyofdeviceone", "signingKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEXESaVWUAB22dLZ51ozDc5AB+oqMlaPvL1k1ij9SUx4tDf/qN+8abujkeR9TFtfFf51VTym0UpCmwjMbL38nuJg==", "approvedBy": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "signature": "ImvEX10mJ2yg2fxU9vrBGuZ19bY77UPc2WOXeCYiKsxOfPXQ02fXdQ68qcWusGRxR9vbxGEg1gI7+xKH+vZuxw==", "addedAt": "2030-01-05T09:00:00Z", "revokedAt": null, "revokedBy": null, "revokeSignature": null } ],
-  "revocations": [ { "deviceId": "d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3", "revokedAt": "2030-01-06T08:05:00Z", "revokedBy": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "revokeSignature": "8nqFkVW7pZ3qbycgfdj5xEbqR5FQfLetJ755kXDsKmM1xKhDD3dmu81zaM3pToU2I5wPsnIIrBaUnKWtTtMT+A==" } ] }
+{ "devices": [ { "deviceId": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "name": "device-one", "publicKey": "age1madeupkeyofdeviceone", "signingKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE+aRvoirsGCrVTU14I1YOm8TYabmqKPI/ziIW6ScgMsC73nEW7Tg0QOQHno5a6is09fyE1qrcG2tp3VLrklkdlg==", "approvedBy": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "signature": "9bLizoTT3az7HmGGyGEXkdXvDVF86R/AyzZ/os6YTTssvHjl73frRPeXmPoYu0w9RZVtM/Dxgongcq+byq3Uhw==", "addedAt": "2030-01-05T09:00:00Z", "revokedAt": null, "revokedBy": null, "revokeSignature": null } ],
+  "revocations": [ { "deviceId": "d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3", "revokedAt": "2030-01-06T08:05:00Z", "revokedBy": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "revokeSignature": "KsSjd8d1iqqPUjxLxiVZ/szPcoiwR94bVn1b+CyprqKLV6KWx4kgTVS7VIX6puxf8RakbiF5fJ7xIi0TKO8QTQ==" } ] }
 ```
 
 `revokedAt`, `revokedBy` and `revokeSignature` are null for an active device. The last two are also null for a device that was revoked on the database file. `revocations` holds the signed revocations of IDs that the server has no device record for. Statuses: 200, 401, 429, 500, 503.
@@ -432,7 +475,7 @@ Answer 200:
 Revokes a device as "Revoking" says. The server stores the caller as `revokedBy`, and `signature` as `revokeSignature`.
 
 ```json
-{ "signature": "9yzsH356cqVy79WIOGHjMntPLEtEYbQewBSOn2hvi/kjaMJF8R9Cg7rNxeuEnsv5LG5s94FBaV9LA4GaTgU5DQ==" }
+{ "signature": "LMzBG6bGCoQgjZxXTis8Dik/SlTg+jmUggl8E5U6562And4h3sM9vhhRGrc9y0AegoIXsHe7SvgYaplXAT5jog==" }
 ```
 
 Answer 200: `{ "revokedAt": "2030-01-06T08:00:00Z" }`. For a device that is revoked already, nothing is stored and the answer is the same with the first time. An ID without a device record can be revoked too: the server stores the revocation and gives it to every device in `revocations`. It holds at most 1,000 of those, and a further one is a 409.
@@ -447,25 +490,25 @@ Answer 200:
 
 ```json
 { "newestEpoch": 2, "keys": [
-  { "epoch": 1, "previousEpoch": null, "madeBy": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "wrappedKeys": "bWFkZS11cCBhZ2UgZmlsZSAy", "signature": null },
-  { "epoch": 2, "previousEpoch": 1, "madeBy": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "wrappedKeys": "bWFkZS11cCBhZ2UgZmlsZSAz", "signature": "33+72iJlPxvmBfbNrk+laF3yHGoB0yrQ3ftDilMa118sT/4wLH70p9RGebsAQNtvL6NB5LBoJtfGXkIwEfBR/g==" }
+  { "epoch": 1, "keyHash": null, "previousEpoch": null, "madeBy": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "wrappedKeys": "bWFkZS11cCBhZ2UgZmlsZSAy", "signature": null },
+  { "epoch": 2, "keyHash": "36f4e5f47709e9b9815f80b5ed01d8a199ccdde8b50d7411393343ac2ecbb710", "previousEpoch": 1, "madeBy": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "wrappedKeys": "bWFkZS11cCBhZ2UgZmlsZSAz", "signature": "Jp68eEjv75T230p2bNMvEwedRGp78bGvJs/KSM5sLDYi+KryUpMZrKAWjW/RXm1iDrJ4RH0KZNS4m2XyD2G2fA==" }
 ] }
 ```
 
-An entry with `previousEpoch` null is the one the device got when it was added, and it takes nothing from it here. Its `epoch` is the `keyEpoch` of the approval, 1 for a first device, its `madeBy` is the device that wrapped it, and its `signature` is null. An entry of `POST /v2/keys` with the same number stands beside it. In such an entry `madeBy` is the device that sent it, by its token. Statuses: 200, 401, 429, 500, 503.
+An entry with `previousEpoch` null is the one the device got when it was added, and it takes nothing from it here. The server does not know its `keyHash`, which is null. Its `epoch` is the `keyEpoch` of the approval, 1 for a first device, its `madeBy` is the device that wrapped it, and its `signature` is null. An entry of `POST /v2/keys` with the same number stands beside it. In such an entry `madeBy` is the device that sent it, by its token. Statuses: 200, 401, 429, 500, 503.
 
 ### `POST /v2/keys`
 
 Adds a key epoch, with wrapped keys for every active device, the caller included.
 
 ```json
-{ "epoch": 2, "previousEpoch": 1, "keys": [
-  { "deviceId": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "wrappedKeys": "bWFkZS11cCBhZ2UgZmlsZSA0", "signature": "iV9Cejf7u4cfcbElwRtHMd5XtdHrYEToK6nmfPQjaKxf6xqcoTFryYgBvaqipLNEWCxsID5dQFNtkkcuRUTd/g==" },
-  { "deviceId": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2", "wrappedKeys": "bWFkZS11cCBhZ2UgZmlsZSAz", "signature": "33+72iJlPxvmBfbNrk+laF3yHGoB0yrQ3ftDilMa118sT/4wLH70p9RGebsAQNtvL6NB5LBoJtfGXkIwEfBR/g==" }
+{ "epoch": 2, "keyHash": "36f4e5f47709e9b9815f80b5ed01d8a199ccdde8b50d7411393343ac2ecbb710", "previousEpoch": 1, "keys": [
+  { "deviceId": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "wrappedKeys": "bWFkZS11cCBhZ2UgZmlsZSA0", "signature": "/mKLs5zrUnCxrowzJ+D+JbCoZzrnvwsO+L8gvAERNZe3vKrJh3vVaVXlopnpdHxI/iZmA25LyhdqhSkqbWefzw==" },
+  { "deviceId": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2", "wrappedKeys": "bWFkZS11cCBhZ2UgZmlsZSAz", "signature": "Jp68eEjv75T230p2bNMvEwedRGp78bGvJs/KSM5sLDYi+KryUpMZrKAWjW/RXm1iDrJ4RH0KZNS4m2XyD2G2fA==" }
 ] }
 ```
 
-`previousEpoch` serves only the compare of the server. `signature` is the one under "Key epochs".
+`previousEpoch` serves only the compare of the server. `keyHash` is that of the new vault key. `signature` is the one under "Key epochs".
 
 Answer 200: `{ "newestEpoch": 2 }`. An `epoch` that is not above `previousEpoch` or is more than 1,000 above it is a 400.
 
@@ -516,7 +559,7 @@ Statuses: 200, 401, 429, 500, 503.
 Stores the calling device's own open conflict for the item, in place of the one it stored before. The body holds one conflict envelope. The server sees the item ID and the device, and neither name nor choices.
 
 ```json
-{ "envelope": { "itemId": "699a5395fa7245554ed33352ee3584864ad3a29574fec2543be445121d515273", "revision": 0, "keyEpoch": 1, "nonce": "cHFyc3R1dnd4eXp7", "tag": "X9Bp15YtWupyPVE652539g==", "ciphertext": "ElwEBKXFpioKIRJs...", "signature": "7RunGpqGFXkoTrggbcmMJWbAIPQqz2nHjCpVOihvDSb85ZuGF3elMKAJg+cHfmFnPesD3acnq2xL53SBem71qg==" } }
+{ "envelope": { "itemId": "699a5395fa7245554ed33352ee3584864ad3a29574fec2543be445121d515273", "revision": 0, "keyEpoch": 1, "keyHash": "8de20f6a7cbb2c6b87efcb821f7207c986f1d0b8b57c8833b041abce594bae7d", "nonce": "cHFyc3R1dnd4eXp7", "tag": "X9Bp15YtWupyPVE652539g==", "ciphertext": "ElwEBKXFpioKIRJs...", "signature": "zsFWlnRF2EzpshfIH3vUUcHfwKS6Her2+L8rUjcRK9Eshh2SHh9Ox+tsWHd+zKZ35p5AMpvxJkuAGgOIMnJEug==" } }
 ```
 
 Answer 200: `{ "ok": true }`. Answer 403: the envelope names another device.
@@ -539,7 +582,7 @@ Answer 200:
 
 ```json
 { "conflicts": [ { "itemId": "699a5395fa7245554ed33352ee3584864ad3a29574fec2543be445121d515273", "deviceId": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2",
-  "envelope": { "itemId": "699a5395fa7245554ed33352ee3584864ad3a29574fec2543be445121d515273", "revision": 0, "keyEpoch": 1, "nonce": "cHFyc3R1dnd4eXp7", "tag": "X9Bp15YtWupyPVE652539g==", "ciphertext": "ElwEBKXFpioKIRJs...", "signature": "7RunGpqGFXkoTrggbcmMJWbAIPQqz2nHjCpVOihvDSb85ZuGF3elMKAJg+cHfmFnPesD3acnq2xL53SBem71qg==", "deviceId": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2", "updatedAt": "2030-01-05T09:30:01Z" } } ] }
+  "envelope": { "itemId": "699a5395fa7245554ed33352ee3584864ad3a29574fec2543be445121d515273", "revision": 0, "keyEpoch": 1, "keyHash": "8de20f6a7cbb2c6b87efcb821f7207c986f1d0b8b57c8833b041abce594bae7d", "nonce": "cHFyc3R1dnd4eXp7", "tag": "X9Bp15YtWupyPVE652539g==", "ciphertext": "ElwEBKXFpioKIRJs...", "signature": "zsFWlnRF2EzpshfIH3vUUcHfwKS6Her2+L8rUjcRK9Eshh2SHh9Ox+tsWHd+zKZ35p5AMpvxJkuAGgOIMnJEug==", "deviceId": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2", "updatedAt": "2030-01-05T09:30:01Z" } } ] }
 ```
 
 Statuses: 200, 401, 429, 500, 503.
@@ -619,14 +662,14 @@ The revoked device keeps what it has already read, so the secrets it could read 
 
 A key epoch is signed by its maker, once for each receiver, over
 
-`strongbox-sync/2|epoch|<vaultId>|<epoch>|<madeBy>|<deviceId>|<hex SHA-256 of the age file>`
+`strongbox-sync/2|epoch|<vaultId>|<epoch>|<keyHash>|<madeBy>|<deviceId>|<hex SHA-256 of the age file>`
 
 where `deviceId` is the receiver.
 
 **Reading.** In each run, before it seals anything, a device reads `GET /v2/keys` and then `GET /v2/devices`, in this order, so that the maker of an epoch is known when the epoch is looked at. It brings its list of devices up to date and then goes through the entries by rising epoch. An epoch **counts** on a device when the device made it, got it with its approval, or finds all of this in an entry that it did not take before:
 
 - `madeBy` is on its list and not revoked now, and the signature is right with the signing key that the list holds for `madeBy`.
-- The file opens, `vaultId` and `baseKey` inside equal its own, and `keys` holds a key for this epoch.
+- The file opens, `vaultId` and `baseKey` inside equal its own, and `keys` holds a key for this epoch whose `keyHash` is the one of the entry.
 - `revoked` inside does not name `madeBy`. So an epoch that names every revoked ID was made by none of them, and no revoked device has its key from making it.
 
 An entry was taken before when the SHA-256 of the text its signature goes over is that of an entry this device took.
@@ -692,7 +735,7 @@ A record is a set, a removal or a **pick**, which decides a conflict. It is base
 - Without a record, "same content" for a rewound item compares the server with what the device holds. Where the device holds no value, that is a removal if it last saw a tombstone. If the device merely lost the item, the server's value is put back.
 - A content that is missing, in a vault or in an answer, is never taken for a removal. Only a tombstone removes.
 
-**Known contents.** A content is known when it stands among the revisions this device took or sent, in the server's history, in an open record or in the item's open conflict. Its value is known when its `valueBase` stands there. In the history that needs an envelope that opens, whether or not its maker is revoked since. When an item was rewound, the device first drops from its own list every revision whose envelope the server's history no longer holds.
+**Known contents.** A content is known when it stands among the revisions this device took or sent whose envelopes the server's history holds now, in the server's history, in an open record or in the item's open conflict. Its value is known when its `valueBase` stands there. In the history that needs an envelope that opens, whether or not its maker is revoked since. When an item was rewound, the device first drops from its own list every revision whose envelope the server's history no longer holds.
 
 **What goes along.** Before a record is dropped or a content is written over, each value in it is known apart from that record, or is kept in a conflict. Therefore:
 
@@ -714,7 +757,7 @@ A device closes a kept value when it equals the server's content, or when a pick
 
 Any valid token can store an envelope that no device can open, and it stays the current one after the token is revoked. A person decides what takes its place:
 
-- The device's list of conflicts shows the item as unreadable on the server when the envelope's epoch is one that the device holds, or one for which `GET /v2/keys` has no entry that counts. When there is such an entry, the device takes the key first and tries again.
+- The device's list of conflicts shows the item as unreadable on the server when the device holds the key that `keyEpoch` and `keyHash` name, or when `GET /v2/keys` has no entry with both that counts. When there is such an entry, the device takes the key first and tries again.
 - The list says that the server's value could not be read and may be newer than this device's, and gives the date of this device's value, its `lastRotated`. The device may merely lack the key. Devices that could open the newer value take a pick like any other newer value, without a question.
 - The same goes for a current envelope that opens but whose maker is revoked, when this device had not taken or sent the same envelope before. The list then says that a device that was cut off wrote it, and gives the date of this device's value. The envelope stays readable in the history, marked with its maker.
 - The first choice is this device's own side: the content of its newest open record, a removal included, else the value it holds, else a removal if it last saw a tombstone.
@@ -742,6 +785,7 @@ A device that leaves asks the server nothing. It keeps its vault, its open recor
 | Guarantee | Rule |
 |---|---|
 | A value cannot be passed off as another item, revision or vault | "Envelope", associated data |
+| An envelope has one content on every device | "Envelope", `keyHash` |
 | An older state of the server replaces nothing on a device that saw a newer one | "What a device sends", rewound |
 | A pick, whoever made it, closes no value that the history lacks | "Conflicts" |
 | A change that was not sent yet is not overwritten | "What a device sends", the table and known contents |
@@ -757,7 +801,7 @@ A device that leaves asks the server nothing. It keeps its vault, its open recor
 ## Limits
 
 - The server, or someone who controls it or the proxy, can still withhold news, show a brand-new device an old state, and refuse service.
-- They see item IDs, sizes, times, revision numbers, which device wrote what, device names, public keys and health reports. The size of a value stays visible.
+- They see item IDs, sizes, times, revision numbers, which key an envelope is sealed with, which device wrote what, device names, public keys and health reports. The size of a value stays visible.
 - The proxy sees device tokens and could use them until the devices are revoked. A token cannot open an envelope.
 - A stolen token by itself can do this until it is revoked:
   - Store envelopes that do not open and key epochs that count nowhere. Devices name them. A person's pick replaces such an envelope, and a later key epoch passes over such an epoch.
@@ -773,5 +817,6 @@ A device that leaves asks the server nothing. It keeps its vault, its open recor
 - Until the epoch and the rewriting that complete a revocation are stored and read, devices that have not heard of it seal with a key that the revoked device holds. It cannot fetch those envelopes with its own token.
 - A device that got no key for an epoch skips the items sealed with it until a device that holds the key makes a new epoch, or until it leaves and joins again. An epoch of its own does not help it.
 - A stolen token can fill the 1,000 places for revocations of IDs without a device record. They are free again when its device is revoked. Such a revocation has no right signature, so no device follows it.
-- The server holds at most 1,000 device records, and none of them is ever deleted. A stolen token can fill them. Then no device can join any more, and the way out is a new vault on a new database. With these and the 1,000 places above full, an epoch for ten active devices still fits into one request.
+- The server holds at most 1,000 device records, and none of them is ever deleted. A stolen token can fill them. Then no device can join any more, and the way out is a new vault on a new database.
+- A vault has at most ten active devices. An epoch goes to all of them in one request of at most 1 MB, and with these places and the 1,000 above full, and 100 vault keys, ten still fit. The server refuses a join beyond that with `too-many-devices`, and it is possible again when a device was revoked. A stolen token can take these places until the devices it added are revoked.
 - `CF-Connecting-IP` is believed as it comes, because only the proxy and programs on the same machine can reach the server. Such a program can get around the count of failed sign-ins.
