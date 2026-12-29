@@ -117,14 +117,17 @@ function Invoke-StrongboxTool {
     .DESCRIPTION
         A value goes in as InputBytes, on stdin. An argument that holds a part of it is refused, and
         ErrorText has every part of it, and every text of Environment, masked. Environment adds to
-        the variables of this process; a null value takes one away.
+        the variables of this process; a null value takes one away. With -InputIsEncrypted the
+        input is neither looked for nor masked: it holds no value to protect, and a large file
+        would take minutes.
     #>
     param(
         [Parameter(Mandatory)] [ValidateSet('age', 'age-keygen', 'ssh', 'rclone', 'systemd-creds')] [string] $Tool,
         [Parameter(Mandatory)] [AllowEmptyCollection()] [AllowEmptyString()] [string[]] $Arguments,
         # Untyped, because PowerShell's own conversion error would show the value.
         [AllowNull()] $InputBytes,
-        [hashtable] $Environment = @{}
+        [hashtable] $Environment = @{},
+        [switch] $InputIsEncrypted
     )
     $ErrorActionPreference = 'Stop'
     if ($null -ne $InputBytes -and $InputBytes -isnot [byte[]]) {
@@ -132,7 +135,8 @@ function Invoke-StrongboxTool {
     }
     $path = Find-StrongboxTool $Tool
 
-    $refused = Get-StrongboxInputPiece $InputBytes -LinesOnly
+    $secret = $InputIsEncrypted ? $null : $InputBytes
+    $refused = Get-StrongboxInputPiece $secret -LinesOnly
     for ($i = 0; $i -lt $Arguments.Count; $i++) {
         $which = "Argument $($i + 1) for $Tool"
         foreach ($piece in $refused) {
@@ -146,7 +150,7 @@ function Invoke-StrongboxTool {
     # ssh keeps the first value it sees for an option, so these win over later ones.
     $all = $Tool -eq 'ssh' ? @('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15') + $Arguments : $Arguments
     $start = New-StrongboxToolStart -Tool $Tool -Path $path -Arguments $all
-    $masked = Get-StrongboxInputPiece $InputBytes
+    $masked = Get-StrongboxInputPiece $secret
     foreach ($name in $Environment.get_Keys()) {
         if ($null -eq $Environment[$name]) { $null = $start.Environment.Remove($name); continue }
         $text = [string]$Environment[$name]
