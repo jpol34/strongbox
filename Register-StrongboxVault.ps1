@@ -15,7 +15,7 @@ $ErrorActionPreference = 'Stop'
 $strongbox = Import-Module (Join-Path $PSScriptRoot 'Strongbox' 'Strongbox.psd1') -PassThru -Scope Local -DisableNameChecking
 $storeIsNew = -not (& $strongbox { Test-StrongboxStoreExists })
 # Before the vault is registered, so that no half-made one is left when the password cannot be kept.
-$password = if ($storeIsNew) { & $strongbox { Get-StrongboxNewVaultPassword } }
+$password = if ($storeIsNew -and -not $IsWindows) { & $strongbox { Assert-StrongboxNoStore; Get-StrongboxNewVaultPassword } }
 
 $vaultName = 'Strongbox'
 $existing = Get-SecretVault -Name $vaultName -ErrorAction SilentlyContinue
@@ -28,11 +28,10 @@ if ($existing) {
 
 if (-not $storeIsNew) {
     Write-Host 'The secret store exists already and keeps its settings.'
-} elseif ($password) {
-    Set-SecretStoreConfiguration -Authentication Password -Password $password -PasswordTimeout -1 -Interaction None -Confirm:$false -ErrorAction Stop | Out-Null
-    Write-Host 'The secret store has a password, sealed for this user on this device.'
+} elseif (-not $IsWindows) {
+    & $strongbox { param($Password) New-StrongboxLinuxStore -Password $Password } $password
+    Write-Host ($password ? 'The secret store has a password, sealed for this user on this device.' : 'This device cannot seal a password, so the secret store has none.')
 } else {
-    if (-not $IsWindows) { Write-Host 'This device cannot seal a password, so the secret store has none.' }
     try {
         Set-SecretStoreConfiguration -Authentication None -Interaction None -Confirm:$false -ErrorAction Stop | Out-Null
     } catch {

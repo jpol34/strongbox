@@ -26,14 +26,44 @@ function Open-StrongboxVault {
     if (Test-StrongboxStoreOpen) { return }
 
     $password = Read-StrongboxVaultPassword
-    try {
-        Unlock-StrongboxStore -Password $password
-    } catch {
-        $problem = $_
-        $copy = try { Read-StrongboxStoreCopy } catch { $null }
-        if ($copy -and (Test-StrongboxPasswordProven -Copy $copy -Password $password)) { throw $problem }
-        throw (New-StrongboxLockedError 'The password this device keeps was refused, or the files of the store are damaged or gone.')
+    $clock = [System.Diagnostics.Stopwatch]::StartNew()
+    for ($try = 1; ; $try++) {
+        $script:StrongboxOpenedStamp = $null
+        # Taken first: a file that changes from here on is opened again by the next call.
+        $stamp = Get-StrongboxStoreStamp
+        try {
+            Unlock-StrongboxStore -Password $password
+            $script:StrongboxOpenedStamp = $stamp
+            return
+        } catch {
+            $problem = $_
+        }
+        # On a slow device one try can take all the time.
+        if ($try -ge 3 -and $clock.Elapsed -ge $script:StrongboxOpenWait) { break }
+        # SecretStore writes in place, so another process can be in the middle of a save.
+        Start-Sleep -Milliseconds 100
     }
+    $copy = try { Read-StrongboxStoreCopy } catch { $null }
+    if ($copy -and (Test-StrongboxPasswordProven -Copy $copy -Password $password)) { throw $problem }
+    throw (New-StrongboxLockedError 'The password this device keeps was refused, or the files of the store are damaged or gone.')
+}
+
+$script:StrongboxOpenWait = [timespan]::FromSeconds(2)
+$script:StrongboxOpenedStamp = $null
+
+function Get-StrongboxStoreStamp {
+    # The store file starts with a hash over all the rest, so its first bytes change with every change.
+    # Returns nothing when the file is gone or cannot be opened now.
+    try {
+        $stream = [System.IO.FileStream]::new((Join-Path (Get-StrongboxStoreFolder) 'storefile'), 'Open', 'Read', 'ReadWrite, Delete')
+        try {
+            $start = [byte[]]::new(36)
+            $count = $stream.Read($start, 0, 36)
+            [Convert]::ToHexString($start, 0, $count)
+        } finally {
+            $stream.Dispose()
+        }
+    } catch [System.IO.IOException], [System.UnauthorizedAccessException] { }
 }
 
 function New-StrongboxLockedError([string] $Why) {
@@ -83,6 +113,39 @@ function Test-StrongboxStoreExists {
     [System.IO.File]::Exists((Join-Path $folder $script:StrongboxStoreCopyName))
 }
 
+function New-StrongboxLinuxStore {
+    <#
+    .SYNOPSIS
+        Makes the store of a device that has none, with the password or without one, and never prompts.
+    .DESCRIPTION
+        Set-SecretStoreConfiguration asks a person for a password when there are no settings yet.
+        Reset-SecretStore does not, but it deletes a store file. It stands here only, behind a check
+        that throws, and the vault lock keeps every other Strongbox process from making a store
+        between the check and the reset.
+    #>
+    param([securestring] $Password)
+    $ErrorActionPreference = 'Stop'
+    Invoke-StrongboxLocked -Do {
+        $settings = $Password ? @{ Authentication = 'Password'; Password = $Password; PasswordTimeout = -1 } : @{ Authentication = 'None' }
+        Assert-StrongboxNoStore
+        Reset-SecretStore @settings -Interaction None -Force -Confirm:$false -WarningAction SilentlyContinue -ErrorAction Stop | Out-Null
+    }
+}
+
+function Assert-StrongboxNoStore {
+    # Throws for anything a store or its owner may have left. Only settings may be there.
+    $ErrorActionPreference = 'Stop'
+    $folder = Get-StrongboxStoreFolder
+    $left = @(if ([System.IO.Directory]::Exists($folder)) {
+            [System.IO.Directory]::GetFileSystemEntries($folder) | Where-Object { [System.IO.Path]::GetFileName($_) -ne 'storeconfig' }
+        })
+    $manifest = Get-StrongboxManifestPath
+    if ([System.IO.File]::Exists($manifest)) { $left += $manifest }
+    if ((Test-StrongboxStoreExists) -or $left) {
+        throw "No new secret store was made, because this device seems to have had one: $(Join-StrongboxName $left). Bring that store back, or move these files away."
+    }
+}
+
 function Test-StrongboxStoreNeedsPassword {
     # Opens and makes nothing. When it cannot tell, the answer is yes, which starts no repair.
     $ErrorActionPreference = 'Stop'
@@ -100,8 +163,15 @@ function Test-StrongboxStoreNeedsPassword {
 }
 
 function Test-StrongboxStoreOpen {
-    # Whether this process has the store open for good. A password with a time limit can run out during
-    # a call, so such a store is opened anew. GetInstance without a cmdlet never prompts.
+    # Whether this process holds what the store file holds now. SecretStore keeps what it read, and only
+    # a new unlock makes it read the file again at once.
+    $stamp = Get-StrongboxStoreStamp
+    $stamp -and $stamp -ceq $script:StrongboxOpenedStamp -and (Test-StrongboxStoreUnlocked)
+}
+
+function Test-StrongboxStoreUnlocked {
+    # A password with a time limit can run out during a call, so it does not count. GetInstance without
+    # a cmdlet never prompts.
     if (-not [System.IO.File]::Exists((Join-Path (Get-StrongboxStoreFolder) 'storeconfig'))) { return $false }
     try { [Microsoft.PowerShell.SecretStore.LocalSecretStore]::GetInstance().Configuration.PasswordTimeout -lt 0 } catch { $false }
 }
