@@ -286,7 +286,7 @@ Describe 'A backup file' {
             $watch.Plain | Should -Contain 'planted' -Because "the watcher has to see a plain file $($watch.Fault)"
             [System.IO.File]::Delete((Join-Path $temp 'planted'))
             $looks = $watch.Looks
-            while ($watch.Looks -lt $looks + 2) { Start-Sleep -Milliseconds 5 }
+            while ($watch.Looks -lt $looks + 2 -and -not $watch.Fault) { Start-Sleep -Milliseconds 5 }
             $watch.Plain = @()
 
             foreach ($name in $savedTemp.Keys) { [Environment]::SetEnvironmentVariable($name, $temp.FullName) }
