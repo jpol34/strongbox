@@ -489,7 +489,7 @@ exit `$code
         It 'puts a word together again that PowerShell cut, as typed <Case>' -ForEach @(
             @{ Case = 'in a call'; Code = "strongbox run stub args {0}" }
             @{ Case = 'after a --'; Code = "strongbox run -- stub args {0}" }
-            @{ Case = 'for a function that passes its words on'; Code = "function outer { strongbox run -- stub args @args }`nouter {0}" }
+            @{ Case = 'through a second such function'; Code = "function outer { strongbox @args }`nouter run -- stub args {0}" }
         ) {
             $typed = "-a.b:c -p:A=B '-q:' z -v: w 'a'b -a[b] -Dfoo=1.2 -n:007 -C . -x`"y z`""
             $result = Invoke-Session "function strongbox { & '$cli' @args }`n$($Code.Replace('{0}', $typed))`nexit `$LASTEXITCODE"
@@ -498,18 +498,93 @@ exit `$code
         }
 
         It 'passes the words of a list on as they are' {
-            $result = Invoke-Session "`$words = '-a:', 'b', '-a', '.b', '-a.b:c'`n& '$cli' run -- stub args @words"
-            $result.Out | Should -BeExactly "<-a:>`n<b>`n<-a>`n<.b>`n<-a.b:c>`n"
+            $result = Invoke-Session "`$words = '-C', '.', '-I', '../x', '-a.b:c'`n& '$cli' run -- stub args @words"
+            $result.Out | Should -BeExactly "<-C>`n<.>`n<-I>`n<../x>`n<-a.b:c>`n"
         }
 
-        It 'refuses a word that may have been cut where the call does not show it: <_>' -ForEach '-a.b:c', '-p:zq7', '-Dzq7=1.2' {
-            $result = Invoke-Session "function outer { param(`$First) & '$cli' run -- stub args @args }`nouter 1 $_"
+        It 'refuses a word that may have been cut: <Code>' -ForEach @(
+            @{ Code = 'function build { param($Config) strongbox run -- stub args @args }; build release -Dzq7=1.2 @extra' }
+            @{ Code = 'function outer { param($First) strongbox run -- stub args @args }; outer 1 -a.b @extra' }
+            @{ Code = 'function outer { param($Dir) strongbox run -- stub args @args }; outer -Dir d -a.b @extra' }
+            @{ Code = 'function outer { $f, $args = $args; strongbox run -- stub args @args }; outer p -a.b @extra' }
+            @{ Code = 'function outer { param($First) strongbox run -- stub args @args }; outer 1 -p:zq7' }
+            @{ Code = 'function outer { param($First) strongbox run -- stub args @args }; outer 1 -I./zq7' }
+            @{ Code = 'function outer { $copy = $args; strongbox run -- stub args @copy }; outer -I./zq7' }
+            @{ Code = 'function outer { param([Parameter(ValueFromRemainingArguments)] $w) strongbox run -- stub args @w }; outer x -a.b' }
+            @{ Code = 'strongbox run -- stub args -I./zq7 @extra' }
+            @{ Code = 'strongbox run -- stub args -a{b}' }
+            @{ Code = '$words = "-a", ".zq7"; strongbox run -- stub args @words' }
+        ) {
+            $result = Invoke-Session "function strongbox { & '$cli' @args }`n`$extra = '--verbose', 'file'`n$Code"
             $result.ExitCode | Should -Be 1
             $result.Out | Should -BeExactly ''
             $said = $result.Err -replace '\e\[[\d;]*m' -replace '[\s|]+', ' '
             $said | Should -Match 'PowerShell may have cut a word in two'
             $said | Should -Not -Match 'zq7'
             Assert-NeverBegan
+        }
+
+        It 'gives the program exactly the typed words or starts nothing, for generated calls' {
+            # In this copy the module only shows what the program would get, so that one session can make every call.
+            $fake = New-Folder
+            Copy-Item -LiteralPath (Join-Path $copy 'bin') -Destination $fake -Recurse
+            $null = New-Item -ItemType Directory -Path (Join-Path $fake 'Strongbox')
+            Set-Content -LiteralPath (Join-Path $fake 'Strongbox' 'Strongbox.psd1') -Value "@{ RootModule = 'Strongbox.psm1'; ModuleVersion = '1.0.0'; FunctionsToExport = '*' }"
+            Set-Content -LiteralPath (Join-Path $fake 'Strongbox' 'Strongbox.psm1') -Value 'function Invoke-StrongboxRun { param($Env, $Command) $global:got = $Command; 0 }'
+
+            $random = [Random]::new(20261229)
+            $pick = { param($From) $From[$random.Next($From.Count)] }
+            # Each as it is typed, and as it should arrive.
+            $plain = @(@('file', 'file'), @("'a b'", 'a b'), @('-c', '-c'), @('--k:v', '--k:v'), @('--a.b', '--a.b'), @('007', '007'), @('1.50', '1.50'), @("'-q.r'", '-q.r'), @('$var', 'value'), @('"x$var"', 'xvalue'), @('.', '.'), @('../up', '../up'))
+            $cut = @(@('-a.b', '-a.b'), @('-p:A=B', '-p:A=B'), @('-D=1.2', '-D=1.2'), @('-I./x', '-I./x'), @('-a[0]', '-a[0]'), @("'a'b", 'ab'), @('-p:$var', '-p:value'), @('-n:007', '-n:007'))
+            $shapes = @(
+                @{ Head = 'strongbox run -- x'; Before = '' }
+                @{ Head = 'strongbox run x'; Before = '' }
+                @{ Head = '& $cli run x'; Before = '' }
+                @{ Head = 'handOn run -- x'; Before = 'function handOn { strongbox @args }' }
+                @{ Head = 'outer'; Before = 'function outer { strongbox run -- x @args }' }
+                @{ Head = 'outer first'; Before = 'function outer { param($One) strongbox run -- x @args }' }
+                @{ Head = 'outer -One first'; Before = 'function outer { param($One) strongbox run -- x @args }' }
+                @{ Head = 'outer first'; Before = 'function outer { $args = @($args | Select-Object -Skip 1); strongbox run -- x @args }' }
+                @{ Head = 'outer first run x'; Before = 'function outer { $args = @($args | Select-Object -Skip 1); strongbox @args }' }
+                @{ Head = 'outer'; Before = 'function outer { $copy = $args; strongbox run -- x @copy }' }
+                @{ Head = 'outer'; Before = 'function outer { param([Parameter(ValueFromRemainingArguments)] $Zzz) strongbox run -- x @Zzz }' }
+            )
+            $cases = foreach ($i in 1..900) {
+                $shape = & $pick $shapes
+                $typed = [Collections.Generic.List[string]]::new()
+                $wanted = [Collections.Generic.List[string]]::new()
+                $wanted.Add('x')
+                $hasCut = $false
+                foreach ($j in 0..$random.Next(5)) {
+                    switch ($random.Next(8)) {
+                        { $_ -lt 5 } { $word = & $pick $plain; $typed.Add($word[0]); $wanted.Add($word[1]); break }
+                        { $_ -lt 7 } { $word = & $pick $cut; $typed.Add($word[0]); $wanted.Add($word[1]); $hasCut = $true; break }
+                        default { $typed.Add('@extra'); $wanted.Add('--verbose'); $wanted.Add('more') }
+                    }
+                }
+                [pscustomobject]@{ Code = "$($shape.Before)`n$($shape.Head) $($typed -join ' ')"; Wanted = $wanted -join '|'; HasCut = $hasCut }
+            }
+            $list = Join-Path $fake 'cases.json'
+            [IO.File]::WriteAllText($list, (ConvertTo-Json @($cases)))
+            $result = Invoke-Session @"
+`$cli = '$(Join-Path $fake 'bin' 'strongbox.ps1')'
+function strongbox { & `$cli @args }
+`$var = 'value'
+`$extra = '--verbose', 'more'
+`$counts = @{ whole = 0; joined = 0; refused = 0 }
+foreach (`$case in Get-Content -LiteralPath '$list' -Raw | ConvertFrom-Json) {
+    `$global:got = `$null
+    `$failure = `$null
+    try { & ([scriptblock]::Create(`$case.Code)) } catch { `$failure = "`$_" }
+    if (`$null -ne `$global:got) {
+        if ((`$global:got -join '|') -cne `$case.Wanted) { "WRONG `$(`$case.Code) GOT `$(`$global:got -join '|')" }
+        `$counts[(`$case.HasCut ? 'joined' : 'whole')]++
+    } elseif (`$failure -match 'may have cut a word in two') { `$counts.refused++ } elseif (`$failure -notmatch 'parameter name .* is ambiguous') { "FAILED `$(`$case.Code): `$failure" }
+}
+"whole=`$(`$counts.whole -gt 100) joined=`$(`$counts.joined -gt 50) refused=`$(`$counts.refused -gt 50)"
+"@
+            $result.Out.Trim() | Should -BeExactly 'whole=True joined=True refused=True'
         }
 
         It 'sets the exit code in the session of its caller, which goes on' {
