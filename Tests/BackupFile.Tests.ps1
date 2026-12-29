@@ -785,7 +785,7 @@ esac
         { Invoke-Tool $Tool @() } | Should -Throw "$Tool was not found*$($IsWindows ? $Windows : $Linux)*"
     }
 
-    It 'starts no program outside the four' {
+    It 'starts no program outside its list' {
         { Invoke-Tool cmd @('/c', 'exit') } | Should -Throw '*age,age-keygen,ssh,rclone*'
     }
 }

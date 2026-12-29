@@ -55,7 +55,7 @@ function Find-StrongboxTool {
             default { 'run: winget install FiloSottile.age' }
         }
     } else {
-        $package = @{ ssh = 'openssh-client'; rclone = 'rclone' }[$Tool] ?? 'age'
+        $package = @{ ssh = 'openssh-client'; rclone = 'rclone'; 'systemd-creds' = 'systemd' }[$Tool] ?? 'age'
         "add the package $package"
     }
     throw "$Tool was not found on the PATH. To install it, $install"
@@ -120,7 +120,7 @@ function Invoke-StrongboxTool {
         the variables of this process; a null value takes one away.
     #>
     param(
-        [Parameter(Mandatory)] [ValidateSet('age', 'age-keygen', 'ssh', 'rclone')] [string] $Tool,
+        [Parameter(Mandatory)] [ValidateSet('age', 'age-keygen', 'ssh', 'rclone', 'systemd-creds')] [string] $Tool,
         [Parameter(Mandatory)] [AllowEmptyCollection()] [AllowEmptyString()] [string[]] $Arguments,
         # Untyped, because PowerShell's own conversion error would show the value.
         [AllowNull()] $InputBytes,
