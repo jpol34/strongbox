@@ -70,27 +70,57 @@ echo "$*" >>"$WORK/systemctl.log"
 [ "$1" = --user ] || exit 1
 state=$HOME/systemd
 command=$2 unit=${!#}
+# The file of an instance is that of its template.
+link() { echo "$HOME/.config/systemd/user/$(sed 's/@.*\./@./' <<<"$1")"; }
+known() { [ -e "$(link "$unit")" ] || [ -e "$state/fragment-$unit" ]; }
+no_template() {
+    [[ $unit != *@.* ]] || { echo "Unit name $unit is neither a valid invocation ID nor unit name." >&2; exit 1; }
+}
 start() {
+    no_template
+    known || { echo "Unit $unit not found." >&2; exit 5; }
     [ "${FAKE_SYSTEMCTL:-}" != no-start ] || exit 1
-    grep -q '^Type=oneshot' "$HOME/.config/systemd/user/$unit" || : >"$state/active-$unit"
+    grep -q '^Type=oneshot' "$(link "$unit")" || : >"$state/active-$unit"
 }
 case "$command" in
     show)
+        no_template
         case "$*" in
             *FragmentPath*)
                 if [ -e "$state/fragment-$unit" ]; then cat "$state/fragment-$unit"
-                elif [ -e "$HOME/.config/systemd/user/$unit" ]; then echo "$HOME/.config/systemd/user/$unit"
+                elif known; then link "$unit"
                 else echo; fi
                 ;;
             *NeedDaemonReload*) if [ -e "$state/changed-$unit" ]; then echo yes; else echo no; fi ;;
+            *'--timestamp=us+utc -p ExecMainStartTimestamp'*)
+                if [[ $unit == *.service && -e $state/active-$unit ]]; then
+                    date -u -r "$state/active-$unit" '+%a %Y-%m-%d %H:%M:%S.%6N UTC'
+                else echo; fi
+                ;;
             *) exit 1 ;;
         esac
         ;;
-    is-enabled) if [ -e "$state/enabled-$unit" ]; then echo enabled; else echo linked; exit 1; fi ;;
-    is-active) if [ -e "$state/active-$unit" ]; then echo active; else echo inactive; exit 3; fi ;;
+    list-units)
+        for file in "$state"/active-*; do
+            file=${file##*/active-}
+            # shellcheck disable=SC2053
+            [[ $file != $unit ]] || echo "$file loaded active running Made up"
+        done
+        ;;
+    is-enabled)
+        if [ -e "$state/enabled-$unit" ]; then echo enabled
+        elif known; then echo linked; exit 1
+        else echo not-found; exit 4; fi
+        ;;
+    is-active)
+        no_template
+        if [ -e "$state/active-$unit" ]; then echo active
+        elif known; then echo inactive; exit 3
+        else echo inactive; exit 4; fi
+        ;;
     daemon-reload) rm -f "$state"/changed-* ;;
-    enable) : >"$state/enabled-$unit"; [[ $* != *--now* ]] || start ;;
-    start) start ;;
+    enable) known || exit 1; : >"$state/enabled-$unit"; [[ $* != *--now* ]] || start ;;
+    start | restart) start ;;
     *) exit 1 ;;
 esac
 STUB
@@ -151,9 +181,11 @@ exits() { [ "$code" -eq "$1" ]; }
 says() { grep -qF -- "$1" "$work/err"; }
 prints() { grep -qF -- "$1" "$work/out"; }
 called() { grep -qF -- "$2" "$work/$1.log"; }
+due() { prints "restart due: $1 " && not prints 'nothing to change'; }
+settled() { [ "$(cat "$work/out")" = "$1: nothing to change" ]; }
 tree() { find "$HOME" "$checkout" -printf '%p %y %m %T@ %l\n' | sort; }
 same_tree() { [ "$(tree)" = "$before" ]; }
-only_asked() { not grep -qvE '^--user (show|is-enabled|is-active) ' "$work/systemctl.log"; }
+only_asked() { not grep -qvE '^--user (show|is-enabled|is-active|list-units) ' "$work/systemctl.log"; }
 built_nothing() { [ -z "$(grep ' build ' "$work/nix.log" | grep -v -- '--dry-run')" ]; }
 has_version() { grep -qxF "$2" "$state/$1/current/share/strongbox-lapis/versions"; }
 links_to() { [ "$(readlink "$links/$1")" = "$repo/$2/units/$1" ]; }
@@ -199,6 +231,7 @@ check "shared: the timer is linked" links_to made-up-health.timer shared
 check "shared: systemd reads them again" called systemctl 'daemon-reload'
 check "shared: the timer is enabled" enabled made-up-health.timer
 check "shared: the timer runs" active made-up-health.timer
+check "shared: a first install replaces no link by force" not called systemctl --force
 check "shared: a unit without [Install] is not enabled" not enabled made-up-health.service
 check "shared: SecretManagement" [ -e "$modules/Microsoft.PowerShell.SecretManagement/1.1.2" ]
 check "shared: SecretStore" [ -e "$modules/Microsoft.PowerShell.SecretStore/1.0.6" ]
@@ -239,9 +272,50 @@ lock "$state/vaultwarden/flake.lock" 1.11.0
 install vaultwarden
 check "a newer device lock wins" has_version vaultwarden 'vaultwarden 1.11.0'
 check "a running service is not restarted behind its data" not called systemctl restart
-check "and the message names it" prints 'made-up-server.service still runs the older programs'
+check "and the message names it" due made-up-server.service
+forget
+before=$(tree)
 install vaultwarden
 check "a second install keeps the newer version" has_version vaultwarden 'vaultwarden 1.11.0'
+check "the service is named until it is restarted" due made-up-server.service
+check "and nothing changes" same_tree
+check "and systemctl is only asked" only_asked
+systemctl --user restart made-up-server.service
+install vaultwarden
+check "after a restart nothing is due" settled vaultwarden
+
+touch "$repo/vaultwarden/units/made-up-server.service"
+: >"$HOME/systemd/changed-made-up-server.service"
+install vaultwarden
+check "a changed unit file names its service" due made-up-server.service
+install vaultwarden
+check "again on the next run" due made-up-server.service
+systemctl --user restart made-up-server.service
+
+systemctl --user start made-up-copy@one.service
+install vaultwarden
+check "a running instance of a template is not due" settled vaultwarden
+touch "$repo/vaultwarden/units/made-up-copy@.service"
+: >"$HOME/systemd/changed-made-up-copy@one.service"
+forget
+install vaultwarden
+check "a changed template is read again" called systemctl daemon-reload
+check "a changed template names its running instance" due made-up-copy@one.service
+systemctl --user restart made-up-copy@one.service
+
+sed -i 's/age 1.4.0/age 1.5.0/' "$repo/flake.lock"
+install --dry-run shared
+check "a dry run names what a new shared set leaves behind" due made-up-server.service
+install shared
+check "a new shared set names a service of another lane" due made-up-server.service
+install shared
+check "again on the next run" due made-up-server.service
+install vaultwarden
+check "and so does the service's own lane" due made-up-server.service
+systemctl --user restart made-up-server.service
+systemctl --user restart made-up-copy@one.service
+install shared
+check "after the restarts nothing is due" settled shared
 lock "$state/vaultwarden/flake.lock" 1.9.0
 forget
 before=$(tree)

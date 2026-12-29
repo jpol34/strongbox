@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # install.sh [--dry-run] <shared|strongbox|vaultwarden|tunnel>
 # Builds the lane's programs and links and starts its units, for this user only. `shared` goes
-# first. --dry-run says what would change; Nix then only looks things up in its own store.
+# first. --dry-run says what would change; Nix may still download package descriptions into its
+# own store and cache. A service that needs a restart is named and never restarted.
 #
 # <lane>/settings names the lines that config.env must have, one per line.
 set -uo pipefail
@@ -78,6 +79,13 @@ shopt -s nullglob
 units=("$here/$lane/units/"*)
 shopt -u nullglob
 ask() { systemctl --user "$@" 2>/dev/null; }
+# The units that systemd answers for: a template itself has no state, only its instances do.
+instances() {
+    case "$1" in
+        *@.*) ask list-units --plain --no-legend --full --state=active,reloading "${1/@./@*.}" | awk '{ print $1 }' ;;
+        *) echo "$1" ;;
+    esac
+}
 for unit in ${units[@]+"${units[@]}"}; do
     name=${unit##*/}
     link=$links/$name
@@ -86,7 +94,7 @@ for unit in ${units[@]+"${units[@]}"}; do
         [[ -L $link && $(readlink "$link") == */deploy/lapis/$lane/units/$name ]] ||
             fail "$link is not from this repo. Nothing was changed"
     fi
-    loaded=$(ask show -p FragmentPath --value "$name") ||
+    loaded=$(ask show -p FragmentPath --value "${name/@./@x.}") ||
         fail 'systemctl --user does not answer. Nothing was changed'
     [[ -z $loaded || $loaded == "$link" || $loaded == */deploy/lapis/$lane/units/$name ]] ||
         fail "this device has another $name, $loaded. Nothing was changed"
@@ -171,42 +179,42 @@ fi
 
 # The units.
 
-moved=()
+new=() replaced=()
 reload=''
 for unit in ${units[@]+"${units[@]}"}; do
     name=${unit##*/}
     if [ "$(readlink "$links/$name")" != "$unit" ]; then
-        moved+=("$name")
+        new+=("$name")
+        [ ! -L "$links/$name" ] || replaced+=("$name")
         reload=1
         change "link $links/$name to $unit" || continue
         mkdir -p "$links" && ln -sfn "$unit" "$links/$name" || fail "cannot link $links/$name"
-    elif [ "$(ask show -p NeedDaemonReload --value "$name")" = yes ]; then
-        reload=1
+        continue
     fi
+    for instance in $(instances "$name"); do
+        [ "$(ask show -p NeedDaemonReload --value "$instance")" != yes ] || reload=1
+    done
 done
 if [ -n "$reload" ] && change 'let systemd read the units again'; then
     systemctl --user daemon-reload || fail 'systemd did not read the units again'
 fi
 
 failed=()
+in_list() { [[ " ${*:2} " == *" $1 "* ]]; }
 for unit in ${units[@]+"${units[@]}"}; do
     name=${unit##*/}
     # Others are started by the units that name them. A template has no instance to start.
     [[ $name != *@.* ]] && grep -qs '^\[Install\]' "$unit" || continue
-    is_moved=''
-    [[ " ${moved[*]-} " != *" $name "* ]] || is_moved=1
-    if [ -n "$is_moved" ] || [ "$(ask is-enabled "$name")" != enabled ]; then
+    if in_list "$name" ${new[@]+"${new[@]}"} || [ "$(ask is-enabled "$name")" != enabled ]; then
         change "enable and start $name" || continue
-        # --force only replaces the links of this same unit to the place it had before.
-        systemctl --user enable ${is_moved:+--force} --now "$name" || failed+=("$name")
+        # Without --force, systemd refuses to replace what it linked for another checkout.
+        force=''
+        ! in_list "$name" ${replaced[@]+"${replaced[@]}"} || force=--force
+        systemctl --user enable $force --now "$name" || failed+=("$name")
         continue
     fi
     case $(ask is-active "$name") in
-        active | activating | reloading)
-            if [ -n "$new_set" ] && [[ $name == *.service ]]; then
-                echo "$name still runs the older programs until it is restarted"
-            fi
-            ;;
+        active | activating | reloading) ;;
         *)
             # A oneshot that has ended is not active.
             grep -q '^Type=oneshot' "$unit" && [ "$(ask is-active "$name")" != failed ] && continue
@@ -215,6 +223,32 @@ for unit in ${units[@]+"${units[@]}"}; do
             ;;
     esac
 done
+# The services that started before their programs or their unit file came. Start scripts take
+# programs from their own lane and from shared, so a run for shared looks at every lane.
+micros() { stat -c %.6Y "$@" 2>/dev/null | tr -d . ; }
+due=''
+service_files=("$here/$lane/units/"*.service)
+[ "$lane" != shared ] || service_files=("$here"/*/units/*.service)
+for unit in "${service_files[@]}"; do
+    [ -e "$unit" ] || continue
+    name=${unit##*/}
+    of_lane=${unit%/units/*}
+    of_lane=${of_lane##*/}
+    [ "$(readlink "$links/$name")" = "$unit" ] || in_list "$name" ${replaced[@]+"${replaced[@]}"} || continue
+    newest=$(micros "$unit" "$links/$name" "$root/shared/current" "$root/$of_lane/current" | sort -n | tail -n 1)
+    for instance in $(instances "$name"); do
+        case $(ask is-active "$instance") in active | reloading) ;; *) continue ;; esac
+        started=$(ask show --timestamp=us+utc -p ExecMainStartTimestamp --value "$instance")
+        [ -n "$started" ] && started=$(date -d "$started" +%s%6N) || continue
+        # In a dry run the new set and the new links have no time yet.
+        if [ "$started" -lt "$newest" ] ||
+            { [ -n "$dry" ] && { [ -n "$new_set" ] || in_list "$name" ${replaced[@]+"${replaced[@]}"}; }; }; then
+            due=1
+            echo "restart due: $instance runs older programs or an older unit file until it is restarted"
+        fi
+    done
+done
+
 [ ${#failed[@]} -eq 0 ] || fail "not started: ${failed[*]}. See journalctl --user -u <name>"
 
-[ "$changes" -gt 0 ] || echo "$lane: nothing to change"
+[ "$changes" -gt 0 ] || [ -n "$due" ] || echo "$lane: nothing to change"

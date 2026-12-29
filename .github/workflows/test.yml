@@ -242,6 +242,98 @@ jobs:
           PS
           LD_LIBRARY_PATH=$SETS/strongbox/current/lib "$SETS/strongbox/current/bin/pwsh" -NoProfile -File "$RUNNER_TEMP/sqlite.ps1"
 
+      - name: Install made-up units with the real systemd
+        run: |
+          fail() { echo "NOT OK: $1"; exit 1; }
+          install() { echo "\$ install.sh $*"; bash "$copy/install.sh" "$@" 2>&1 | tee "$RUNNER_TEMP/out"; }
+          says() { grep -qF -- "$1" "$RUNNER_TEMP/out" || fail "it does not say: $1"; }
+          settled() { [ "$(cat "$RUNNER_TEMP/out")" = "$1: nothing to change" ] || fail "$1 is not settled"; }
+          main_pid() { systemctl --user show -p MainPID --value made-up.service; }
+
+          sudo loginctl enable-linger "$USER"
+          XDG_RUNTIME_DIR=/run/user/$(id -u)
+          export XDG_RUNTIME_DIR
+          for _ in $(seq 30); do
+            systemctl --user show-environment >/dev/null 2>&1 && break
+            sleep 1
+          done
+          systemctl --user show-environment >/dev/null
+
+          # The user manager knows only the real home folder. The units live in a copy alone.
+          copy=$RUNNER_TEMP/copy/deploy/lapis
+          mkdir -p "$RUNNER_TEMP/copy/deploy" "$HOME/.config/strongbox-lapis"
+          cp -r deploy/lapis "$copy"
+          rm -rf "$copy"/*/units
+          touch "$HOME/.config/strongbox-lapis/config.env"
+          units=$copy/tunnel/units
+          mkdir -p "$units"
+          service=$'[Service]\nExecStart=/usr/bin/sleep infinity\n[Install]\nWantedBy=default.target'
+          echo "$service" >"$units/made-up.service"
+          echo "$service" >"$units/made-up-copy@.service"
+          printf '[Service]\nType=oneshot\nExecStart=/usr/bin/true\n' >"$units/made-up-tick.service"
+          printf '[Timer]\nOnCalendar=daily\n[Install]\nWantedBy=timers.target\n' >"$units/made-up-tick.timer"
+
+          install shared
+          install --dry-run tunnel
+          says 'would enable and start made-up.service'
+          [ ! -e "$HOME/.config/systemd/user/made-up.service" ] || fail 'a dry run links'
+          install tunnel
+          for unit in made-up.service made-up-tick.timer; do
+            systemctl --user is-enabled "$unit"
+            systemctl --user is-active "$unit"
+          done
+          systemctl --user start made-up-tick.service made-up-copy@one.service
+          install tunnel
+          settled tunnel
+
+          pid=$(main_pid)
+          for unit in made-up.service made-up-copy@.service; do
+            sed -i 's/infinity/1000000/' "$units/$unit"
+          done
+          install tunnel
+          says 'let systemd read the units again'
+          for run in first second; do
+            says 'restart due: made-up.service '
+            says 'restart due: made-up-copy@one.service '
+            [ "$(main_pid)" = "$pid" ] || fail 'the service was restarted'
+            [ "$run" = second ] || install tunnel
+          done
+          ! grep -F 'nothing to change' "$RUNNER_TEMP/out" || fail 'a restart is due'
+          systemctl --user restart made-up.service made-up-copy@one.service
+          install tunnel
+          settled tunnel
+
+          # As after a new set of shared, which the tunnel takes its program from.
+          touch -h "$HOME/.local/state/strongbox-lapis/shared/current"
+          install shared
+          says 'restart due: made-up.service '
+          systemctl --user restart made-up.service made-up-copy@one.service
+          install shared
+          settled shared
+
+          # Another checkout of the repo takes over the links.
+          mv "$RUNNER_TEMP/copy" "$RUNNER_TEMP/moved"
+          copy=$RUNNER_TEMP/moved/deploy/lapis
+          units=$copy/tunnel/units
+          install tunnel
+          says 'enable and start made-up.service'
+          says 'restart due: made-up.service '
+          systemctl --user restart made-up.service made-up-copy@one.service
+          install tunnel
+          settled tunnel
+
+          foreign=$HOME/.local/share/systemd/user
+          mkdir -p "$foreign"
+          for name in made-up-foreign.service made-up-foreign@.service; do
+            echo "$service" >"$foreign/$name"
+            systemctl --user daemon-reload
+            echo "$service" >"$units/$name"
+            if install tunnel; then fail "$name of somebody else is accepted"; fi
+            says "this device has another $name"
+            [ ! -e "$HOME/.config/systemd/user/$name" ] || fail "$name is linked"
+            rm "$units/$name"
+          done
+
       - name: Compare with the committed lock
         if: ${{ !cancelled() }}
         run: |
