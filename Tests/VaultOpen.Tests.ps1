@@ -478,13 +478,14 @@ Describe 'A real store on Linux' {
             $tell = 'try { & (Get-Module Strongbox) { DO } 3>$null | Out-Null; "went through" } catch { "$($_.FullyQualifiedErrorId)|$_" }'
             $readSelfTest = 'Get-StrongboxSecret -Name tools.StrongboxSelfTest'
 
-            # Seals with nothing but the name, for a runner where systemd-creds --user does not work.
+            # Seals with nothing but the name, for a runner where systemd-creds --user does not work. The name is
+            # coded, because Invoke-StrongboxTool refuses an argument that stands in the input.
             [System.IO.File]::WriteAllText("$stubs/systemd-creds", @'
 #!/bin/sh
 case "$1" in
   --help) echo '     --user   made up' ;;
-  encrypt) printf '%s\n' "${3#--name=}"; base64 ;;
-  decrypt) read -r name; [ "$name" = "${3#--name=}" ] || exit 1; base64 -d ;;
+  encrypt) printf %s "$3" | base64; base64 ;;
+  decrypt) read -r name; [ "$name" = "$(printf %s "$3" | base64)" ] || exit 1; base64 -d ;;
 esac
 '@.Replace("`r", ''))
             [System.IO.File]::SetUnixFileMode("$stubs/systemd-creds", [System.IO.UnixFileMode]'UserRead, UserWrite, UserExecute')
