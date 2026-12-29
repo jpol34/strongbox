@@ -42,6 +42,7 @@
             pkgs.openssh
             pkgs.cloudflared
             pkgs.passt
+            pkgs.bubblewrap
           ];
         };
         # lib holds SQLite's library alone: start scripts set LD_LIBRARY_PATH to it.

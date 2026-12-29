@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Runs own-network with a stand-in for pasta that makes real namespaces: what the program finds in
-# there, how it ends, and what stops it from starting. own-network-real.sh covers what pasta does.
+# Runs own-network under no_new_privs, as its unit does: what the program finds in there, how it
+# ends, and what stops it from starting. pasta is a stand-in, and so is bwrap where it is not
+# installed; both have the rights of the real ones and no more. own-network-real.sh runs the real ones.
 set -u
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd) || exit 1
 own_network=$here/../../deploy/lapis/tunnel/own-network
@@ -10,6 +11,11 @@ if ! unshare --user --map-root-user --net --mount ip tuntap add dev own0 mode ta
     exit 1
 fi
 
+# Files that this shell got from its own caller would go on to the program. The unit has none.
+for number in $(ls "/proc/$$/fd"); do
+    case $number in 0 | 1 | 2 | 255) ;; *) eval "exec $number>&-" ;; esac
+done
+
 work=$(mktemp -d) || exit 1
 listener=''
 clean_up() {
@@ -18,9 +24,10 @@ clean_up() {
 }
 trap clean_up EXIT
 mkdir "$work/tools" "$work/shown" "$work/run" "$work/hidden"
-cp "$here/pasta-stand-in.sh" "$work/tools/pasta"
-chmod +x "$work/tools/pasta"
 real_path=$PATH
+stand_in() { cp "$here/$1-stand-in.py" "$work/tools/$1" && chmod +x "$work/tools/$1"; }
+stand_in pasta
+PATH=$PATH:/usr/sbin:/sbin command -v bwrap >/dev/null || stand_in bwrap
 export PATH=$work/tools:$PATH RUNTIME_DIRECTORY=$work/run PASTA_LOG=$work/pasta-arguments
 
 passed=0 failed=0
@@ -34,7 +41,7 @@ check() {
 }
 not() { ! "$@"; }
 has() { grep -qF -- "$2" "$1"; }
-line() { grep -qxF -- "$2" "$1"; }
+line() { grep -qxF -- "$2" "$1" 2>/dev/null; }
 soon() {
     for _ in $(seq 200); do
         if "$@"; then return 0; fi
@@ -43,7 +50,10 @@ soon() {
     return 1
 }
 empty_run() { [ -z "$(ls -A "$work/run")" ]; }
-running() { pgrep -f "$work/shown/$1" >/dev/null; }
+# Every process of a run has a path below $work in its arguments: bwrap, pasta, own-network
+# itself and the program.
+nothing_runs() { ! pgrep -f "$work/(tools|shown|run)/" >/dev/null; }
+run=(setpriv --no-new-privs "$own_network")
 
 # What the program finds.
 
@@ -56,44 +66,87 @@ time.sleep(600)
 PY
 listener=$!
 soon [ -S "$work/hidden/socket" ]
-cat >"$work/shown/look" <<'PY'
+cat >"$work/look" <<'PY'
 #!/usr/bin/python3
 import ctypes, os, socket, subprocess, sys
+socket_file, folder, file = sys.argv[1:4]
 print("root", " ".join(sorted(os.listdir("/"))))
 print("arguments", sys.argv[1:])
 print("stdin", len(sys.stdin.read()))
+print("place", os.getcwd(), "user", os.getuid(), "first", os.getpid() == 1)
 print("resolvers", open("/etc/resolv.conf").read().split())
 print("localhost", socket.gethostbyname("localhost"))
+def is_open(number):
+    try:
+        os.fstat(number)
+        return True
+    except OSError:
+        return False
+print("open files", [number for number in range(1000) if is_open(number)])
 try:
-    socket.socket(socket.AF_UNIX).connect(sys.argv[1])
+    socket.socket(socket.AF_UNIX).connect(socket_file)
     print("socket file reached")
 except OSError as error:
     print("socket file", type(error).__name__)
-for address in sys.argv[2:]:
+print("reads", open(file).read().strip(), open(folder + "/file").read().strip())
+def tries(what, action):
+    try:
+        action()
+        print("can", what)
+    except OSError:
+        print("cannot", what)
+def write(path):
+    os.close(os.open(path, os.O_WRONLY | os.O_APPEND))
+for name, path in ("a shown file", file), ("a file in a shown folder", folder + "/file"), \
+        ("itself", sys.argv[0]), ("/etc/hosts", "/etc/hosts"), ("/etc/resolv.conf", "/etc/resolv.conf"):
+    tries("write " + name, lambda: write(path))
+    tries("replace " + name, lambda: os.rename(path, path + ".old"))
+    tries("remove " + name, lambda: os.unlink(path))
+    tries("change the mode of " + name, lambda: os.chmod(path, 0o777))
+for name, path in ("a shown folder", folder), ("a folder below a shown one", folder + "/below"), \
+        ("the folder of a shown file", os.path.dirname(file)), ("/", ""), ("/etc", "/etc"), ("/usr", "/usr"):
+    tries("create in " + name, lambda: os.close(os.open(path + "/made", os.O_CREAT | os.O_WRONLY)))
+    tries("link in " + name, lambda: os.symlink("/etc/passwd", path + "/link"))
+    tries("make a folder in " + name, lambda: os.mkdir(path + "/new"))
+for address in sys.argv[4:]:
     route = subprocess.run(["ip", "route", "get", address], capture_output=True)
     print("way to", address, route.returncode == 0)
 for command in (["ip", "route", "add", "default", "via", "192.0.2.1"], ["ip", "link", "set", "own0", "down"],
-                ["mount", "-t", "tmpfs", "x", "/usr"], ["unshare", "--user", "true"], ["chroot", "/", "true"]):
-    print("may", command[0], command[1], subprocess.run(command, capture_output=True).returncode == 0)
+                ["mount", "-t", "tmpfs", "x", "/usr"], ["mount", "-o", "remount,bind,rw", folder],
+                ["unshare", "--user", "true"], ["unshare", "--user", "--map-root-user", "--mount", "true"],
+                ["chroot", "/", "true"]):
+    print("may", " ".join(command[:3]), subprocess.run(command, capture_output=True).returncode == 0)
 libc = ctypes.CDLL(None)
 header, data = (ctypes.c_uint32 * 2)(0x20080522, 0), (ctypes.c_uint32 * 6)()
 libc.capget(header, data)
 print("capabilities", sum(data), sum(libc.prctl(23, number, 0, 0, 0) for number in range(41)))
+print("no new rights", libc.prctl(39, 0, 0, 0, 0))
 print("error text", file=sys.stderr)
 sys.exit(7)
 PY
-chmod +x "$work/shown/look"
+chmod +x "$work/look"
+mkdir "$work/shown/below"
+echo in-folder >"$work/shown/file"
+echo alone >"$work/single"
 own=$(ip -4 -o address show scope global | awk '{ sub("/.*", "", $4); print $4; exit }')
-"$own_network" --port 20771 --port 20772 --metrics 127.0.0.1:20661 -- "$work/shown/look" "$work/hidden/socket" \
+"${run[@]}" --port 20771 --port 20772 --metrics 127.0.0.1:20661 --show "$work/shown" --show "$work/single" -- \
+    "$work/look" "$work/hidden/socket" "$work/shown" "$work/single" \
     198.41.192.7 198.41.219.10 1.1.1.1 1.0.0.1 "${own:-10.0.0.2}" 10.0.0.1 172.16.0.1 192.168.1.1 169.254.169.254 \
     100.64.0.1 203.0.113.1 8.8.8.8 162.159.1.1 2606:4700:a0::1 </dev/zero >"$work/out" 2>"$work/error"
 code=$?
 check "the exit code of the program comes out" [ "$code" -eq 7 ]
+[ "$code" -eq 7 ] || cat "$work/error"
 check "its output comes out" line "$work/out" 'stdin 0'
 check "its errors come out" line "$work/error" 'error text'
-check "its arguments go in" has "$work/out" "arguments ['$work/hidden/socket', '198.41.192.7'"
+check "its arguments go in" has "$work/out" "arguments ['$work/hidden/socket', '$work/shown'"
 check "it sees no folder of the device but these" not grep -qE '^root .*\b(home|root|run|var|proc|sys|dev|mnt)\b' "$work/out"
+check "it starts in / and is no first process" line "$work/out" 'place / user 0 first False'
+check "it gets no other open file" line "$work/out" 'open files [0, 1, 2]'
 check "a socket file of another service is out of reach" line "$work/out" 'socket file FileNotFoundError'
+check "it reads what is shown" line "$work/out" 'reads alone in-folder'
+check "it can write, create and link nowhere" not grep '^can ' "$work/out"
+check "and each of these was tried" [ "$(grep -c '^cannot ' "$work/out")" -eq 38 ]
+check "what is shown is as it was" [ "$(cat "$work/single" "$work/shown/file"; ls "$work/shown")" = $'alone\nin-folder\nbelow\nfile' ]
 check "the resolvers are public" line "$work/out" "resolvers ['nameserver', '1.1.1.1', 'nameserver', '1.0.0.1']"
 check "localhost has its address" line "$work/out" 'localhost 127.0.0.1'
 for address in 198.41.192.7 198.41.219.10 1.1.1.1 1.0.0.1; do
@@ -102,9 +155,12 @@ done
 for address in "${own:-10.0.0.2}" 10.0.0.1 172.16.0.1 192.168.1.1 169.254.169.254 100.64.0.1 203.0.113.1 8.8.8.8 162.159.1.1 2606:4700:a0::1; do
     check "there is no way to $address" line "$work/out" "way to $address False"
 done
-check "it has no capability and gets none back" line "$work/out" 'capabilities 0 0'
-check "it can change nothing" not grep -q '^may .*True' "$work/out"
+check "it has no capability" line "$work/out" 'capabilities 0 0'
+check "it gets none back" line "$work/out" 'no new rights 1'
+check "it can change nothing and make no namespace" not grep '^may .*True' "$work/out"
+check "and each of these was tried" [ "$(grep -c '^may .*False' "$work/out")" -eq 7 ]
 check "nothing is left behind" empty_run
+check "no process is left" soon nothing_runs
 check "pasta gets the two ports" grep -qzP -- '--tcp-ns\n20771,20772\n' "$PASTA_LOG"
 check "pasta opens the metrics port on this device only" grep -qzP -- '--tcp-ports\n127.0.0.1/20661\n' "$PASTA_LOG"
 for option in --udp-ports --udp-ns; do
@@ -113,66 +169,112 @@ done
 for option in --no-map-gw --ipv4-only --no-icmp; do
     check "pasta gets $option" line "$PASTA_LOG" "$option"
 done
+printf '#!/usr/bin/env bash\nexit 0\n' >"$work/look-well"
+chmod +x "$work/look-well"
+"${run[@]}" --port 20771 -- "$work/look-well" >"$work/out" 2>&1
+check "a good end comes out, and nothing is said" [ "$?$(cat "$work/out")" = 0 ]
 
-# How it ends. The program tells what happens to it in the folder that is shown.
+# How it ends.
 
 cat >"$work/shown/stay" <<'SH'
 #!/usr/bin/env bash
-folder=${0%/*}
-trap 'sleep "$1"; echo asked >"$folder/ended"; exit 5' TERM
-echo hidden >"$folder/started"
+trap 'sleep "$1"; echo asked; exit 5' TERM
+echo started
 while :; do sleep 0.05; done
 SH
 chmod +x "$work/shown/stay"
 begin() {
-    rm -f "$work/shown/started" "$work/shown/ended"
-    "$own_network" --port 20771 --show "$work/shown" -- "$work/shown/stay" "$1" >"$work/out" 2>&1 &
+    "${run[@]}" --port 20771 --show "$work/shown" -- "$work/shown/stay" "$1" >"$work/out" 2>&1 &
     outer=$!
-    soon [ -e "$work/shown/started" ]
+    soon line "$work/out" started
 }
+child_named() { pgrep -P "$outer" -f "$work/tools/$1|(^|/)$1 "; }
 for signal in TERM HUP; do
     begin 0.5
+    check "$signal: nothing stays in the run-time folder while it runs" empty_run
     kill -"$signal" "$outer"
     wait "$outer"
     code=$?
-    check "$signal: the program is asked to end and gets its time" has "$work/shown/ended" asked
+    check "$signal: the program is asked to end and gets its time" line "$work/out" asked
     check "$signal: its exit code comes out" [ "$code" -eq 5 ]
     check "$signal: nothing is left behind" empty_run
+    check "$signal: no process is left" soon nothing_runs
 done
 
-begin 0
-pasta=$(pgrep -P "$outer")
-kill -KILL "$pasta"
+for victim in pasta bwrap; do
+    begin 60
+    kill -KILL "$(child_named "$victim")"
+    wait "$outer"
+    code=$?
+    check "$victim is killed: that is an error" [ "$code" -eq 137 ]
+    check "$victim is killed: no process is left, though the program would not end" soon nothing_runs
+    check "$victim is killed: nothing is left behind" empty_run
+    [ "$victim" != pasta ] || check "pasta is killed: that is said" line "$work/out" 'own-network: pasta ended by itself, so the program was killed'
+done
+begin 60
+kill -TERM "$(child_named pasta)"
 wait "$outer"
-code=$?
-check "pasta is killed: that is an error" [ "$code" -eq 137 ]
-check "pasta is killed: the program is asked to end" soon has "$work/shown/ended" asked
-check "pasta is killed: the program is gone" soon not running stay
+check "pasta ends well by itself: that is an error" [ $? -eq 137 ]
+check "pasta ends well by itself: no process is left" soon nothing_runs
 
-begin 0
+begin 60
 kill -KILL "$outer"
 wait "$outer" 2>/dev/null
-check "own-network is killed: the program is asked to end" soon has "$work/shown/ended" asked
-check "own-network is killed: the program is gone" soon not running stay
-rm -f "$work/run"/*/order "$work/run"/*/started
-rmdir "$work/run"/*/view "$work/run"/*
+check "own-network is killed: no process is left, though the program would not end" soon nothing_runs
+check "own-network is killed: nothing is left behind" empty_run
 
 printf '#!/usr/bin/env bash\nkill -KILL $$\n' >"$work/shown/crash"
 chmod +x "$work/shown/crash"
-"$own_network" --port 20771 -- "$work/shown/crash" >"$work/out" 2>&1
+"${run[@]}" --port 20771 -- "$work/shown/crash" >"$work/out" 2>&1
 check "the program is killed: that is an error" [ $? -eq 137 ]
+check "the program is killed: pasta gets no blame" not has "$work/out" own-network
+
+# The end of one of them while the program is still held back: pasta takes its time here.
+
+cat >"$work/tools/slow" <<SH
+#!/usr/bin/env bash
+echo \$\$ >"$work/slow"
+exec sleep 60 "$work/tools/"
+SH
+sed -i 's/^exec .*/exec -a "'"${work//\//\\/}"'\/tools\/pasta" sleep 60/' "$work/tools/slow"
+mv "$work/tools/pasta" "$work/pasta"
+mv "$work/tools/slow" "$work/tools/pasta"
+chmod +x "$work/tools/pasta"
+for case in 'TERM own-network' 'KILL own-network' 'KILL bwrap' 'KILL pasta'; do
+    read -r signal victim <<<"$case"
+    rm -f "$work/slow"
+    "${run[@]}" --port 20771 --show "$work/shown" -- "$work/shown/stay" 0 >"$work/out" 2>&1 &
+    outer=$!
+    soon [ -s "$work/slow" ]
+    if [ "$victim" = own-network ]; then number=$outer; else number=$(child_named "$victim"); fi
+    kill -"$signal" "$number"
+    # Only pasta can tell that bwrap is gone, so this one ends when pasta does.
+    [ "$case" != 'KILL bwrap' ] || kill "$(cat "$work/slow")"
+    wait "$outer" 2>/dev/null
+    check "$case before the start: that is an error" [ $? -ne 0 ]
+    if [ "$case" = 'KILL own-network' ]; then
+        check "$case before the start: the held sandbox goes without help of pasta" soon not pgrep -f "$work/tools/bwrap|(^|/)bwrap .*$work/shown/"
+        kill "$(cat "$work/slow")"
+    fi
+    check "$case before the start: no process is left" soon nothing_runs
+    check "$case before the start: the program did not start" not has "$work/out" started
+    [ "$case" = 'KILL own-network' ] || check "$case before the start: nothing is left behind" empty_run
+    rm -rf "$work/run"/*
+done
+mv "$work/pasta" "$work/tools/pasta"
 
 # What stops it from starting.
 
 refuses() {
     local text=$1 name=$2
     shift 2
-    rm -f "$work/shown/started"
-    "$own_network" "$@" >"$work/out" 2>&1
+    "${run[@]}" "$@" >"$work/out" 2>&1
     check "$name: it ends with an error" [ $? -ne 0 ]
     check "$name: the reason is named" grep -q "^own-network: .*$text" "$work/out"
-    check "$name: the program does not start" [ ! -e "$work/shown/started" ]
+    check "$name: in one line" [ "$(grep -c '^own-network: ' "$work/out")" -eq 1 ]
+    check "$name: the program does not start" not line "$work/out" started
     check "$name: nothing is left behind" empty_run
+    check "$name: no process is left" soon nothing_runs
 }
 stay=(--show "$work/shown" -- "$work/shown/stay" 0)
 refuses 'no port is named' 'no port' "${stay[@]}"
@@ -186,26 +288,50 @@ refuses 'is not there to be shown' 'a path that is not there' --port 20771 --sho
 refuses 'is not a program' 'no such program' --port 20771 -- "$work/nothing"
 refuses 'usage' 'an unknown option' --ports 20771 "${stay[@]}"
 
-rm "$work/tools/pasta"
-PATH=$real_path
-if ! command -v pasta >/dev/null; then refuses 'pasta is missing' 'no pasta' --port 20771 "${stay[@]}"; fi
-PATH=$work/tools:$real_path
-printf '#!/usr/bin/env bash\necho "Failed to open() /dev/net/tun" >&2\nexit 1\n' >"$work/tools/pasta"
-chmod +x "$work/tools/pasta"
-refuses 'cannot make a network of its own (code 1)' 'pasta fails' --port 20771 "${stay[@]}"
-check "pasta fails: its own message is there" has "$work/out" '/dev/net/tun'
-cp "$here/pasta-stand-in.sh" "$work/tools/pasta"
-for tool in ip mount chroot setpriv; do
-    # The stand-in for pasta needs ip and mount itself, before the program's half does.
-    case $tool in
-        ip) printf '#!/bin/sh\n[ "$1" != route ] || exit 1\nexec %s "$@"\n' "$(PATH=$real_path command -v ip)" ;;
-        mount) printf '#!/bin/sh\nexit 1\n' ;;
-        *) continue ;;
-    esac >"$work/tools/$tool"
-    chmod +x "$work/tools/$tool"
-    refuses 'cannot be' "$tool fails inside" --port 20771 "${stay[@]}"
-    rm "$work/tools/$tool"
+# A folder with every tool that own-network needs but one.
+mkdir "$work/few"
+for tool in bwrap pasta nsenter ip pkill; do
+    for other in bash env readlink cat; do ln -sf "$(command -v $other)" "$work/few/"; done
+    rm -f "$work/few/"{bwrap,pasta,nsenter,ip,pkill}
+    for other in bwrap pasta nsenter ip pkill; do
+        [ "$other" = "$tool" ] || printf '#!/bin/sh\nexit 1\n' >"$work/few/$other"
+    done
+    chmod +x "$work/few/"{bwrap,pasta,nsenter,ip,pkill} 2>/dev/null
+    # own-network adds the folders of the system to PATH, so this looks at a copy that does not.
+    sed 's|^export LC_ALL=C PATH=.*|export LC_ALL=C|' "$own_network" >"$work/copy"
+    PATH=$work/few bash "$work/copy" --port 20771 "${stay[@]}" >"$work/out" 2>&1
+    check "no $tool: that is said" line "$work/out" "own-network: $tool is missing on this device"
 done
+
+# broken <tool> <name of the case> <reason> <line of sh>...: a tool that fails.
+broken() {
+    local tool=$1 name=$2 text=$3
+    [ ! -e "$work/tools/$tool" ] || mv "$work/tools/$tool" "$work/kept"
+    { echo '#!/bin/bash'; printf '%s\n' "${@:4}"; } >"$work/tools/$tool"
+    chmod +x "$work/tools/$tool"
+    refuses "$text" "$name" --port 20771 "${stay[@]}"
+    rm "$work/tools/$tool"
+    [ ! -e "$work/kept" ] || mv "$work/kept" "$work/tools/$tool"
+}
+real() { PATH=$real_path:/usr/sbin:/sbin command -v "$1"; }
+broken pasta 'pasta fails' 'pasta cannot make a network of its own (code 1)' 'echo "Failed to open() /dev/net/tun" >&2' 'exit 1'
+check "pasta fails: its own message is there" has "$work/out" '/dev/net/tun'
+broken pasta 'pasta ends well too early' 'pasta cannot make a network of its own (code 0)' 'exit 0'
+broken bwrap 'bwrap fails' 'bwrap cannot make a file tree of its own (code 1)' 'echo "bwrap: No permissions" >&2' 'exit 1'
+check "bwrap fails: its own message is there" has "$work/out" 'bwrap: No permissions'
+broken nsenter 'nsenter fails' 'nsenter cannot join' 'exit 1'
+broken ip 'no address' 'the network cannot be set up' '[ "$2 $5" != "add own0" ] || exit 1' "exec $(real ip) \"\$@\""
+broken ip 'no route' 'the routes cannot be set' '[ "$1" != route ] || exit 1' "exec $(real ip) \"\$@\""
+
+# bwrap itself fails when a path cannot be shown, after it has reported.
+mkdir "$work/shown/closed"
+echo x >"$work/shown/closed/file"
+if [ ! -e "$work/tools/bwrap" ]; then
+    echo '  the real bwrap is used'
+else
+    sed 's/^    if option == "--symlink":/    if "single" in name: die("made-up failure")\n&/' "$here/bwrap-stand-in.py" >"$work/tools/bwrap"
+    refuses 'bwrap cannot make a file tree' 'bwrap fails late' --port 20771 --show "$work/single" "${stay[@]}"
+fi
 
 echo "  $passed passed, $failed failed"
 [ "$failed" -eq 0 ]

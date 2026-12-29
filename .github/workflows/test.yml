@@ -388,7 +388,7 @@ jobs:
           bash deploy/lapis/install.sh shared | tee "$RUNNER_TEMP/out"
           grep -qxF 'shared: nothing to change' "$RUNNER_TEMP/out" || fail 'shared is not settled'
 
-      - name: Keep the tunnel in a network of its own with the real pasta
+      - name: Keep the tunnel in a network of its own with the real bubblewrap and pasta
         run: |
           # Ubuntu's AppArmor lets a program make a user namespace without any right in it.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the tunnel's start script and checks from a made-up checkout, with stand-ins for cloudflared,
-# pasta, systemctl and curl. Nothing here talks to Cloudflare. The checks also run once with the
+# bwrap, pasta, systemctl and curl. Nothing here talks to Cloudflare. The checks also run once with the
 # real curl against a server on this machine. own-network has a test of its own.
 set -u
 unset STRONGBOX_HOME
@@ -28,7 +28,9 @@ mkdir -p "$state/shared/current/bin" "$config/sealed" "$HOME/.config/systemd/use
 echo 'tunnel: made-up-other' >"$HOME/.cloudflared/config.yml"
 
 # start gives cloudflared an empty environment and shows it few files. The folder of the
-# certificates is one of them, so the stand-in finds its orders there.
+# certificates is one of them, so the stand-in finds its orders there. It cannot write anywhere, so
+# it tells what it sees in lines of its output, which begin with "seen". A line with the token would
+# not get through, so it looks for the token itself.
 seen=$HOME/.local/share/strongbox-lapis/tls
 mkdir -p "$seen"
 cat >"$state/shared/current/bin/cloudflared" <<STUB
@@ -36,32 +38,40 @@ cat >"$state/shared/current/bin/cloudflared" <<STUB
 work=$seen
 STUB
 cat >>"$state/shared/current/bin/cloudflared" <<'STUB'
-printf '%s\n' "$@" >"$work/arguments"
-env >"$work/environment"
-cat "${!#}" >"$work/token-seen"
-stat -c '%a' "${!#}" >"$work/token-mode"
-cat "$3" >"$work/config-seen"
+token=$(cat "${!#}")
+printf 'seen argument %s\n' "$@"
+env | sed 's/^/seen variable /'
+[[ $* != *"$token"* ]] || echo 'seen the token in an argument'
+[[ $(env) != *"$token"* ]] || echo 'seen the token in the environment'
+echo "seen token $(printf %s "$token" | sha256sum)"
+echo "seen mode $(stat -c '%a' "${!#}")"
+echo "seen config $(sha256sum <"$3")"
+if (: >>"$work/order") 2>/dev/null || (: >"$work/made") 2>/dev/null; then echo 'seen the certificates open to writing'; fi
+if (: >>"$3") 2>/dev/null || (: >>"${!#}") 2>/dev/null; then echo 'seen the settings or the token open to writing'; fi
 [ ! -e "$work/log" ] || cat "$work/log" >&2
 case $(cat "$work/order") in
     run)
-        trap 'echo asked >"$work/ended"; exit 0' TERM
-        : >"$work/started"
+        trap 'echo "seen asked"; exit 0' TERM
+        echo 'seen started'
         while :; do sleep 0.05; done
         ;;
     slow)
-        trap 'sleep 1; echo asked >"$work/ended"; exit 0' TERM
-        : >"$work/started"
+        trap 'sleep 1; echo "seen asked"; exit 0' TERM
+        echo 'seen started'
         while :; do sleep 0.05; done
         ;;
     crash) kill -KILL $$ ;;
     *) exit "$(cat "$work/order")" ;;
 esac
 STUB
-{
-    echo '#!/usr/bin/env bash'
-    echo "export PASTA_LOG=$work/pasta-arguments"
-    tail -n +2 "$source_folder/../../Tests/deploy/pasta-stand-in.sh"
-} >"$state/shared/current/bin/pasta"
+for tool in bwrap pasta; do
+    {
+        echo '#!/usr/bin/python3'
+        echo 'import os'
+        [ $tool != pasta ] || echo "os.environ['PASTA_LOG'] = '$work/pasta-arguments'"
+        cat "$source_folder/../../Tests/deploy/$tool-stand-in.py"
+    } >"$state/shared/current/bin/$tool"
+done
 cat >"$work/tools/systemctl" <<'STUB'
 #!/usr/bin/env bash
 [ "$*" = '--user show -p ActiveState --value strongbox-tunnel.service' ] || exit 1
@@ -106,7 +116,8 @@ check() {
 }
 not() { ! "$@"; }
 has() { grep -qF -- "$2" "$1"; }
-is() { [ "$(cat "$1" 2>/dev/null)" = "$2" ]; }
+seen() { grep -qxF -- "seen $1" "$work/out"; }
+saw_nothing() { ! grep -q '^seen ' "$work/out"; }
 soon() {
     for _ in $(seq 200); do
         if "$@"; then return 0; fi
@@ -117,12 +128,13 @@ soon() {
 gone() { ! kill -0 "$1" 2>/dev/null; }
 prepare() {
     echo "$1" >"$seen/order"
-    rm -f "$seen/log" "$seen/started" "$seen/ended" "$seen/arguments" "$work/pasta-arguments"
+    rm -f "$seen/log" "$work/pasta-arguments"
+    : >"$work/out"
     printf '%s\n' "$token" >"$config/sealed/tunnel-token.plain"
 }
 begin() {
     TUNNEL_TOKEN=made-up-foreign TUNNEL_ORIGIN_CERT=/made-up LD_PRELOAD='' RUNTIME_DIRECTORY=$work/run \
-        "$tunnel/start" >"$work/out" 2>&1 &
+        setpriv --no-new-privs "$tunnel/start" >"$work/out" 2>&1 &
     starter=$!
 }
 finish() { wait "$starter"; code=$?; }
@@ -162,16 +174,18 @@ printf 'INF Registered tunnel connection connIndex=0\nERR odd %s\n' "$token" >"$
 mkdir -p "$state/tunnel"
 echo 'an old reason' >"$state/tunnel/reason"
 begin
-check "cloudflared starts" soon [ -e "$seen/started" ]
+check "cloudflared starts" soon seen started
 ps -ww -eo args >"$work/processes"
 check "the token is in no process list" not has "$work/processes" "$token"
-check "the token is in no argument" not has "$seen/arguments" "$token"
-check "the token is not in the environment" not has "$seen/environment" "$token"
-check "no variable of another tunnel comes in" not grep -q 'made-up-foreign\|TUNNEL_TOKEN\|TUNNEL_ORIGIN_CERT' "$seen/environment"
-check "the home folder of cloudflared is the run-time folder" grep -qx "HOME=$work/run" "$seen/environment"
-check "cloudflared gets the token" is "$seen/token-seen" "$token"
-check "only the user reads the token" is "$seen/token-mode" 600
-check "the arguments are these" is "$seen/arguments" "tunnel
+check "the token is in no argument" not seen 'the token in an argument'
+check "the token is not in the environment" not seen 'the token in the environment'
+check "no variable of another tunnel comes in" not grep -q '^seen variable .*\(made-up-foreign\|TUNNEL_TOKEN\|TUNNEL_ORIGIN_CERT\)' "$work/out"
+check "the home folder of cloudflared is the run-time folder" seen "variable HOME=$work/run"
+check "cloudflared gets the token" seen "token $(printf %s "$token" | sha256sum)"
+check "only the user reads the token" seen 'mode 600'
+check "the certificates are read-only" not seen 'the certificates open to writing'
+check "the settings and the token are read-only" not seen 'the settings or the token open to writing'
+check "the arguments are these" [ "$(sed -n 's/^seen argument //p' "$work/out")" = "tunnel
 --config
 $tunnel/config.yml
 --no-autoupdate
@@ -179,12 +193,12 @@ $tunnel/config.yml
 $address
 run
 --token-file
-$work/run/token"
-check "it reads the settings" is "$seen/config-seen" "$(cat "$tunnel/config.yml")"
+$work/run/token" ]
+check "it reads the settings" seen "config $(sha256sum <"$tunnel/config.yml")"
 for variable in TUNNEL_MANAGEMENT_DIAGNOSTICS=false TUNNEL_EDGE_IP_VERSION=4 TUNNEL_NO_PRECHECKS=true; do
-    check "cloudflared gets $variable" grep -qx "$variable" "$seen/environment"
+    check "cloudflared gets $variable" seen "variable $variable"
 done
-check "nobody knows the name for its management" grep -qE '^TUNNEL_MANAGEMENT_HOSTNAME=[0-9a-f-]{36}\.invalid$' "$seen/environment"
+check "nobody knows the name for its management" grep -qE '^seen variable TUNNEL_MANAGEMENT_HOSTNAME=[0-9a-f-]{36}\.invalid$' "$work/out"
 check "it reaches the port of the lane that has one" grep -qzP -- '--tcp-ns\n18443\n' "$work/pasta-arguments"
 check "its metrics can be asked from this device" grep -qzP -- "--tcp-ports\n${address/:/\/}\n" "$work/pasta-arguments"
 check "the log is passed on" soon has "$work/out" 'INF Registered tunnel connection'
@@ -193,16 +207,16 @@ check "a connection clears the reason" soon [ ! -e "$state/tunnel/reason" ]
 kill -TERM "$starter"
 finish
 check "stop: it ends well" [ "$code" -eq 0 ]
-check "stop: cloudflared was asked to end" is "$seen/ended" asked
+check "stop: cloudflared was asked to end" seen asked
 check "stop: nothing is left in the run-time folder" empty_run
 check "the token is not in the log" not has "$work/out" "$token"
 
 prepare slow
 begin
-soon [ -e "$seen/started" ]
+soon seen started
 kill -TERM "$starter"
 finish
-check "slow stop: it waits for cloudflared" is "$seen/ended" asked
+check "slow stop: it waits for cloudflared" seen asked
 check "slow stop: it ends well" [ "$code" -eq 0 ]
 
 # Runs that end by themselves.
@@ -239,6 +253,20 @@ begin
 finish
 check "the address of a request is no refusal" [ ! -e "$state/tunnel/reason" ]
 
+# An app puts its sign-in token in the query of an address.
+prepare 1
+cat >"$seen/log" <<'LOG'
+ERR  error="Unable to reach the origin service" dest=https://vault.example/notifications/hub?access_token=made-up-1 event=0 originService=https://localhost:18443
+ERR Request failed error="Get \"https://localhost:18443/x?a=made-up-2\": dial tcp" dest="https://vault.example/y?z=\"made-up-3" type=http
+ERR two dest=https://vault.example/a?made-up-4 dest=https://vault.example/b?c?d=made-up-5?
+INF is this a question? yes
+LOG
+begin
+finish
+check "no query of an address is in the log" not has "$work/out" made-up-
+check "the address before its query is" has "$work/out" 'dest=https://vault.example/notifications/hub?... event=0 originService=https://localhost:18443'
+check "a line without a query stays as it is" has "$work/out" 'INF is this a question? yes'
+
 prepare 1
 printf "Provided Tunnel token is not valid.\nSee 'cloudflared tunnel run --help'.\n" >"$seen/log"
 begin
@@ -260,7 +288,7 @@ rm "$config/sealed/tunnel-token.plain"
 begin
 finish
 check "no token: it ends with an error" [ "$code" -ne 0 ]
-check "no token: cloudflared is not started" [ ! -e "$seen/arguments" ]
+check "no token: cloudflared is not started" saw_nothing
 check "no token: nothing is left in the run-time folder" empty_run
 said=$(ACTIVE=activating service)
 check "no token: the check says so" says 'bad there is no value named tunnel-token'
@@ -299,7 +327,7 @@ port_file() {
     finish
     said=$(ACTIVE=activating READY=000 service)
     check "$1: the check says so" says "bad $2"
-    check "$1: cloudflared is not started" [ ! -e "$seen/arguments" ]
+    check "$1: cloudflared is not started" saw_nothing
     check "$1: nothing is left in the run-time folder" empty_run
 }
 mv "$work/checkout/vaultwarden/port" "$work/port-file"
@@ -312,7 +340,7 @@ echo 18080 >"$work/checkout/strongbox/port"
 for lanes in '18080' '18443,18080'; do
     prepare run
     begin
-    soon [ -e "$seen/started" ]
+    soon seen started
     kill -TERM "$starter"
     finish
     check "the lanes that have a port give $lanes" grep -qzP -- "--tcp-ns\n$lanes\n" "$work/pasta-arguments"
@@ -329,13 +357,23 @@ begin
 finish
 said=$(ACTIVE=activating READY=000 service)
 check "pasta fails: the check says so" says 'bad pasta cannot make a network of its own'
-check "pasta fails: cloudflared is not started" [ ! -e "$seen/arguments" ]
+check "pasta fails: cloudflared is not started" saw_nothing
 check "pasta fails: nothing is left in the run-time folder" empty_run
 mv "$work/pasta" "$state/shared/current/bin/pasta"
 
 prepare run
+begin
+soon seen started
+kill -KILL "$(pgrep -f "$state/shared/current/bin/pasta --foreground")"
+finish
+said=$(ACTIVE=activating READY=000 service)
+check "pasta ends: that is an error" [ "$code" -ne 0 ]
+check "pasta ends: the check says so" says 'bad pasta ended by itself'
+check "pasta ends: nothing is left in the run-time folder" empty_run
+
+prepare run
 "$tunnel/start" >"$work/out" 2>&1
-check "without a run-time folder it does not start" [ ! -e "$seen/arguments" ]
+check "without a run-time folder it does not start" saw_nothing
 
 # The other answers of the service check.
 
@@ -348,10 +386,21 @@ for route in https://localhost:22 http://192.168.1.1:80 ssh://localhost:18443 ht
     check "the route $route is bad" says 'bad Cloudflare gives the tunnel a route that is not ours'
     check "the route $route is not shown" silent "$route"
 done
+said=$(CONFIG=${CONFIG/https:\/\/localhost:18443/http:\/\/localhost:18443} service)
+check "Vaultwarden without https is bad" says 'bad Cloudflare gives the tunnel a route that is not ours'
+for place in '"originRequest":{}},{"hostname":"","path"|"originRequest":{"noTLSVerify":true}},{"hostname":"","path"' '"warp-routing"|"originRequest":{"connectTimeout":30,"noTLSVerify":true},"warp-routing"'; do
+    changed=${CONFIG/"${place%|*}"/"${place#*|}"}
+    check "the made-up settings were changed" [ "$changed" != "$CONFIG" ]
+    said=$(CONFIG=$changed service)
+    check "a route with certificate checking off is bad" says 'bad Cloudflare gives the tunnel a route with certificate checking off'
+    said=$(CONFIG=${changed/true/false} service)
+    check "a route that says it is on is good" says 'ok '
+done
 said=$(CONFIG='' service)
 check "no answer about the routes is a note" says 'note the tunnel is connected'
 said=$(READY=503 service)
 check "no connection is bad" says 'bad the tunnel has no connection to Cloudflare'
+check "no connection: both causes are named" says 'bad the tunnel has no connection to Cloudflare; the network may be away, or its addresses are no longer those in own-network'
 said=$(READY=000 service)
 check "no answer is bad" says 'bad the tunnel runs and does not say'
 said=$(ACTIVE=inactive READY=200 service)

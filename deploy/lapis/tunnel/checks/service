@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Says whether the tunnel runs and is connected to Cloudflare, and why not. Also says when
 # Cloudflare gave it a route to something else than the ports of our lanes. Such a route reaches
-# nothing (own-network), but somebody else may have made it.
+# nothing (own-network), but somebody else may have made it. A route without a check of the
+# certificate would trust whatever program takes the port while Vaultwarden is down.
 set -uo pipefail
 export LC_ALL=C
 
@@ -22,15 +23,17 @@ metrics=http://$(<"$here/metrics-address")
 ready=$(curl -q -s --noproxy '*' --max-time 5 -o /dev/null -w '%{http_code}' "$metrics/ready")
 
 check_routes() {
-    local ours='http_status:[0-9]+' lane routes
-    for lane in vaultwarden strongbox; do
-        [ ! -r "$here/../$lane/port" ] || ours+="|https?://(localhost|127\\.0\\.0\\.1):$(<"$here/../$lane/port")"
-    done
-    routes=$(curl -q -s --noproxy '*' --max-time 5 "$metrics/config" | tr -d '\0' | grep -o '"service":"[^"]*"')
+    local ours='http_status:[0-9]+' here_only='(localhost|127\.0\.0\.1)' settings routes
+    [ ! -r "$here/../vaultwarden/port" ] || ours+="|https://$here_only:$(<"$here/../vaultwarden/port")"
+    [ ! -r "$here/../strongbox/port" ] || ours+="|https?://$here_only:$(<"$here/../strongbox/port")"
+    settings=$(curl -q -s --noproxy '*' --max-time 5 "$metrics/config" | tr -d '\0')
+    routes=$(grep -o '"service":"[^"]*"' <<<"$settings")
     if [ -z "$routes" ]; then
         echo 'note the tunnel is connected to Cloudflare and does not say its routes'
     elif grep -qvxE "\"service\":\"($ours)\"" <<<"$routes"; then
         echo 'bad Cloudflare gives the tunnel a route that is not ours; look at its routes and at who can sign in'
+    elif grep -qiE '"noTLSVerify" *: *true' <<<"$settings"; then
+        echo 'bad Cloudflare gives the tunnel a route with certificate checking off; turn it on for that route'
     else
         echo 'ok the tunnel is connected to Cloudflare'
     fi
@@ -43,7 +46,7 @@ elif [ -s "$state/reason" ]; then
 elif [ "$active" != active ]; then
     echo "bad the tunnel does not run; see journalctl --user -u $unit"
 elif [ "$ready" = 503 ]; then
-    echo 'bad the tunnel has no connection to Cloudflare; the network may be away'
+    echo 'bad the tunnel has no connection to Cloudflare; the network may be away, or its addresses are no longer those in own-network'
 else
     echo 'bad the tunnel runs and does not say whether it is connected'
 fi

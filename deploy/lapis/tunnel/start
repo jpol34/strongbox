@@ -58,12 +58,15 @@ token=$("$here/../shared/open-secret" tunnel-token 2>"$run/error") || {
 [[ $token =~ ^[A-Za-z0-9+/_=-]+$ ]] || fail 'tunnel-token is not a token of a tunnel; seal it again'
 printf '%s' "$token" >"$run/token" || fail 'the run-time folder cannot be written'
 
-# Passes the log on and notes what it says about the token.
+# Passes the log on and notes what it says about the token. An address in the log ends at its
+# query, because apps put their sign-in tokens there.
 follow_log() {
     trap '' TERM INT HUP
+    shopt -s extglob
     local line
     while IFS= read -r line || [ -n "$line" ]; do
         [[ $line != *"$token"* ]] || line='(a line with the token was left out)'
+        line=${line//'?'+([![:space:]])/'?...'}
         printf '%s\n' "$line" >&2
         case $line in
             'own-network: '*) keep_reason "${line#own-network: }" ;;
@@ -87,8 +90,10 @@ reader=$!
 # ~/.cloudflared belongs to another tunnel. Settings are variables where `run` has the same flag as
 # `tunnel`, because it does not see the one before it.
 #
-# The management name is what Cloudflare asks for the log and the name of the device. A made-up one
-# that nobody knows turns that off.
+# The management name is what Cloudflare asks for the log and the name of the device. With a made-up
+# one nobody can ask by the usual way. It is no secret: a route to the metrics port, which only the
+# holder of the account can make and checks/service calls bad, shows it with cloudflared's other
+# settings and a description of the device, but not the token.
 env -i PATH="$PATH" HOME="$run" RUNTIME_DIRECTORY="$run" \
     TUNNEL_MANAGEMENT_HOSTNAME="$(</proc/sys/kernel/random/uuid).invalid" TUNNEL_MANAGEMENT_DIAGNOSTICS=false \
     TUNNEL_EDGE_IP_VERSION=4 TUNNEL_NO_PRECHECKS=true \
