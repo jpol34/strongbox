@@ -209,7 +209,7 @@ jobs:
               "$program starts: $(@($output)[0])"
             }
           }
-          if ($env:LD_LIBRARY_PATH -ne $env:EXPECTED) { throw "LD_LIBRARY_PATH is '$env:LD_LIBRARY_PATH'." }
+          if ("$env:LD_LIBRARY_PATH" -ne "$env:EXPECTED") { throw "LD_LIBRARY_PATH is '$env:LD_LIBRARY_PATH'." }
           Test-Child
           Start-Job -ScriptBlock ${function:Test-Child} | Receive-Job -Wait -AutoRemoveJob
           # These load Nix's ICU and OpenSSL.
