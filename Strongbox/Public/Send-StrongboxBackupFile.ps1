@@ -14,7 +14,7 @@ function Send-StrongboxBackupFile {
     param([Parameter(Mandatory)] [string] $Path)
     $ErrorActionPreference = 'Stop'
 
-    (Open-StrongboxFileToSend -Path $Path).Dispose()
+    $null = Read-StrongboxFileToSend -Path $Path
     $places = @(Get-StrongboxBackupPlace | Where-Object direction -CNE 'fetch')
     if (-not $places) {
         throw (New-StrongboxError -Id 'StrongboxPlaceAbsent' -Category ResourceUnavailable -Message "'$Path' was not copied anywhere, because this device has no place to send backups to. Set-StrongboxBackupPlace adds one.")

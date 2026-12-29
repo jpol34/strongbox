@@ -4,7 +4,7 @@
 BeforeAll {
     $moduleFile = (Resolve-Path (Join-Path $PSScriptRoot '..' 'Strongbox' 'Strongbox.psd1')).Path
     $saved = @{}
-    foreach ($name in 'STRONGBOX_HOME', 'PATH', 'XDG_RUNTIME_DIR', 'LD_LIBRARY_PATH', 'STUB_LOG', 'STUB_HOST', 'STUB_UNIX', 'STUB_SHIMS', 'STUB_RCLONE', 'RCLONE_CONFIG', 'RCLONE_CONFIG_BOX_REMOTE', 'HTTPS_PROXY') {
+    foreach ($name in 'STRONGBOX_HOME', 'PATH', 'XDG_RUNTIME_DIR', 'LD_LIBRARY_PATH', 'STUB_LOG', 'STUB_HOST', 'STUB_UNIX', 'STUB_SHIMS', 'STUB_RCLONE', 'STUB_FILE', 'STUB_RIVAL', 'RCLONE_CONFIG', 'RCLONE_CONFIG_BOX_REMOTE', 'HTTPS_PROXY') {
         $saved[$name] = [Environment]::GetEnvironmentVariable($name)
     }
     $env:STRONGBOX_HOME = Join-Path $TestDrive 'strongbox-home'
@@ -19,6 +19,8 @@ BeforeAll {
     #   refused  rclone prints its settings on stderr and fails
     #   expired  rclone says that the sign-in is over
     #   refresh  rclone saves a new token, leaves its old file and fails with the new token on stderr
+    #   swap     the file here, STUB_FILE, becomes plain text once the program runs
+    #   race     STUB_RIVAL appears at the host after rclone wrote the .sha256 file
     #   hang     rclone makes STUB_LOG/held and waits a minute
     # Otherwise ssh runs the command in the host's shell, whose home is STUB_HOST, and rclone is the real one.
     $stubs = (New-Item -ItemType Directory -Path (Join-Path $TestDrive 'stubs')).FullName
@@ -45,6 +47,7 @@ static class Stub {
     }
     static int Main(string[] args) {
         Seen(string.Join("\n", args));
+        if (mode == "swap") { File.WriteAllText(Environment.GetEnvironmentVariable("STUB_FILE"), "plain text"); }
         foreach (DictionaryEntry one in Environment.GetEnvironmentVariables()) {
             var name = (string)one.Key;
             if (name.StartsWith("RCLONE_") || name == "LD_LIBRARY_PATH") { Seen("variable " + name); }
@@ -108,9 +111,10 @@ static class Stub {
         start.UseShellExecute = false;
         int code;
         using (var real = Process.Start(start)) { real.WaitForExit(); code = real.ExitCode; }
-        if (command == "copyto" && (mode == "cut" || mode == "twist")) {
+        if (command == "rcat" && (mode == "cut" || mode == "twist")) {
             foreach (var part in Directory.GetFiles(host, "*.part", SearchOption.AllDirectories)) { File.WriteAllBytes(part, Change(File.ReadAllBytes(part))); }
         }
+        if (mode == "race" && args.Last().EndsWith(".sha256")) { File.WriteAllText(Path.Combine(host, Environment.GetEnvironmentVariable("STUB_RIVAL")), "kept"); }
         return code;
     }
 }
@@ -134,6 +138,7 @@ PATH=/usr/bin:/bin
 mode=$(cat "$STUB_LOG/mode")
 printf '%s\n' "$@" >>"$STUB_LOG/seen"
 env | sed -n 's/^\(RCLONE_[^=]*\|LD_LIBRARY_PATH\)=.*/variable \1/p' >>"$STUB_LOG/seen"
+[ "$mode" != swap ] || printf 'plain text' >"$STUB_FILE"
 change() {
     size=$(wc -c <"$1")
     case $mode in
@@ -151,7 +156,7 @@ cat >"$STUB_LOG/input"
 if [ "$mode" = offline ]; then echo 'ssh: connect to host example-host port 22: Connection timed out' >&2; exit 255; fi
 [ $kind != put ] || change "$STUB_LOG/input"
 [ "$mode" != noise ] || printf 'Welcome\nstrongbox-file is here\n'
-HOME=$STUB_HOST exec sh -c "$*" <"$STUB_LOG/input"
+PATH=${STUB_SHIMS:+$STUB_SHIMS:}$PATH HOME=$STUB_HOST exec sh -c "$*" <"$STUB_LOG/input"
 '@
         $rclone = @'
 config=$2
@@ -169,9 +174,10 @@ case $mode in
 esac
 "$STUB_RCLONE" "$@"
 code=$?
-if [ "$command" = copyto ]; then
+if [ "$command" = rcat ]; then
     find "$STUB_HOST" -name '*.part' | while read -r part; do change "$part"; done
 fi
+case "$mode $*" in race*.sha256) printf kept >"$STUB_HOST/$STUB_RIVAL" ;; esac
 exit $code
 '@
         foreach ($tool in @{ ssh = $ssh; rclone = $rclone }.GetEnumerator()) {
@@ -242,11 +248,11 @@ exit $code
 
     # Each group runs this before each test, in the scope of the test.
     $newCase = {
-        $case = (New-Item -ItemType Directory -Path (Join-Path $TestDrive ([guid]::NewGuid()))).FullName
+        $caseFolder = (New-Item -ItemType Directory -Path (Join-Path $TestDrive ([guid]::NewGuid()))).FullName
         $files, $env:STUB_LOG, $env:STUB_HOST, $env:XDG_RUNTIME_DIR = 'files', 'log', 'host', 'run' | ForEach-Object {
-            (New-Item -ItemType Directory -Path (Join-Path $case $_)).FullName
+            (New-Item -ItemType Directory -Path (Join-Path $caseFolder $_)).FullName
         }
-        $env:STRONGBOX_HOME = Join-Path $case 'home'
+        $env:STRONGBOX_HOME = Join-Path $caseFolder 'home'
         Set-Mode 'normal'
         $token = "made-up-$([guid]::NewGuid().ToString('N'))"
         $settings = @(
@@ -316,6 +322,34 @@ Describe 'A backup place of kind <Kind>' -ForEach @{ Kind = 'ssh' }, @{ Kind = '
         Set-Content -LiteralPath $there -Value 'kept'
         (Get-Failure { Copy-ToPlace $place $file }).Text | Should -Match 'was not replaced'
         Get-Content -LiteralPath $there | Should -BeExactly 'kept'
+    }
+
+    It 'never replaces another file that appears just before the move' {
+        $env:STUB_RIVAL = "$($place.folder)/strongbox-1.age"
+        $shims = $env:STUB_SHIMS
+        if ($Kind -eq 'ssh') {
+            # The second file that the host saves to disk is the .sha256 file, right before the moves.
+            $race = (New-Item -ItemType Directory -Path (Join-Path $caseFolder 'race')).FullName
+            $file = Join-Path $race 'sync'
+            [System.IO.File]::WriteAllText($file, "#!/bin/sh`necho x >>`"`$STUB_LOG/syncs`"`n[ `$(wc -l <`"`$STUB_LOG/syncs`") -ne 2 ] || printf kept >`"`$HOME/`$STUB_RIVAL`"`n")
+            if (-not $IsWindows) { & /bin/chmod 755 $file }
+            $env:STUB_SHIMS = @($race, $shims).Where({ $_ }) -join [System.IO.Path]::PathSeparator
+        }
+        Set-Mode 'race'
+        try { $failure = Get-Failure { Copy-ToPlace $place (New-Backup 'strongbox-1.age') } } finally { $env:STUB_SHIMS = $shims }
+        $failure.Id | Should -BeExactly 'StrongboxPlaceFailed'
+        Get-Content -LiteralPath (Join-Path $env:STUB_HOST $env:STUB_RIVAL) | Should -BeExactly 'kept'
+        Get-AtHost | Should -BeExactly 'strongbox-1.age', 'strongbox-1.age.sha256'
+    }
+
+    It 'gets the bytes that were checked when the file here is swapped meanwhile' {
+        $env:STUB_FILE = New-Backup 'strongbox-1.age'
+        $sum = Get-Sum $env:STUB_FILE
+        Set-Mode 'swap'
+        Copy-ToPlace $place $env:STUB_FILE
+        Get-Content -LiteralPath $env:STUB_FILE | Should -BeExactly 'plain text'
+        Get-Sum (Join-Path $env:STUB_HOST $place.folder 'strongbox-1.age') | Should -BeExactly $sum
+        Get-AtHost | Should -BeExactly 'strongbox-1.age', 'strongbox-1.age.sha256'
     }
 
     It 'removes what a killed copy of the same file left' {
@@ -511,7 +545,7 @@ Describe 'The settings of rclone' {
 
     It 'are the only ones that rclone sees' {
         if (-not (Test-RealRclone)) { return }
-        $elsewhere = (New-Item -ItemType Directory -Path (Join-Path $case 'elsewhere')).FullName
+        $elsewhere = (New-Item -ItemType Directory -Path (Join-Path $caseFolder 'elsewhere')).FullName
         $env:RCLONE_CONFIG = Join-Path $elsewhere 'rclone.conf'
         $env:RCLONE_CONFIG_BOX_REMOTE = $elsewhere
         try { Copy-ToPlace (New-Place rclone) (New-Backup 'strongbox-1.age') }
@@ -519,6 +553,18 @@ Describe 'The settings of rclone' {
         Get-ChildItem -LiteralPath $elsewhere | Should -BeNullOrEmpty
         Get-AtHost | Should -Contain 'strongbox-1.age'
         Get-Log 'seen' | Select-String 'variable RCLONE_' | Should -BeNullOrEmpty
+    }
+
+    It 'must name the remote of a place before rclone starts' {
+        $place = New-Place rclone
+        $place.target = 'bxo'
+        $file = New-Backup 'strongbox-1.age'
+        foreach ($do in { Get-List $place }, { Copy-ToPlace $place $file }, { Read-FromPlace $place 'strongbox-1.age' }) {
+            $failure = Get-Failure $do
+            $failure.Id | Should -BeExactly 'StrongboxPlaceRefused'
+            $failure.Text | Should -Match "no remote named 'bxo'"
+        }
+        Get-Log 'calls' | Should -BeNullOrEmpty
     }
 
     It 'are asked for when there are none' {
@@ -600,6 +646,13 @@ Describe 'Set-StrongboxBackupPlace' {
         @{ Kind = 'rclone'; Target = 'box:'; Folder = 'a' }
         @{ Kind = 'rclone'; Target = 'box,remote=x'; Folder = 'a' }
         @{ Kind = 'rclone'; Target = '--config'; Folder = 'a' }
+        @{ Kind = 'rclone'; Target = 'c'; Folder = 'a' }
+        @{ Kind = 'rclone'; Target = 'C'; Folder = 'a' }
+        @{ Kind = 'rclone'; Target = ':local'; Folder = 'a' }
+        @{ Kind = 'rclone'; Target = ':local,x=y'; Folder = 'a' }
+        @{ Kind = 'rclone'; Target = 'a/b'; Folder = 'a' }
+        @{ Kind = 'rclone'; Target = './box'; Folder = 'a' }
+        @{ Kind = 'rclone'; Target = 'a\b'; Folder = 'a' }
         @{ Kind = 'ssh'; Target = 'example-host'; Folder = 'a/../b' }
         @{ Kind = 'ssh'; Target = 'example-host'; Folder = '~/a' }
         @{ Kind = 'ssh'; Target = 'example-host'; Folder = '/' }

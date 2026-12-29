@@ -13,7 +13,9 @@ function Copy-StrongboxToPlace {
         Copies one encrypted backup to a place, with <name>.sha256 beside it.
     .DESCRIPTION
         The copy gets its name only when its SHA-256 is that of the file here. A copy that is there
-        already is compared again. Another file under the name is never replaced and throws.
+        already is compared again. Another file under the name throws and is not replaced. The name
+        is looked at again right before the move; only a file that appears in that last moment at
+        an rclone place could still be replaced.
     #>
     param([Parameter(Mandatory)] [object] $Place, [Parameter(Mandatory)] [string] $Path)
     $ErrorActionPreference = 'Stop'
@@ -21,18 +23,13 @@ function Copy-StrongboxToPlace {
     if ($Place.direction -cne 'send') {
         throw (New-StrongboxError -Id 'StrongboxPlaceReadOnly' -Category PermissionDenied -Message "Nothing was copied to $(Get-StrongboxPlaceLabel $Place): it is set up for fetching only.")
     }
-    # The file stays open, so that on Windows nothing can change it during the copy.
-    $file = Open-StrongboxFileToSend -Path $Path
-    try {
-        $name = [System.IO.Path]::GetFileName($file.Name)
-        $hash = [System.Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($file)).ToLowerInvariant()
-        if ($Place.kind -ceq 'ssh') {
-            $null = Invoke-StrongboxPlaceScript -Place $Place -Script put -Name $name -Hash $hash -InputBytes ([System.IO.File]::ReadAllBytes($file.Name))
-        } else {
-            Copy-StrongboxToRclone -Place $Place -Path $file.Name -Name $name -Hash $hash
-        }
-    } finally {
-        $file.Dispose()
+    # What is checked, hashed and sent is this one array, so a file that changes meanwhile changes nothing.
+    $file = Read-StrongboxFileToSend -Path $Path
+    $hash = [System.Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData($file.Bytes)).ToLowerInvariant()
+    if ($Place.kind -ceq 'ssh') {
+        $null = Invoke-StrongboxPlaceScript -Place $Place -Script put -Name $file.Name -Hash $hash -InputBytes $file.Bytes
+    } else {
+        Copy-StrongboxToRclone -Place $Place -Name $file.Name -Hash $hash -Bytes $file.Bytes
     }
 }
 
@@ -98,37 +95,36 @@ function Assert-StrongboxBackupPlace {
     if ($Place.kind -ceq 'ssh' -and "$($Place.target)" -notmatch '\A[^-\s\x00-\x1f\x7f][^\s\x00-\x1f\x7f]*\z') {
         throw (& $refuse 'the host must be a name that ssh knows, without blanks and not starting with a dash.')
     }
-    # With a colon or a comma in it rclone would read more than a name.
+    # rclone takes a name with a slash for a local path, and one with a colon or a comma for a remote made on the spot.
     if ($Place.kind -ceq 'rclone' -and "$($Place.target)" -notmatch '\A[\w.+@][\w.+@ -]*(?<! )\z') {
         throw (& $refuse 'the target must be the name of a remote in the settings of rclone, without its colon.')
+    }
+    # Refused on Linux too, because the settings can move to Windows.
+    if ($Place.kind -ceq 'rclone' -and $Place.target.Length -eq 1) {
+        throw (& $refuse 'rclone on Windows reads a target of one letter as a drive of this device. Give the remote a longer name.')
     }
     if (-not "$($Place.folder)".Trim() -or "$($Place.folder)" -match '\A[\s~-]|[\x00-\x1f\x7f\\]|(\A|/)\.\.(/|\z)|\A/+\z') {
         throw (& $refuse "the folder must be a path with forward slashes and without '..', '~' or a dash at its start.")
     }
 }
 
-function Open-StrongboxFileToSend {
-    # Returns the open file. Throws for anything that is not a backup encrypted by age.
+function Read-StrongboxFileToSend {
+    # Returns Name and Bytes. Throws for anything that is not a backup encrypted by age.
     param([Parameter(Mandatory)] [string] $Path)
     # .NET does not follow PowerShell's current folder.
     $full = [System.IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path))
     $refuse = { param($Why) New-StrongboxError -Id 'StrongboxFileRefused' -Category InvalidArgument -Message "'$full' was not copied anywhere: $Why" }
-    if ([System.IO.Path]::GetFileName($full) -cnotmatch "\A$script:StrongboxPlaceFile\z") {
+    $name = [System.IO.Path]::GetFileName($full)
+    if ($name -cnotmatch "\A$script:StrongboxPlaceFile\z") {
         throw (& $refuse 'its name is not that of a backup: strongbox-*.age, vaultwarden-*.tar.age or syncdb-*.tar.age.')
     }
     if (-not [System.IO.File]::Exists($full)) { throw (& $refuse 'there is no such file.') }
-    $file = [System.IO.FileStream]::new($full, 'Open', 'Read', 'Read')
-    $good = $false
-    try {
-        $start = [byte[]]::new($script:StrongboxAgeStart.Length)
-        $read = $file.ReadAtLeast($start, $start.Length, $false)
-        $good = [System.Text.Encoding]::Latin1.GetString($start, 0, $read) -ceq $script:StrongboxAgeStart
-        if (-not $good) { throw (& $refuse 'it is not encrypted by age.') }
-        $file.Position = 0
-        $file
-    } finally {
-        if (-not $good) { $file.Dispose() }
+    $bytes = [System.IO.File]::ReadAllBytes($full)
+    $length = [Math]::Min($bytes.Length, $script:StrongboxAgeStart.Length)
+    if ([System.Text.Encoding]::Latin1.GetString($bytes, 0, $length) -cne $script:StrongboxAgeStart) {
+        throw (& $refuse 'it is not encrypted by age.')
     }
+    [pscustomobject]@{ Name = $name; Bytes = $bytes }
 }
 
 # What the host runs as: sh -c '<one of these>' strongbox '<folder>' '<file name>' '<SHA-256>'. None holds a single quote.
@@ -142,19 +138,25 @@ clean() { [ -z "$new" ] || rm -f "$new"; [ -z "$side" ] || rm -f "$side"; new=; 
 fits() { sum=$(sha256sum < "$1") && [ "${sum%% *}" = "$hash" ]; };
 trap clean EXIT;
 trap "exit 1" HUP INT PIPE TERM;
+other="Another file has this name there already, and it was not replaced.";
 mkdir -p "$folder" || exit 1;
 rm -f "$folder/.$name".??????;
 if [ -e "$folder/$name" ]; then
-  [ -f "$folder/$name" ] && fits "$folder/$name" || fail "Another file has this name there already, and it was not replaced.";
+  [ -f "$folder/$name" ] && fits "$folder/$name" || fail "$other";
 else
   new=$(mktemp "$folder/.$name.XXXXXX") && [ -f "$new" ] || fail "The temporary file could not be made.";
   cat > "$new" || fail "The copy could not be written.";
   fits "$new" || fail "The copy arrived incomplete or changed, so it was not kept.";
   sync "$new" || fail "The copy could not be saved to disk, so it was not kept.";
+  [ ! -e "$folder/$name" ] || fits "$folder/$name" || fail "$other";
 fi;
 side=$(mktemp "$folder/.$name.XXXXXX") && [ -f "$side" ] || fail "The temporary file could not be made.";
 echo "$hash  $name" > "$side" && sync "$side" && mv -f "$side" "$folder/$name.sha256" || fail "The .sha256 file could not be written.";
-[ -z "$new" ] || mv -f "$new" "$folder/$name" || fail "The copy could not be moved into place.";
+if [ -n "$new" ]; then
+  mv -n "$new" "$folder/$name";
+  [ -f "$folder/$name" ] || fail "The copy could not be moved into place.";
+  [ ! -e "$new" ] || fits "$folder/$name" || fail "$other";
+fi;
 sync "$folder" || fail "The copy is in place, but that could not be saved to disk."
 '@
         list = @'
@@ -199,9 +201,11 @@ function Invoke-StrongboxPlaceScript {
 }
 
 function Copy-StrongboxToRclone {
-    param([object] $Place, [string] $Path, [string] $Name, [string] $Hash)
+    param([object] $Place, [string] $Name, [string] $Hash, [byte[]] $Bytes)
     $label = Get-StrongboxPlaceLabel $Place
-    $there = @([System.Text.Encoding]::UTF8.GetString((Get-StrongboxRcloneList -Place $Place)).Split("`n").Trim())
+    $list = { @([System.Text.Encoding]::UTF8.GetString((Get-StrongboxRcloneList -Place $Place)).Split("`n").Trim()) }
+    $other = { New-StrongboxError -Id 'StrongboxPlaceFailed' -Category ResourceExists -Message "Another file has the name '$Name' at $label already, and it was not replaced." }
+    $there = @(& $list)
     # What a killed copy of this file left.
     foreach ($left in $there -cmatch "\A\.$([regex]::Escape($Name))\.[0-9a-f]{32}\.part\z") {
         $null = Invoke-StrongboxRclone -Place $Place -Arguments 'deletefile', (Get-StrongboxRclonePath $Place $left)
@@ -213,17 +217,20 @@ function Copy-StrongboxToRclone {
     try {
         if (-not $isThere) {
             $isPart = $true
-            $null = Invoke-StrongboxRclone -Place $Place -Arguments 'copyto', $Path, (Get-StrongboxRclonePath $Place $checked)
+            $null = Invoke-StrongboxRclone -Place $Place -Arguments 'rcat', "--size=$($Bytes.Length)", (Get-StrongboxRclonePath $Place $checked) -InputBytes $Bytes -InputIsEncrypted
         }
         # --download hashes the bytes that come back and not what the remote says about them.
         $answer = (Invoke-StrongboxRclone -Place $Place -Arguments 'hashsum', 'sha256', '--download', (Get-StrongboxRclonePath $Place $checked)).Output
         if (-not [System.Text.Encoding]::UTF8.GetString($answer).StartsWith("$Hash ", [StringComparison]::Ordinal)) {
-            if ($isThere) { throw (New-StrongboxError -Id 'StrongboxPlaceFailed' -Category ResourceExists -Message "Another file has the name '$Name' at $label already, and it was not replaced.") }
+            if ($isThere) { throw (& $other) }
             throw (New-StrongboxError -Id 'StrongboxPlaceFailed' -Category InvalidData -Message "The copy of '$Name' arrived at $label incomplete or changed, so it was not kept.")
         }
+        if (-not $isThere -and (& $list) -ccontains $Name) { throw (& $other) }
         # The .sha256 file comes first, so a copy with its name always has one.
         $null = Invoke-StrongboxRclone -Place $Place -Arguments 'rcat', (Get-StrongboxRclonePath $Place "$Name.sha256") -InputBytes ([System.Text.Encoding]::ASCII.GetBytes("$Hash  $Name`n"))
         if (-not $isThere) {
+            # moveto replaces what it finds.
+            if ((& $list) -ccontains $Name) { throw (& $other) }
             $null = Invoke-StrongboxRclone -Place $Place -Arguments 'moveto', (Get-StrongboxRclonePath $Place $checked), (Get-StrongboxRclonePath $Place $Name)
             $isPart = $false
         }
@@ -261,12 +268,16 @@ function Invoke-StrongboxRclone {
         [Parameter(Mandatory)] [object] $Place,
         [Parameter(Mandatory)] [string[]] $Arguments,
         [byte[]] $InputBytes,
+        [switch] $InputIsEncrypted,
         [int[]] $Accept = 0
     )
     $label = Get-StrongboxPlaceLabel $Place
     $settings = Read-StrongboxLocalSecret -Name 'rclone-config'
     if (-not $settings) {
         throw (New-StrongboxError -Id 'StrongboxPlaceRefused' -Category ResourceUnavailable -Message "$label cannot be used: this device has no settings for rclone. Set-StrongboxBackupPlace saves them.")
+    }
+    if ($Place.target -cnotin (Get-StrongboxRcloneRemote -Text ([System.Text.Encoding]::UTF8.GetString($settings)))) {
+        throw (New-StrongboxError -Id 'StrongboxPlaceRefused' -Category ObjectNotFound -Message "$label cannot be used: the settings of rclone on this device have no remote named '$($Place.target)'.")
     }
 
     # Any RCLONE_ variable could name other settings or a log file.
@@ -281,7 +292,7 @@ function Invoke-StrongboxRclone {
     try {
         $file = Join-Path $folder 'rclone.conf'
         Write-StrongboxPrivateFile -Path $file -Bytes $settings
-        $result = Invoke-StrongboxTool -Tool rclone -Arguments (@('--config', $file, '--ask-password=false') + $Arguments) -InputBytes $InputBytes -Environment $variables
+        $result = Invoke-StrongboxTool -Tool rclone -Arguments (@('--config', $file, '--ask-password=false') + $Arguments) -InputBytes $InputBytes -InputIsEncrypted:$InputIsEncrypted -Environment $variables
         # Without the file there is only no new token to mask.
         try { $after = [System.IO.File]::ReadAllText($file) } catch { }
     } finally {
@@ -294,6 +305,12 @@ function Invoke-StrongboxRclone {
     }
     $why = Hide-StrongboxInput -Text $result.ErrorText -Pieces (Get-StrongboxRcloneSecret -Text ([System.Text.Encoding]::UTF8.GetString($settings)), $after)
     throw (New-StrongboxError -Id 'StrongboxPlaceFailed' -Category ConnectionError -Message "$label did not do what was asked: rclone ended with exit code $($result.ExitCode). $why".Trim())
+}
+
+function Get-StrongboxRcloneRemote {
+    # Returns the names of the remotes in the settings.
+    param([AllowEmptyString()] [string] $Text)
+    [regex]::Matches($Text, '(?m)^[ \t]*\[([^\]\r\n]+)\]').ForEach({ $_.Groups[1].Value.Trim() })
 }
 
 function Get-StrongboxRcloneSecret {

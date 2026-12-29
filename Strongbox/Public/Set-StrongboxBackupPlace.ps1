@@ -32,7 +32,7 @@ function Set-StrongboxBackupPlace {
 
     if ($newPlace.kind -ceq 'rclone') {
         $settings = Read-StrongboxRcloneSettings
-        $remotes = @([regex]::Matches($settings, '(?m)^[ \t]*\[([^\]\r\n]+)\]').ForEach({ $_.Groups[1].Value.Trim() }))
+        $remotes = @(Get-StrongboxRcloneRemote -Text $settings)
         $needed = @($Target) + @(Get-StrongboxBackupPlace | Where-Object kind -CEQ 'rclone' | ForEach-Object target)
         $lacking = @($needed | Select-Object -Unique | Where-Object { $_ -cnotin $remotes })
         if ($lacking) {
