@@ -146,13 +146,25 @@ libc = ctypes.CDLL(None)
 header, data = (ctypes.c_uint32 * 2)(0x20080522, 0), (ctypes.c_uint32 * 6)()
 libc.capget(header, data)
 print("capabilities", sum(data), sum(libc.prctl(23, number, 0, 0, 0) for number in range(41)))
-print("root", " ".join(sorted(os.listdir("/"))))
+# In the unit: every path outside the folders of programs. Below a shown folder it stops.
+def walk(folder):
+    for entry in sorted(os.scandir(folder), key=lambda entry: entry.path):
+        if entry.path in ("/usr", "/nix/store", "/lib", "/lib64", "/bin", "/sbin"):
+            continue
+        print("path", entry.path)
+        if entry.is_dir(follow_symlinks=False) and entry.path != os.path.dirname(sys.argv[0]):
+            walk(entry.path)
+if len(sys.argv) > 3:
+    walk("/")
 def is_open(number):
     try:
         os.fstat(number)
         return True
     except OSError:
         return False
+for number in range(3, 1000):
+    if is_open(number):
+        print("extra file", number, os.fstat(number))
 print("open files", [number for number in range(1000) if is_open(number)], flush=True)
 servers = []
 for address, port in zip(("127.0.0.1", "0.0.0.0"), sys.argv[2:]):
@@ -230,7 +242,21 @@ for row in "${inside[@]}"; do check "$row reached" line "$out" "$row reached"; d
 for row in "${outside[@]}"; do check "$row not reached" line "$out" "$row not reached"; done
 check 'no capability' line "$out" 'capabilities 0 0'
 check 'no open file but its input and output' line "$out" 'open files [0, 1, 2]'
-check 'no folder of the device but the shown ones' not grep -qE '^root .*\b(proc|sys|dev|run|root|mnt|home)\b' "$out"
+grep '^extra file' "$out"
+# Allowed are the shown paths, the folders on the way to them and the files that own-network makes.
+only_shown() {
+    local path place found=0
+    while read -r _ path; do
+        for place in "$work/shown" "$work/single" /nix/store \
+            /etc/hosts /etc/resolv.conf /etc/ssl/certs/ca-certificates.crt; do
+            [[ $place/ != "$path"/* ]] || continue 2
+        done
+        echo "  seen: $path"
+        found=1
+    done < <(grep '^path ' "$out")
+    return "$found"
+}
+check 'no path of the device but the shown ones' only_shown
 echo 'Into it:'
 check 'the metrics port reached from this device' from_here "127.0.0.1:$metrics"
 check "the metrics port not reached at $own" not from_here "$own:$metrics"
