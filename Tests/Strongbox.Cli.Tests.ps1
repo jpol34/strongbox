@@ -588,7 +588,10 @@ function Get-StubVersion { "$($MyInvocation.MyCommand.Module.Version)" }
     }
 
     It '61. refuses the command name <_>' -ForEach '../outside', '..\outside', 'commands/../madeup', '*', 'made*', 'madeup.ps1' {
-        $run = Invoke-Pwsh '-File', $copy, $_
+        # On Linux the shell of this test turns '*' into file names, unless the folder is empty.
+        $empty = New-Item -ItemType Directory -Path (Join-Path $TestDrive 'empty') -Force
+        Push-Location -LiteralPath $empty
+        try { $run = Invoke-Pwsh '-File', $copy, $_ } finally { Pop-Location }
         $run.Output | Should -Match ('Unknown command: ' + [regex]::Escape($_))
         $run.Output | Should -Not -Match 'ran outside|1\.2\.3:'
         $run.ExitCode | Should -Be 1
