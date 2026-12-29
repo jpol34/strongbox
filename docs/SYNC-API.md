@@ -143,6 +143,8 @@ The list that counts, with its signature. Three things that only grow with every
 - which of them are **former here**: each that stands in `former` of a list it took, and each that was on one list it took and is no member of a later one. A list that has such an ID as a member again does not change this
 - every vault key
 
+These three are stored as one, written in one step and restored from a backup only together. A device that got back an older state without them would hold the key of a list and not know whom that list removed, and its next list could give that key to the removed device.
+
 And the hashes that it keeps as vouched for: those of a list it takes, in their order, and behind them those it kept before. It keeps the first 2,000.
 
 ### The start of each run
@@ -790,7 +792,7 @@ A device that leaves asks the server nothing. It keeps its vault, its open recor
 |---|---|
 | Nobody becomes a member, stays one or brings a vault key without the owner key | "The list", signature; "Which list counts" |
 | A device that was removed gets no new vault key, and an honest server refuses its token at once | "Making a list"; "Transport and sign-in", device token |
-| A removal that one device knows of is not undone there, whatever list comes later | "What a device keeps", former here; "The start of each run", point 4 |
+| A removal that one device knows of is not undone there, whatever list comes later | "What a device keeps", former here, stored with the keys; "The start of each run", point 4 |
 | What a device writes after its removal is taken by no device that has the new list | "What a signature is worth" |
 | Once every member has the new list, a removed device can read nothing that is written | "The start of each run", a device seals with one key only |
 | A removal is done or not done, wherever it is broken off | "Removing a device" |
