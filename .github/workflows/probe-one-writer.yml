@@ -1,0 +1,47 @@
+name: Probe one writer
+
+on:
+  push:
+    branches: [lapis-server]
+    paths: ['Tests/probe/**']
+
+jobs:
+  probe:
+    name: ${{ matrix.os }} ${{ matrix.authentication }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            authentication: None
+          - os: ubuntu-latest
+            authentication: None
+          - os: ubuntu-latest
+            authentication: Password
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install SecretManagement and SecretStore
+        shell: pwsh
+        run: |
+          Install-Module -Name Microsoft.PowerShell.SecretManagement -Force -Scope CurrentUser
+          Install-Module -Name Microsoft.PowerShell.SecretStore -Force -Scope CurrentUser
+          Get-Module -ListAvailable Microsoft.PowerShell.Secret* | Format-Table Name, Version
+
+      - name: Small round
+        shell: pwsh
+        run: ./Tests/probe/Invoke-OneWriterProbe.ps1 -Authentication ${{ matrix.authentication }} -Rounds 1 -Callers 2 -Saves 2 -SkipSideProbes
+
+      - name: Full probe
+        shell: pwsh
+        run: ./Tests/probe/Invoke-OneWriterProbe.ps1 -Authentication ${{ matrix.authentication }} -ReportPath probe-report.json
+
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-${{ matrix.os }}-${{ matrix.authentication }}
+          path: probe-report.json
+          if-no-files-found: ignore
