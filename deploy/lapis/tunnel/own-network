@@ -4,8 +4,9 @@
 # pasta joins the network from outside. Out of there the program reaches:
 #   - each --port on 127.0.0.1, which is the same port of this device
 #   - the resolvers and the addresses of Cloudflare's edge below, over IPv4
-# Everything else has no route: the other ports of this device, the home network and the rest of
-# the internet. The program sees /usr, /nix/store, itself and each --show, all of it read-only, so
+# Everything else has no route, and a filter refuses it to a program that names the interface
+# instead: the other ports of this device, the home network and the rest of the internet. The
+# program sees /usr, /nix/store, itself and each --show, all of it read-only, so
 # also no socket file of another service. It has no /proc, /dev or /tmp. Of its own ports only
 # --metrics can be reached from this device.
 #
@@ -138,12 +139,26 @@ if ! [[ $line =~ ^[0-9]+$ ]]; then
     fail "pasta cannot make a network of its own (code $?); its message is in the log"
 fi
 
-# There is no default route, so an address that is not named here cannot be reached. The last line
-# keeps the program from making a user namespace, in which it would have capabilities again.
+# There is no default route, so an ordinary attempt at an address that is not named here fails at
+# once. That stops nobody who names the interface (SO_BINDTODEVICE, IP_UNICAST_IF): without a route the
+# kernel takes every address to be on that link. The policies refuse those. The one that blocks holds
+# for every interface but lo, which the kernel leaves out, and disable_xfrm would turn it off. The
+# program has no capability to change them, and may make no user namespace in which it would have one.
 nsenter --target "$child" --user --net --preserve-credentials sh -c '
     link=$1 inner=$2 gateway=$3
     shift 3
     say() { echo "own-network: $1" >&2; exit 3; }
+    policy() { ip xfrm policy add dir out "$@" || say "the filter for addresses cannot be set"; }
+    policy src 0.0.0.0/0 dst 0.0.0.0/0 action block priority 100
+    [ ! -e /proc/net/if_inet6 ] || policy src ::/0 dst ::/0 action block priority 100
+    for range; do policy src 0.0.0.0/0 dst "$range" dev "$link" action allow priority 10; done
+    for name in all "$link"; do
+        echo 0 >"/proc/sys/net/ipv4/conf/$name/disable_xfrm" || say "the filter for addresses cannot be turned on"
+    done
+    case $(ip xfrm policy get dir out src 0.0.0.0/0 dst 0.0.0.0/0) in
+        *"action block"*) ;;
+        *) say "the filter for addresses is not there" ;;
+    esac
     ip link set "$link" up && ip address add "$inner" dev "$link" || say "the network cannot be set up"
     for range; do ip route add "$range" via "$gateway" || say "the routes cannot be set"; done
     echo 0 >/proc/sys/user/max_user_namespaces || say "user namespaces cannot be turned off"
@@ -155,6 +170,8 @@ case $? in
 esac
 # A number that still belongs to the sandbox now did so at each step above.
 is_ours || fail 'the sandbox ended before its program was started'
+# The held process stays when bwrap ends, and would start the program.
+[[ " $(jobs -rp | tr '\n' ' ')" == *" $sandbox "* ]] || fail 'bwrap ended before the program was started'
 rm -rf "${work:?}"
 work=''
 

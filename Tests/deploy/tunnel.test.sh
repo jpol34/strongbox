@@ -476,10 +476,13 @@ import http.server, ssl, sys
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
+        body = b'"2030-01-01T00:00:00.000000Z"'
         self.send_response(530 if self.headers["Host"].startswith("sync") else 200)
         self.send_header("cf-ray", "made-up-ray")
+        # Python ends TLS without a word, which curl takes for a broken answer when no length is given.
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
-        self.wfile.write(b'"2030-01-01T00:00:00.000000Z"')
+        self.wfile.write(body)
     def log_message(self, *arguments):
         pass
 
@@ -503,19 +506,25 @@ done
 exec "$real_curl" -q \${TRUST:+--cacert "\$TRUST"} --connect-to "::127.0.0.1:$(cat "$work/port")" "\${arguments[@]}"
 STUB
     set_names 'DOMAIN=https://vault.example' 'SYNC_DOMAIN=none'
-    bad_name "real curl, a certificate that nobody trusts" 'DOMAIN has a wrong certificate'
+    # Prints what the check said when a row fails.
+    real_name() {
+        local before=$failed
+        "$@"
+        [ "$failed" -eq "$before" ] || echo "    the check said: $said"
+    }
+    real_name bad_name "real curl, a certificate that nobody trusts" 'DOMAIN has a wrong certificate'
     export TRUST=$work/certificate
-    bad_name "real curl, a server on this device" 'DOMAIN was answered from a local address'
+    real_name bad_name "real curl, a server on this device" 'DOMAIN was answered from a local address'
     sed -i 's/^    \[\[ \$1 =~ ^172.*/    return 1/; s/ | 127\.\*//' "$tunnel/checks/public-names"
     names
-    check "real curl, with this device taken for outside" says 'note DOMAIN answers from outside'
+    real_name check "real curl, with this device taken for outside" says 'note DOMAIN answers from outside'
     set_names 'DOMAIN=https://sync.example' 'SYNC_DOMAIN=none'
-    bad_name "real curl, the name is not in the certificate" 'DOMAIN has a wrong certificate'
+    real_name bad_name "real curl, the name is not in the certificate" 'DOMAIN has a wrong certificate'
     kill "$server"
     wait "$server" 2>/dev/null
     server=''
     set_names 'DOMAIN=https://vault.example' 'SYNC_DOMAIN=none'
-    bad_name "real curl, nobody listens" 'DOMAIN gives no answer'
+    real_name bad_name "real curl, nobody listens" 'DOMAIN gives no answer'
 fi
 
 echo "  $passed passed, $failed failed"

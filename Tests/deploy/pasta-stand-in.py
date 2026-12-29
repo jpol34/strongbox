@@ -1,8 +1,9 @@
 #!/usr/bin/python3
 # Stands in for pasta (passt 2026_07_16) that joins namespaces by path: the same rights at the same
-# steps and a device of the same kind, with nobody at the other end of it. PASTA_LOG names a file
-# for the arguments.
-import ctypes, fcntl, os, platform, signal, struct, sys, time
+# steps and a device of the same kind. Nothing is passed on. PASTA_LOG names a file for the arguments.
+# PASTA_FRAMES names one for what the device gets, a line "<protocol> <address> <port>" for each
+# packet; ARP is answered for every address, as pasta does.
+import ctypes, fcntl, os, platform, select, signal, socket, struct, sys
 
 libc = ctypes.CDLL(None, use_errno=True)
 
@@ -24,6 +25,7 @@ if "PASTA_LOG" in os.environ:
     with open(os.environ["PASTA_LOG"], "w") as log:
         log.write("\n".join(arguments) + "\n")
 os.closerange(3, 1000)
+frames = open(os.environ["PASTA_FRAMES"], "a", buffering=1) if "PASTA_FRAMES" in os.environ else None
 alone = {"--foreground", "--quiet", "--ipv4-only", "--no-map-gw", "--no-dhcp", "--no-icmp", "--host-lo-to-ns-lo"}
 valued = {"--address", "--gateway", "--dns", "--search", "--ns-ifname", "--tcp-ports", "--udp-ports", "--udp-ns",
           "--tcp-ns", "--pid", "--userns", "--netns"}
@@ -54,6 +56,22 @@ if os.system("ip link set lo up"):
 keep(10, 21)
 os.write(pid_file, f"{os.getpid()}\n".encode())
 os.close(pid_file)
+own_mac = b"\x02\0\0\0\0\1"
 while os.path.exists(value["--netns"]):
-    time.sleep(1)
+    if not select.select([tap], [], [], 1)[0]:
+        continue
+    try:
+        frame = os.read(tap, 65535)
+    except OSError:
+        continue
+    kind, packet = frame[12:14], frame[14:]
+    if kind == b"\x08\x06" and packet[6:8] == b"\0\1" and packet[24:28] != socket.inet_aton(value["--address"].split("/")[0]):
+        os.write(tap, frame[6:12] + own_mac + kind + packet[:6] + b"\0\2" + own_mac + packet[24:28] + packet[8:18])
+    elif kind == b"\x08\0" and frames:
+        rest = packet[(packet[0] & 15) * 4:]
+        port = struct.unpack("!H", rest[2:4])[0] if packet[9] in (6, 17) else 0
+        print(packet[9], socket.inet_ntoa(packet[16:20]), port, file=frames)
+    elif kind == b"\x86\xdd" and frames:
+        port = struct.unpack("!H", packet[42:44])[0] if packet[6] in (6, 17) else 0
+        print(packet[6], socket.inet_ntop(socket.AF_INET6, packet[24:40]), port, file=frames)
 print("Namespace is gone, exiting", file=sys.stderr)

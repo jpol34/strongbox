@@ -68,14 +68,8 @@ listener=$!
 soon [ -S "$work/hidden/socket" ]
 cat >"$work/look" <<'PY'
 #!/usr/bin/python3
-import ctypes, os, socket, subprocess, sys
-socket_file, folder, file = sys.argv[1:4]
-print("root", " ".join(sorted(os.listdir("/"))))
-print("arguments", sys.argv[1:])
-print("stdin", len(sys.stdin.read()))
-print("place", os.getcwd(), "user", os.getuid(), "first", os.getpid() == 1)
-print("resolvers", open("/etc/resolv.conf").read().split())
-print("localhost", socket.gethostbyname("localhost"))
+import os
+# What it was started with. ctypes opens a file of its own, so it is loaded after this.
 def is_open(number):
     try:
         os.fstat(number)
@@ -83,6 +77,14 @@ def is_open(number):
     except OSError:
         return False
 print("open files", [number for number in range(1000) if is_open(number)])
+import ctypes, socket, subprocess, sys
+socket_file, folder, file = sys.argv[1:4]
+print("root", " ".join(sorted(os.listdir("/"))))
+print("arguments", sys.argv[1:])
+print("stdin", len(sys.stdin.read()))
+print("place", os.getcwd(), "user", os.getuid(), "first", os.getpid() == 1)
+print("resolvers", open("/etc/resolv.conf").read().split())
+print("localhost", socket.gethostbyname("localhost"))
 try:
     socket.socket(socket.AF_UNIX).connect(socket_file)
     print("socket file reached")
@@ -169,6 +171,106 @@ done
 for option in --no-map-gw --ipv4-only --no-icmp; do
     check "pasta gets $option" line "$PASTA_LOG" "$option"
 done
+# What leaves when the program names the interface itself. pasta's stand-in notes each packet that it
+# gets, because the sender of a datagram learns nothing.
+cat >"$work/leave" <<'PY'
+#!/usr/bin/python3
+import socket, struct, subprocess, sys, time
+index = socket.if_nametoindex("own0")
+# The kernel gives own0 an IPv6 address of its own, which can be used a moment later.
+for _ in range(100):
+    found = subprocess.run(["ip", "-6", "-o", "address", "show", "dev", "own0"], capture_output=True, text=True).stdout
+    if not found or "tentative" not in found:
+        break
+    time.sleep(0.1)
+print("IPv6", "ready" if found else "absent")
+def attempt(way, kind, address):
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    where = (address, 9, 0, index if address.startswith(("fe80", "ff")) else 0) if family == socket.AF_INET6 else (address, 9)
+    extra = []
+    with socket.socket(family, socket.SOCK_STREAM if kind == "tcp" else socket.SOCK_DGRAM) as client:
+        client.setblocking(False)
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        if way == "device":
+            client.setsockopt(socket.SOL_SOCKET, 25, b"own0")
+        elif way == "unicast" and family == socket.AF_INET:
+            client.setsockopt(socket.IPPROTO_IP, 50, struct.pack("!I", index))
+        elif way == "unicast":
+            client.setsockopt(socket.IPPROTO_IPV6, 76, struct.pack("!I", index))
+        elif way == "message":
+            extra = [(socket.IPPROTO_IP, 8, struct.pack("=i4s4s", index, bytes(4), bytes(4)))]
+        elif way == "multicast":
+            client.setsockopt(socket.IPPROTO_IP, 32, struct.pack("=4s4si", bytes(4), bytes(4), index))
+        elif way == "source":
+            client.bind(("192.0.2.2", 0))
+        if kind == "tcp":
+            try:
+                client.connect(where)
+            except BlockingIOError:
+                pass
+        else:
+            client.sendmsg([b"x"], extra, 0, where)
+for address in sys.argv[1:]:
+    for way, kind in ("plain", "tcp"), ("plain", "udp"), ("device", "tcp"), ("device", "udp"), ("unicast", "udp"), \
+            ("message", "udp"), ("multicast", "udp"), ("source", "tcp"), ("source", "udp"):
+        if ":" in address and way in ("message", "multicast", "source"):
+            continue
+        try:
+            attempt(way, kind, address)
+            print(address, way, kind, "sent")
+        except OSError as error:
+            print(address, way, kind, error.strerror)
+for name, arguments in ("raw", (socket.AF_INET, socket.SOCK_RAW, 255)), ("packet", (socket.AF_PACKET, socket.SOCK_RAW, 768)):
+    try:
+        socket.socket(*arguments).close()
+        print("socket", name, "made")
+    except OSError:
+        print("socket", name, "refused")
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+    try:
+        client.setsockopt(socket.IPPROTO_IP, 17, bytes(168))
+        print("a policy of its own is taken")
+    except OSError as error:
+        print("a policy of its own:", error.strerror)
+# lo stays usable.
+with socket.create_server(("127.0.0.1", 0)) as server:
+    socket.create_connection(server.getsockname()[:2], 5).close()
+    print("lo works")
+PY
+chmod +x "$work/leave"
+allowed=(198.41.192.7 198.41.219.10 1.1.1.1 1.0.0.1)
+refused=("${own:-10.0.0.2}" 10.0.0.1 172.16.0.1 192.168.1.1 169.254.169.254 100.64.0.1 203.0.113.1 8.8.8.8 162.159.1.1
+    192.0.2.1 192.0.2.3 198.41.224.1 224.0.0.251 239.255.255.250 255.255.255.255 fe80::1 ff02::fb 2606:4700:a0::1)
+: >"$work/frames"
+PASTA_FRAMES=$work/frames "${run[@]}" --port 20771 -- "$work/leave" "${allowed[@]}" "${refused[@]}" 127.0.0.1 >"$work/out" 2>&1
+check "the program that names the interface ran to its end" line "$work/out" 'lo works'
+for address in "${allowed[@]}"; do
+    for way in 'plain tcp' 'plain udp' 'device tcp' 'device udp' 'unicast udp'; do
+        check "$address, $way: it is sent" line "$work/out" "$address $way sent"
+    done
+    for number in 6 17; do check "$address: protocol $number leaves" soon line "$work/frames" "$number $address 9"; done
+done
+for address in "${refused[@]}"; do
+    case $address in
+        224.* | 239.*) ways=('device tcp' 'device udp' 'message udp' 'multicast udp' 'source udp') ;;
+        # Without a route IPv6 refuses an address even when the interface is named.
+        2606:*) ways=() ;;
+        *:*) if has "$work/out" 'IPv6 ready'; then ways=('device udp' 'unicast udp'); else ways=(); fi ;;
+        *) ways=('device tcp' 'device udp' 'unicast udp' 'message udp') ;;
+    esac
+    for way in ${ways[@]+"${ways[@]}"}; do
+        check "$address, $way: it is refused" line "$work/out" "$address $way Operation not permitted"
+    done
+    check "$address: it was tried" line <(cut -d ' ' -f 1-3 "$work/out") "$address device udp"
+    check "$address: nothing is sent" not grep -q "^$address .* sent$" "$work/out"
+    check "$address: nothing leaves" not grep -qF " $address " "$work/frames"
+done
+check "127.0.0.1 with the interface named is refused" line "$work/out" '127.0.0.1 device udp Operation not permitted'
+only_allowed() { ! grep -vE '^(6|17) (198\.41\.192\.7|198\.41\.219\.10|1\.1\.1\.1|1\.0\.0\.1) 9$' "$work/frames"; }
+check "nothing else leaves" only_allowed
+for name in raw packet; do check "it makes no $name socket" line "$work/out" "socket $name refused"; done
+check "it can give a socket no policy of its own" line "$work/out" 'a policy of its own: Operation not permitted'
+
 printf '#!/usr/bin/env bash\nexit 0\n' >"$work/look-well"
 chmod +x "$work/look-well"
 "${run[@]}" --port 20771 -- "$work/look-well" >"$work/out" 2>&1
@@ -268,7 +370,8 @@ mv "$work/pasta" "$work/tools/pasta"
 refuses() {
     local text=$1 name=$2
     shift 2
-    "${run[@]}" "$@" >"$work/out" 2>&1
+    # A program that starts after all would stay.
+    timeout -k 5 20 "${run[@]}" "$@" >"$work/out" 2>&1
     check "$name: it ends with an error" [ $? -ne 0 ]
     check "$name: the reason is named" grep -q "^own-network: .*$text" "$work/out"
     check "$name: in one line" [ "$(grep -c '^own-network: ' "$work/out")" -eq 1 ]
@@ -322,6 +425,12 @@ check "bwrap fails: its own message is there" has "$work/out" 'bwrap: No permiss
 broken nsenter 'nsenter fails' 'nsenter cannot join' 'exit 1'
 broken ip 'no address' 'the network cannot be set up' '[ "$2 $5" != "add own0" ] || exit 1' "exec $(real ip) \"\$@\""
 broken ip 'no route' 'the routes cannot be set' '[ "$1" != route ] || exit 1' "exec $(real ip) \"\$@\""
+broken ip 'no filter' 'the filter for addresses cannot be set' '[ "$1 $3" != "xfrm add" ] || exit 1' "exec $(real ip) \"\$@\""
+broken ip 'no filter that lets through' 'the filter for addresses cannot be set' '[[ $* != "xfrm policy add"*allow* ]] || exit 1' "exec $(real ip) \"\$@\""
+broken ip 'a filter that is not there' 'the filter for addresses is not there' '[[ $* != "xfrm policy add"*block* ]] || exit 0' "exec $(real ip) \"\$@\""
+# The network of the program is ready, and bwrap's outer process is gone.
+broken nsenter 'bwrap is killed at the last step' 'bwrap ended before the program was started' \
+    "$(real nsenter) \"\$@\" || exit" 'pkill -KILL --parent "$PPID" -x bwrap'
 
 # bwrap itself fails when a path cannot be shown, after it has reported.
 mkdir "$work/shown/closed"

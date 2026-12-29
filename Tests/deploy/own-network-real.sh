@@ -8,6 +8,8 @@
 # It needs no root, works beside the running tunnel and removes what it made. Every server is a
 # made-up one. Only --outside goes out: it looks up the names of Cloudflare's edge at 1.1.1.1 and
 # opens connections to the edge and to 8.8.8.8, without sending anything over them.
+# A filter that fails lets the word "named" out to the forbidden addresses, two of which are for all
+# devices of the network.
 set -u
 export LC_ALL=C
 go_out=''
@@ -64,7 +66,8 @@ soon() {
 }
 line() { grep -qxF -- "$2" "$1" 2>/dev/null; }
 
-# serve <address:port or path>...: answers "made-up" over TCP and UDP, or on a socket file.
+# serve <address:port or path>...: answers "made-up" over TCP and UDP, or on a socket file. It tells of
+# each datagram that says "named", because its sender may learn nothing.
 cat >"$work/serve.py" <<'PY'
 import selectors, socket, sys
 choose = selectors.DefaultSelector()
@@ -92,12 +95,16 @@ while True:
                 pass
             client.close()
         else:
-            key.fileobj.sendto(b"made-up", key.fileobj.recvfrom(100)[1])
+            data, sender = key.fileobj.recvfrom(100)
+            if data == b"named":
+                print("got named", "%s:%d" % key.fileobj.getsockname(), flush=True)
+            key.fileobj.sendto(b"made-up", sender)
 PY
 
 # look.py <rows> [metrics port] [inner port]: tries each row and prints what came of it. With ports it
 # then listens there and stays until it is asked to end. What is shown to it is read-only, so its
 # output is the only way out.
+# A row with "-device" or "-unicast" names the interface of the tunnel, which only the program has.
 cat >"$work/shown/look.py" <<'PY'
 #!/usr/bin/python3
 import os
@@ -147,13 +154,37 @@ def reached(kind, where):
     except OSError:
         return False
 
+def named(kind, where):
+    kind, way = kind.split("-")
+    address, port = where.rsplit(":", 1)
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM if kind == "tcp" else socket.SOCK_DGRAM) as client:
+            client.settimeout(5)
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            if way == "device":
+                client.setsockopt(socket.SOL_SOCKET, 25, b"own0")
+            else:
+                client.setsockopt(socket.IPPROTO_IP, 50, socket.if_nametoindex("own0").to_bytes(4, "big"))
+            if kind == "tcp":
+                client.connect((address, int(port)))
+            else:
+                client.sendto(b"named", (address, int(port)))
+            return "sent"
+    except PermissionError:
+        return "refused"
+    except OSError as error:
+        return f"not refused: {error}"
+
 def end(*_):
     print("asked", flush=True)
     os._exit(0)
 signal.signal(signal.SIGTERM, end)
 for row in open(sys.argv[1]).read().splitlines():
     kind, where = row.split()
-    print(kind, where, "reached" if reached(kind, where) else "not reached", flush=True)
+    if "-" in kind:
+        print(kind, where, named(kind, where), flush=True)
+    else:
+        print(kind, where, "reached" if reached(kind, where) else "not reached", flush=True)
 libc = ctypes.CDLL(None)
 header, data = (ctypes.c_uint32 * 2)(0x20080522, 0), (ctypes.c_uint32 * 6)()
 libc.capget(header, data)
@@ -211,6 +242,18 @@ for row in "tcp 192.0.2.1:$everywhere" "tcp 192.0.2.2:$one"; do
     outside+=("$row")
     echo "$row" >>"$work/shown/rows"
 done
+# Each of these addresses again, and one that stands for many, by the name of the interface. 192.0.2.2 is
+# the program itself.
+refused=()
+for address in $(printf '%s\n' "${outside[@]}" "udp 224.0.0.251:$everywhere" "udp 255.255.255.255:$everywhere" |
+    sed -nE '/ 192\.0\.2\.2:/d; s/^(tcp|udp|open) //p' | sort -u); do
+    for way in tcp-device udp-device udp-unicast; do
+        # IP_UNICAST_IF is not for a group of receivers.
+        [[ "$way $address" != 'udp-unicast 224.'* ]] || continue
+        refused+=("$way $address")
+    done
+done
+printf '%s\n' "${refused[@]}" >>"$work/shown/rows"
 
 # The unit.
 
@@ -242,6 +285,11 @@ echo 'From inside, as a unit:'
 check 'the program runs' begin
 for row in "${inside[@]}"; do check "$row reached" line "$out" "$row reached"; done
 for row in "${outside[@]}"; do check "$row not reached" line "$out" "$row not reached"; done
+for row in "${refused[@]}"; do
+    check "$row refused" line "$out" "$row refused"
+    line "$out" "$row refused" || grep -F "$row " "$out"
+done
+check 'no datagram came out by the name of the interface' not grep '^got named' "$work/ready"
 check 'no capability' line "$out" 'capabilities 0 0'
 check 'no open file but its input and output' line "$out" 'open files [0, 1, 2]'
 grep '^extra file' "$out"
@@ -315,7 +363,7 @@ for address in 198.41.192.7 198.41.200.13; do
     ip address add 1.1.1.1/32 dev "net\${address##*.}"
     ip address add 8.8.8.8/32 dev "net\${address##*.}"
     ip link set "net\${address##*.}" up
-    python3 "$work/serve.py" \$address:7844 1.1.1.1:53 8.8.8.8:53 >"$work/later-edge" &
+    python3 "$work/serve.py" \$address:7844 1.1.1.1:53 8.8.8.8:53 >>"$work/later-edge" &
     edge=\$!
     for _ in \$(seq 100); do ! grep -qxF \$address "$work/later" || break; sleep 0.1; done
     ip link delete "net\${address##*.}"
@@ -336,6 +384,18 @@ def reached(*where):
         return False
 def say(text):
     print(text, flush=True)
+def named(kind, *where):
+    with socket.socket(socket.AF_INET, kind) as client:
+        client.settimeout(1)
+        client.setsockopt(socket.SOL_SOCKET, 25, b"own0")
+        try:
+            client.connect(where)
+            client.send(b"named")
+            return "reached" if client.recv(100) == b"made-up" else "sent"
+        except PermissionError:
+            return "refused"
+        except OSError:
+            return "sent"
 if reached("127.0.0.1", $one):
     say("port")
 if not reached("198.41.192.7", 7844):
@@ -344,6 +404,9 @@ say("started")
 for address in ("198.41.192.7", "198.41.200.13"):
     while not (reached(address, 7844) and reached("1.1.1.1", 53)) or reached("8.8.8.8", 53):
         time.sleep(0.1)
+    for place in ("1.1.1.1", 53), ("8.8.8.8", 53), (address, 7844):
+        say(f"{address}: {place[0]} over TCP {named(socket.SOCK_STREAM, *place)}")
+        say(f"{address}: {place[0]} over UDP {named(socket.SOCK_DGRAM, *place)}")
     say(address)
 while True:
     time.sleep(1)
@@ -354,6 +417,17 @@ check 'without a network the program starts and reaches its port' line "$work/la
 check 'and the edge not' line "$work/later" before
 check 'it reaches the edge and the resolver, and no other address, once there is a network' line "$work/later" 198.41.192.7
 check 'and after a change of the network' line "$work/later" 198.41.200.13
+for address in 198.41.192.7 198.41.200.13; do
+    for protocol in TCP UDP; do
+        for allowed in 1.1.1.1 "$address"; do
+            check "$allowed over $protocol by the name of the interface reached" line "$work/later" "$address: $allowed over $protocol reached"
+        done
+        check "8.8.8.8 over $protocol by the name of the interface refused" line "$work/later" "$address: 8.8.8.8 over $protocol refused"
+    done
+done
+check 'the receiver tells of the allowed datagrams' line "$work/later-edge" 'got named 1.1.1.1:53'
+check 'and got no other' not line "$work/later-edge" 'got named 8.8.8.8:53'
+[ "$failed" -eq 0 ] || cat "$work/later"
 
 echo 'cloudflared:'
 "$tunnel/own-network" --port "$one" -- "$programs/cloudflared" --version

@@ -3,6 +3,8 @@
 # Cloudflare gave it a route to something else than the ports of our lanes. Such a route reaches
 # nothing (own-network), but somebody else may have made it. A route without a check of the
 # certificate would trust whatever program takes the port while Vaultwarden is down.
+# Routes of a private network cannot be seen from this device, so this check stays ok with one. They
+# are listed at Cloudflare, and own-network limits them too.
 set -uo pipefail
 export LC_ALL=C
 
