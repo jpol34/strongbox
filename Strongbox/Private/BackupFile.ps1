@@ -205,14 +205,15 @@ function Update-StrongboxBackupConfig {
     .DESCRIPTION
         The settings are read and saved under one lock, and the file is replaced as a whole or not
         at all. A result that lacks a field the settings had throws and changes nothing.
+        When the settings were not saved, also after Ctrl+C, Undo runs before the lock is given back.
     .EXAMPLE
         Update-StrongboxBackupConfig -Edit { param($config) $config.places += $newPlace; $config }
     #>
-    param([Parameter(Mandatory)] [scriptblock] $Edit)
+    param([Parameter(Mandatory)] [scriptblock] $Edit, [scriptblock] $Undo)
     $ErrorActionPreference = 'Stop'
 
     # One variable holds everything, because the block sees this function's variables before its caller's.
-    $configUpdate = @{ Path = Get-StrongboxLocalPath -Item 'backup-config.json' }
+    $configUpdate = @{ Path = Get-StrongboxLocalPath -Item 'backup-config.json'; Saved = $false }
     $configUpdate.New = "$($configUpdate.Path).tmp"
     # The lock file stays after use: deleting it would let two processes lock two different files.
     $configUpdate.Lock = Invoke-StrongboxFileRetry -Seconds $script:StrongboxBackupConfigLockSeconds -What "The lock of the backup settings '$($configUpdate.Path).lock'" -Do {
@@ -230,9 +231,16 @@ function Update-StrongboxBackupConfig {
         Invoke-StrongboxFileRetry -What "The backup settings '$($configUpdate.Path)'" -Do {
             Move-StrongboxManifestFile -From $configUpdate.New -To $configUpdate.Path -Overwrite $true
         }
+        $configUpdate.Saved = $true
     } finally {
-        [System.IO.File]::Delete($configUpdate.New)
-        $configUpdate.Lock.Dispose()
+        try {
+            if ($Undo -and -not $configUpdate.Saved) {
+                # The first error is the one to report.
+                try { $null = & $Undo } catch { Write-Warning "What was changed beside the backup settings could not be put back: $_" -WarningAction Continue }
+            }
+        } finally {
+            try { [System.IO.File]::Delete($configUpdate.New) } finally { $configUpdate.Lock.Dispose() }
+        }
     }
 }
 
