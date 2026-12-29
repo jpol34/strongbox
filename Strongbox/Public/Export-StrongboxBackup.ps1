@@ -33,6 +33,10 @@ function Export-StrongboxBackup {
             Write-Warning "Not backed up: '$internalName' has no readable value in this vault."
             continue
         }
+        if ($value -isnot [string]) {
+            Write-Warning "Not backed up: '$internalName' is a $($value.GetType().Name), and backups hold text only."
+            continue
+        }
         [pscustomobject]@{
             oldName = $e.oldName
             newName = $e.newName

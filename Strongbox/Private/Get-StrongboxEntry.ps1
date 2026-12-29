@@ -1,24 +1,27 @@
 function Get-StrongboxEntry {
     <#
     .SYNOPSIS
-        One entry per secret: every kept manifest entry, plus every vault secret the manifest
-        does not track.
+        One entry per secret: every kept manifest entry, plus every other secret in the vault.
     .DESCRIPTION
         Set-StrongboxSecret writes only to the vault, so the vault, not the manifest, decides
-        which secrets exist. Throws when the vault cannot be listed, since a partial answer would
-        silently shorten a backup. Info is $null for a manifest entry with no vault secret.
+        which secrets exist. Throws when the vault or the manifest cannot be read, since a partial
+        answer would silently shorten a backup. Info is $null for a kept manifest entry with no
+        vault secret; an entry with any other status appears only while the vault still holds it.
     #>
-    $kept = @(Get-Content (Get-StrongboxManifestPath) -Raw | ConvertFrom-Json) |
-        Where-Object { $_.status -in 'keep', 'keep-unverified' }
+    $ErrorActionPreference = 'Stop'
+    $kept, $retired = @(Get-Content (Get-StrongboxManifestPath) -Raw | ConvertFrom-Json).Where(
+        { $_.status -in 'keep', 'keep-unverified' }, 'Split')
 
     # One bulk call: each -Name-filtered call scans the whole vault.
     $infoByName = @{}
-    foreach ($i in (Get-SecretInfo -Vault $script:StrongboxVaultName -ErrorAction Stop)) { $infoByName[$i.Name] = $i }
+    foreach ($i in (Get-SecretInfo -Vault $script:StrongboxVaultName)) { $infoByName[$i.Name] = $i }
 
     $tracked = @{}
-    foreach ($e in $kept) {
+    foreach ($e in @($kept) + @($retired)) {
         $resolved = Resolve-StrongboxManifestScope -Entry $e
         $internalName = Resolve-StrongboxSecretStoreName -Name $e.newName -Scope $resolved.Scope -Project $resolved.Project
+        $isKept = $e.status -in 'keep', 'keep-unverified'
+        if (-not $isKept -and ($tracked.ContainsKey($internalName) -or -not $infoByName.ContainsKey($internalName))) { continue }
         $tracked[$internalName] = $true
         [pscustomobject]@{
             InternalName = $internalName
@@ -29,7 +32,8 @@ function Get-StrongboxEntry {
         }
     }
 
-    foreach ($internalName in ($infoByName.Keys | Sort-Object)) {
+    # GetEnumerator, because .Keys would return a secret named 'Keys' instead of the key list.
+    foreach ($internalName in ($infoByName.GetEnumerator().Name | Sort-Object)) {
         if ($tracked.ContainsKey($internalName)) { continue }
         $info = $infoByName[$internalName]
         $separator = $internalName.LastIndexOf('::')

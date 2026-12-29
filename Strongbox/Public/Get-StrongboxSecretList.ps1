@@ -9,6 +9,7 @@ function Get-StrongboxSecretList {
     Assert-StrongboxVault
     foreach ($item in (Get-StrongboxEntry)) {
         $e = $item.Entry
+        if ($e.status -notin 'keep', 'keep-unverified') { continue }
         $scope = $item.Scope
         $project = $item.Project
         $lastRotated = $item.Info.Metadata.LastRotated

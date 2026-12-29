@@ -375,13 +375,14 @@ Describe 'Get-StrongboxSecretList scope/sync properties' {
             @(
                 [pscustomobject]@{ Name = 'plain-key'; Metadata = @{} }
                 [pscustomobject]@{ Name = 'plain-key::owner/myapp'; Metadata = @{} }
+                [pscustomobject]@{ Name = 'keys'; Metadata = @{} }
             )
         }
 
         $list = @(Get-StrongboxSecretList)
-        $list.Name | Should -Be @('plain-key', 'plain-key')
-        $list.Scope | Should -Be @('global', 'project')
-        $list[1].Project | Should -Be 'owner/myapp'
+        $list.Name | Should -Be @('keys', 'plain-key', 'plain-key')
+        $list.Scope | Should -Be @('global', 'global', 'project')
+        $list[2].Project | Should -Be 'owner/myapp'
     }
 
     It 'surfaces scope/project/sync fields from a project-scoped manifest entry' {
@@ -545,6 +546,43 @@ Describe 'Export-StrongboxBackup / Import-StrongboxBackup' {
         Should -Invoke -ModuleName Strongbox Set-SecretInfo -Times 1 -Exactly -ParameterFilter {
             $Name -eq 'untracked-key' -and $Metadata.Owner -eq 'me' -and $Metadata.RotationDays -eq 30
         }
+    }
+
+    It 'backs up a retired secret the vault still holds, as retired' {
+        @(
+            [pscustomobject]@{ oldName = 'A'; newName = 'tools.Example'; purpose = 'old'; status = 'remove' }
+            [pscustomobject]@{ oldName = 'B'; newName = 'tools.Gone'; purpose = 'gone'; status = 'remove' }
+        ) | ConvertTo-Json | Set-Content -LiteralPath $manifestPath
+        @(Get-StrongboxSecretList).Count | Should -Be 0
+        $backupPath = Join-Path $TestDrive 'backup-retired.json'
+        $pass = ConvertTo-SecureString 'pass' -AsPlainText -Force
+        Export-StrongboxBackup -Path $backupPath -Passphrase $pass
+
+        '[]' | Set-Content -LiteralPath $manifestPath
+        Mock -ModuleName Strongbox Get-SecretInfo { }
+        Mock -ModuleName Strongbox Set-Secret { }
+        Mock -ModuleName Strongbox Set-SecretInfo { }
+        Import-StrongboxBackup -Path $backupPath -Passphrase $pass
+        $restored = @(Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json)
+        $restored.Count | Should -Be 1
+        $restored[0].status | Should -Be 'remove'
+        $restored[0].purpose | Should -Be 'old'
+    }
+
+    It 'warns about a value that is not text instead of storing it unrestorably' {
+        Mock -ModuleName Strongbox Get-Secret { , [byte[]](1, 2, 3) }
+        Export-StrongboxBackup -Path (Join-Path $TestDrive 'bytes.json') -Passphrase (ConvertTo-SecureString 'pass' -AsPlainText -Force) -WarningVariable warned -WarningAction SilentlyContinue
+        "$warned" | Should -BeLike "*Not backed up: 'tools.Example'*"
+    }
+
+    It 'writes no backup when the manifest is <Case>' -ForEach @(
+        @{ Case = 'damaged'; Text = '[{ "newName": ' }
+        @{ Case = 'missing'; Text = $null }
+    ) {
+        if ($Text) { Set-Content -LiteralPath $manifestPath -Value $Text } else { Remove-Item -LiteralPath $manifestPath }
+        $backupPath = Join-Path $TestDrive "backup-manifest-$Case.json"
+        { Export-StrongboxBackup -Path $backupPath -Passphrase (ConvertTo-SecureString 'pass' -AsPlainText -Force) } | Should -Throw
+        Test-Path -LiteralPath $backupPath | Should -BeFalse
     }
 
     It 'writes no backup when the vault cannot be listed' {
