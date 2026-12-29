@@ -226,7 +226,17 @@ done
 # The services that started before their programs or their unit file came. Start scripts take
 # programs from their own lane and from shared, so a run for shared looks at every lane.
 micros() { stat -c %.6Y "$@" 2>/dev/null | tr -d . ; }
+# %6N is wrong in the date of Ubuntu 26.04 (uutils), which drops the leading zeros.
+started_micros() {
+    local text nanos
+    text=$(ask show --timestamp=us+utc -p ExecMainStartTimestamp --value "$1") && [ -n "$text" ] &&
+        nanos=$(date -d "$text" +%s%N 2>/dev/null) && [[ $nanos =~ ^[0-9]{19}$ ]] && echo "${nanos%???}"
+}
 due=''
+restart_due() {
+    due=1
+    echo "restart due: $1"
+}
 service_files=("$here/$lane/units/"*.service)
 [ "$lane" != shared ] || service_files=("$here"/*/units/*.service)
 for unit in "${service_files[@]}"; do
@@ -236,15 +246,27 @@ for unit in "${service_files[@]}"; do
     of_lane=${of_lane##*/}
     [ "$(readlink "$links/$name")" = "$unit" ] || in_list "$name" ${replaced[@]+"${replaced[@]}"} || continue
     newest=$(micros "$unit" "$links/$name" "$root/shared/current" "$root/$of_lane/current" | sort -n | tail -n 1)
-    for instance in $(instances "$name"); do
-        case $(ask is-active "$instance") in active | reloading) ;; *) continue ;; esac
-        started=$(ask show --timestamp=us+utc -p ExecMainStartTimestamp --value "$instance")
-        [ -n "$started" ] && started=$(date -d "$started" +%s%6N) || continue
+    found=$(instances "$name") || {
+        restart_due "$name may run older programs or an older unit file, systemd does not say which instances run"
+        continue
+    }
+    for instance in $found; do
+        case $(ask is-active "$instance") in
+            active | reloading | refreshing) ;;
+            inactive | failed | activating | deactivating | maintenance) continue ;;
+            *)
+                restart_due "$instance may run older programs or an older unit file, systemd does not say whether it runs"
+                continue
+                ;;
+        esac
+        started=$(started_micros "$instance") || {
+            restart_due "$instance may run older programs or an older unit file, systemd does not say when it started"
+            continue
+        }
         # In a dry run the new set and the new links have no time yet.
         if [ "$started" -lt "$newest" ] ||
             { [ -n "$dry" ] && { [ -n "$new_set" ] || in_list "$name" ${replaced[@]+"${replaced[@]}"}; }; }; then
-            due=1
-            echo "restart due: $instance runs older programs or an older unit file until it is restarted"
+            restart_due "$instance runs older programs or an older unit file until it is restarted"
         fi
     done
 done
