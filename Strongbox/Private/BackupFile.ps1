@@ -166,7 +166,8 @@ function ConvertFrom-StrongboxJsonElement {
 function Write-StrongboxPrivateFile {
     # On Linux nobody else can read the file. On Windows it takes the access rights of its folder.
     param([Parameter(Mandatory)] [string] $Path, [Parameter(Mandatory)] [byte[]] $Bytes)
-    $options = [System.IO.FileStreamOptions]@{ Mode = 'CreateNew'; Access = 'Write'; Share = 'None' }
+    # Linux locks a file only after it exists, so with Share None a program that opens it first stops the write.
+    $options = [System.IO.FileStreamOptions]@{ Mode = 'CreateNew'; Access = 'Write'; Share = 'Read' }
     if (-not $IsWindows) { $options.UnixCreateMode = 'UserRead, UserWrite' }
     $stream = [System.IO.FileStream]::new($Path, $options)
     try {
