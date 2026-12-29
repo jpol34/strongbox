@@ -537,7 +537,11 @@ check "after a minute at most" has vaultwarden.service RestartMaxDelaySec=1min
 check "and looks at its certificate every month" has vaultwarden.service RuntimeMaxSec=30d
 check "a stranger cannot take the memory of the device" has vaultwarden.service MemoryMax=1G
 if command -v systemd-analyze >/dev/null; then
-    mkdir "$work/units"
+    # systemd also looks for the program of each unit. The backup's is the pwsh of the set `shared`.
+    shared=$HOME/.local/state/strongbox-lapis/shared/current/bin
+    mkdir -p "$work/units" "$shared"
+    printf '#!/bin/sh\n' >"$shared/pwsh"
+    chmod +x "$shared/pwsh"
     for unit in "$units/"*; do ln -s "$lapis/vaultwarden/units/${unit##*/}" "$work/units/"; done
     answer=$(systemd-analyze --user --man=no --recursive-errors=no verify "$work/units/"*.service 2>&1)
     check "systemd accepts the units: $answer" [ $? -eq 0 ]
