@@ -1,0 +1,11 @@
+[Unit]
+Description=Write the health file every 5 minutes
+
+[Timer]
+# Leaves the other services time to start.
+OnStartupSec=30s
+OnCalendar=*:0/5
+AccuracySec=15s
+
+[Install]
+WantedBy=timers.target

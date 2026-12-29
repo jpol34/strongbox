@@ -1,0 +1,29 @@
+[Unit]
+Description=Write the health file of the server device
+
+[Service]
+Type=oneshot
+# %Y is the folder of this file in the checkout, also where systemd finds it through a link.
+ExecStart="%Y/../write-health"
+# Less than the 5 minutes of the timer.
+TimeoutStartSec=4min
+# The programs of the system stop when they find Nix's libraries.
+UnsetEnvironment=LD_LIBRARY_PATH LD_PRELOAD
+
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+# A check that takes too much is ended, and write-health lives to say so.
+MemoryMax=1G
+OOMPolicy=continue
+TasksMax=512
+
+# Only what a user unit can have without a namespace of its own.
+NoNewPrivileges=yes
+UMask=0077
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native

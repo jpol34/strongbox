@@ -1,0 +1,284 @@
+#!/usr/bin/env bash
+# write-health [disk|memory|units|plain-secrets]
+# Runs every check of this device and writes ~/.local/state/strongbox-lapis/health.json. With a
+# name it only prints what that check of its own says.
+#
+# A check is a program in <lane>/checks. It prints one line of ASCII, "ok <text>", "note <text>"
+# or "bad <text>", within 30 seconds, and ends with code 0. Anything else counts as bad. Its text
+# holds no value and no login name. Its error output is dropped, because it could hold one.
+#
+# A check that the last file names and that has no program is bad until the program is back. To
+# retire a check on purpose, remove its program and delete health.json once. Every "since" then
+# starts again.
+#
+# "at" is when the run began. A file older than 15 minutes means that no run ends any more.
+set -uo pipefail
+export LC_ALL=C
+unset LD_LIBRARY_PATH LD_PRELOAD
+umask 077
+
+limit=30       # seconds for one check
+at_once=4      # checks that run side by side
+last_start=180 # seconds after which no further check starts; the unit ends the run at 240
+longest=200    # characters of a text
+most=500       # lines that are read from the last file, which may be damaged
+
+self=$(readlink -f "${BASH_SOURCE[0]}") || exit 1
+lanes=${self%/*/*}
+root=$HOME/.local/state/strongbox-lapis
+health=$root/health.json
+shown='~/.local/state/strongbox-lapis' # for messages, because $HOME holds the login name
+
+fail() {
+    echo "write-health: $1" >&2
+    exit "${2:-1}"
+}
+
+# The checks of its own. They run under the same limit as all others.
+
+gigabytes() { awk -v bytes="$1" 'BEGIN { printf "%.1f GB", int(bytes / 1024 ^ 3 * 10) / 10 }'; }
+
+check_disk() {
+    local places=("$HOME") free
+    [ ! -d /nix/store ] || places+=(/nix/store)
+    free=$(df --output=avail -B1 "${places[@]}" | tail -n +2 | sort -n | head -n 1) &&
+        [[ $free =~ ^[[:space:]]*([0-9]+)$ ]] || { echo 'bad the free disk space cannot be read'; return; }
+    free=${BASH_REMATCH[1]}
+    if [ "$free" -gt $((3 * 1024 ** 3)) ]; then
+        echo "ok $(gigabytes "$free") of disk space is free"
+    else
+        echo "bad only $(gigabytes "$free") of disk space is free, and 3 GB is the least"
+    fi
+}
+
+check_memory() {
+    local free
+    free=$(free -b | awk '$1 == "Mem:" { print $7 }') && [[ $free =~ ^[0-9]+$ ]] ||
+        { echo 'bad the free memory cannot be read'; return; }
+    if [ "$free" -gt $((500 * 1024 ** 2)) ]; then
+        echo "ok $((free / 1024 ** 2)) MB of memory is free"
+    else
+        echo "bad only $((free / 1024 ** 2)) MB of memory is free, and 500 MB is the least"
+    fi
+}
+
+joined() {
+    local text
+    printf -v text '%s, ' "$@"
+    echo "${text%, }"
+}
+
+# Ours are the units that install.sh linked. Nobody else's are asked for.
+check_units() {
+    local link name failed names ours=() gone=()
+    for link in "$HOME/.config/systemd/user/"*; do
+        name=${link##*/}
+        [[ -L $link && $(readlink "$link") == */deploy/lapis/*/units/"$name" ]] || continue
+        [ -e "$link" ] || gone+=("$name")
+        ours+=("${name/@./@*.}")
+    done
+    # Without a name, systemctl would list the units of everybody.
+    [ ${#ours[@]} -gt 0 ] || { echo 'bad no unit is linked; run install.sh shared'; return; }
+    [ ${#gone[@]} -eq 0 ] || { echo "bad the unit file is gone: $(joined "${gone[@]}")"; return; }
+    # A service that ends again and again may never count as failed.
+    failed=$(systemctl --user list-units --plain --no-legend --full --state=failed,auto-restart "${ours[@]}") ||
+        { echo 'bad systemctl --user does not answer'; return; }
+    [[ $failed == *[![:space:]]* ]] || { echo "ok none of our ${#ours[@]} units has failed"; return; }
+    # The name of an instance is not ours, so its template is named.
+    mapfile -t names < <(awk '{ sub(/@.*\./, "@.", $1); print $1 }' <<<"$failed" | sort -u | grep .)
+    if [ ${#names[@]} -eq 0 ]; then
+        echo 'bad a unit of ours has failed, and its name cannot be read'
+    else
+        echo "bad failed: $(joined "${names[@]}")"
+    fi
+}
+
+check_plain_secrets() {
+    local strongbox=${STRONGBOX_HOME-$HOME/.strongbox} sealed=$HOME/.config/strongbox-lapis/sealed
+    local level=bad help folder above file name names=()
+    [[ $strongbox == /* ]] || { echo 'bad STRONGBOX_HOME must be a full path'; return; }
+    local local_folder=$strongbox/local
+    for folder in "$local_folder" "$sealed"; do
+        # Below a folder that is closed to us, everything looks as if it did not exist.
+        above=$folder
+        until [ -e "${above:-/}" ]; do above=${above%/*}; done
+        [[ -x ${above:-/} && ($above != "$folder" || -r $folder) ]] ||
+            { echo 'bad a folder of secrets cannot be read'; return; }
+    done
+    if ! command -v systemd-creds >/dev/null; then
+        level=note
+    elif help=$(systemd-creds --help) && [[ $help != *--user* ]]; then
+        level=note
+    fi
+    # A killed save leaves its value under a temporary name.
+    local files=("$sealed/"*.plain "$local_folder/"*.plain "$local_folder/"*.plain.*.tmp)
+    [ $level = bad ] || files+=("$sealed/".new-*)
+    for file in ${files[@]+"${files[@]}"}; do
+        name=${file##*/}
+        name=${name#.new-}
+        name=${name%%.plain*}
+        # Only a name that Strongbox gives is shown: another could be a value.
+        [[ $name =~ ^[a-z0-9][a-z0-9-]*$ ]] || name='one with an unknown name'
+        names+=("$name")
+    done
+    if [ ${#names[@]} -eq 0 ]; then
+        echo 'ok no secret is kept in a plain file'
+    elif [ $level = bad ]; then
+        echo "bad kept in a plain file, though this device can seal: $(joined "${names[@]}")"
+    else
+        echo "note kept in a plain file, because this device cannot seal: $(joined "${names[@]}")"
+    fi
+}
+
+shopt -s nullglob
+case "$#:${1-}" in
+    0:) ;;
+    1:disk) check_disk; exit ;;
+    1:memory) check_memory; exit ;;
+    1:units) check_units; exit ;;
+    1:plain-secrets) check_plain_secrets; exit ;;
+    *) fail 'usage: write-health [disk|memory|units|plain-secrets]' 2 ;;
+esac
+
+# Runs one check, <name> <program> [argument], and prints "<level> <text>" whatever happens.
+run_check() {
+    # In microseconds, because SECONDS also grows by one within a moment.
+    local name=$1 began=${EPOCHREALTIME/./} answer code reader_code
+    # A program that a check leaves behind must not hold the lock.
+    exec {lock}>&- 2>/dev/null
+    answer=$(
+        {
+            # timeout leads a process group, so what the check started ends with it.
+            timeout --kill-after=2 "$limit" "${@:2}" </dev/null &
+            wait $!
+            code=$?
+            kill -KILL -- "-$!"
+            exit "$code"
+        } | timeout --kill-after=1 $((limit + 4)) head -c 1001 | tr -c '\n -~' '\001'
+        printf '\n%s %s' "${PIPESTATUS[@]:0:2}"
+    )
+    read -r code reader_code <<<"${answer##*$'\n'}"
+    answer=${answer%$'\n'*}
+    if [ "$code" -eq 126 ] || [ "$code" -eq 127 ]; then
+        echo "bad the check $name cannot be started"
+    elif [ "$code" -ne 0 ] && [ $((${EPOCHREALTIME/./} - began)) -ge $((limit * 1000000)) ]; then
+        echo "bad the check $name did not end within $limit seconds"
+    elif [ "$reader_code" -ne 0 ]; then
+        echo "bad the check $name left a program running that holds its output"
+    elif [ ${#answer} -gt 1000 ]; then
+        echo "bad the check $name prints too much"
+    elif [ "$code" -ne 0 ] && [[ $answer != 'bad '* ]]; then
+        echo "bad the check $name stopped with code $code"
+    elif [ -z "${answer//[[:space:]]/}" ]; then
+        echo "bad the check $name prints nothing"
+    else
+        answer=${answer%$'\n'}
+        if [[ $answer == *[!\ -~]* || ! $answer =~ ^(ok|note|bad)\ +[^\ ] ]]; then
+            echo "bad the check $name does not print one line of ok, note or bad with a text"
+        else
+            echo "$answer"
+        fi
+    fi
+}
+
+{ mkdir -p "$root" && exec {lock}>"$root/.health.lock" && flock "$lock"; } 2>/dev/null ||
+    fail "cannot write in $shown"
+SECONDS=0
+now=$(date -u +%FT%TZ) || fail 'the time cannot be read'
+
+# What the last run wrote, one check per line. Lines of another form are passed over. A name alone
+# is enough to miss its check.
+declare -A old_level=() old_since=()
+old_names=()
+name_only='^ *\{ "name": "([A-Za-z0-9._?/-]+)", '
+line=$name_only'"level": "(ok|note|bad)", "since": "([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)", "text": '
+while IFS= read -r old; do
+    [[ $old =~ $name_only ]] || continue
+    [ ${#old_names[@]} -lt "$most" ] || break
+    old_names+=("${BASH_REMATCH[1]}")
+    [[ $old =~ $line ]] || continue
+    # A time that does not exist, or one ahead of this clock, says nothing.
+    [[ ! ${BASH_REMATCH[3]} > $now ]] && date -d "${BASH_REMATCH[3]}" >/dev/null 2>&1 || continue
+    old_level[${BASH_REMATCH[1]}]=${BASH_REMATCH[2]}
+    old_since[${BASH_REMATCH[1]}]=${BASH_REMATCH[3]}
+done < <([ ! -f "$health" ] || { head -c 1000000 "$health" | tr -d '\0'; } 2>/dev/null)
+
+names=(disk memory units plain-secrets)
+programs=("$self" "$self" "$self" "$self")
+own=${#names[@]}
+closed=()
+for folder in "$lanes"/*; do
+    [ -d "$folder" ] || continue
+    name=${folder##*/}
+    name=${name//[!A-Za-z0-9._-]/?}/checks
+    folder+=/checks
+    if [ ! -x "${folder%/*}" ]; then
+        closed+=("$name")
+    elif [ -e "$folder" ] || [ -L "$folder" ]; then
+        [[ -d $folder && -r $folder && -x $folder ]] || closed+=("$name")
+    fi
+done
+for file in "$lanes"/*/checks/*; do
+    name=${file#"$lanes/"}
+    name=${name/\/checks\///}
+    names+=("${name//[!A-Za-z0-9._\/-]/?}")
+    programs+=("$file")
+done
+found=$((${#names[@]} - own))
+
+results=()
+for ((first = 0; first < ${#names[@]}; first += at_once)); do
+    readers=()
+    for ((i = first; i < first + at_once && i < ${#names[@]}; i++)); do
+        if [ "$SECONDS" -ge "$last_start" ]; then
+            results[i]="bad the check ${names[i]} was not run, because the others took too long"
+            continue
+        fi
+        arguments=()
+        [ "$i" -ge "$own" ] || arguments=("${names[i]}")
+        exec {reader}< <(run_check "${names[i]}" "${programs[i]}" ${arguments[@]+"${arguments[@]}"})
+        readers[i]=$reader
+    done
+    for i in "${!readers[@]}"; do
+        reader=${readers[i]}
+        IFS= read -r "results[i]" <&"$reader" || results[i]="bad the check ${names[i]} gave no result"
+        exec {reader}<&-
+    done
+done
+
+# These have no program to run, only a name of the form <lane>/<check>.
+declare -A listed=()
+for name in "${names[@]}"; do listed[$name]=1; done
+for name in ${old_names[@]+"${old_names[@]}"}; do
+    [[ $name =~ ^[^./][^/]*/[^./][^/]*$ && ${#name} -le 511 && -z ${listed[$name]-} ]] || continue
+    listed[$name]=1
+    names+=("$name")
+    results+=("bad the check $name is gone from the checkout")
+done
+if [ ${#closed[@]} -gt 0 ]; then
+    names+=(checks)
+    results+=("bad a folder of checks cannot be read: $(joined "${closed[@]}")")
+elif [ "$found" -eq 0 ]; then
+    names+=(checks)
+    results+=("bad there are no checks in deploy/lapis/*/checks")
+fi
+
+json=''
+for i in "${!names[@]}"; do
+    name=${names[i]}
+    read -r level text <<<"${results[i]}"
+    [ ${#text} -le "$longest" ] || text=${text:0:longest-3}...
+    text=${text//\\/\\\\}
+    text=${text//\"/\\\"}
+    since=$now
+    [ "${old_level[$name]-}" != "$level" ] || since=${old_since[$name]}
+    json+="${json:+,$'\n'}    { \"name\": \"$name\", \"level\": \"$level\", \"since\": \"$since\", \"text\": \"$text\" }"
+done
+
+# One run at a time, so the new file has a fixed name and a run replaces what a killed one left.
+new=$root/.health.json.new
+trap 'rm -f "$new" 2>/dev/null' EXIT
+{
+    printf '{\n  "at": "%s",\n  "checks": [\n%s\n  ]\n}\n' "$now" "$json" >"$new" &&
+        sync "$new" && mv -fT "$new" "$health"
+} 2>/dev/null || fail "$shown/health.json cannot be written. The older file stays, and its time shows its age"
