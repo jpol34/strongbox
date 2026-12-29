@@ -699,7 +699,7 @@ A device stores each of its open conflicts with `PUT /v2/conflicts/:itemId` and 
 
 Any device can settle the conflict of any other. The pick is an ordinary change: a new revision with the chosen content, a removal included. Its `settles` holds the `base` of every choice the person saw, the chosen one included, and `alsoKeep` holds the other choices. A removal holds no value and need not be kept.
 
-A device closes a kept value when it equals the server's content, or when its `base` stands in `settles` of a revision above the one up to which the device has looked for picks. Only `settles` in payloads of kind `item` counts, and only when the table under "Envelope" lets that revision settle. That mark starts at the server's revision when the conflict opens, 0 where the server has nothing. After each comparison it becomes the server's revision. For a rewound item it starts at the highest revision this device saw that the server's history still holds, 0 for none, also when the conflict was open before. When no kept value is left, the conflict is closed. So one pick closes a conflict on every device that held the same values, also when the item changed again after it.
+A device closes a kept value when it equals the server's content, or when a pick settled it. For that, two things must hold: its `base` stands in `settles` of a revision above the one up to which the device has looked for picks, and the history of the item holds the same content. The history holds it as an item, a kept envelope or a choice of a conflict envelope that opens, whether or not its maker is revoked since. A kept removal holds no value and needs no place in the history. A kept value that the history lacks stays open. Only `settles` in payloads of kind `item` counts, and only when the table under "Envelope" lets that revision settle. That mark starts at the server's revision when the conflict opens, 0 where the server has nothing. After each comparison it becomes the server's revision. For a rewound item it starts at the highest revision this device saw that the server's history still holds, 0 for none, also when the conflict was open before. When no kept value is left, the conflict is closed. So one pick, whose `alsoKeep` puts the other values into the history, closes a conflict on every device that held the same values, also when the item changed again after it.
 
 ### An envelope that does not open
 
@@ -710,7 +710,7 @@ Any valid token can store an envelope that no device can open, and it stays the 
 - The same goes for a current envelope that opens but whose maker is revoked, when this device had not taken or sent that revision before. The list then says that a device that was cut off wrote it, and gives the date of this device's value. The envelope stays readable in the history, marked with its maker.
 - The first choice is this device's own side: the content of its newest open record, a removal included, else the value it holds, else a removal if it last saw a tombstone.
 - For a current envelope whose maker is revoked, the content of that envelope is a further choice. It is marked as written by a device that was cut off, and it is never the first one and never the default. Where this device has no side of its own, the choices are a removal and that content.
-- For an envelope that does not open, a device without a side of its own offers no choice.
+- For an envelope that does not open, a device without a side of its own offers no choice. The item is listed by its item ID, and a person can set it aside. It then leaves the list of this device and is no fault. Nothing is sent, the envelope stays on the server, and the item comes back to the list when the envelope changes, which its `tag` shows.
 - A pick writes the chosen content as an ordinary revision, with `expectedRevision` set to the revision that is shown this way. When the person takes the content of the revoked device, this device's own value goes along in `alsoKeep`. The table under "What a device sends" is not asked for it. After a 409 nothing is stored and the person is asked again. That envelope stays in the history, so a device that has its key can still open it there.
 - Without a pick nothing is sent.
 - Each device finds this by itself. It is not stored as a conflict envelope.
@@ -734,6 +734,7 @@ A device that leaves asks the server nothing. It keeps its vault, its open recor
 |---|---|
 | A value cannot be passed off as another item, revision or vault | "Envelope", associated data |
 | An older state of the server replaces nothing on a device that saw a newer one | "What a device sends", rewound |
+| A pick, whoever made it, closes no value that the history lacks | "Conflicts" |
 | A change that was not sent yet is not overwritten | "What a device sends", the table and known contents |
 | A removal is remembered, and no revision number is used twice | "Revisions and history", compare and store |
 | One device can be shut out without the others | "Transport and sign-in", device token; "Revoking"; "Key epochs", also after an epoch that counts nowhere |
@@ -759,8 +760,7 @@ A device that leaves asks the server nothing. It keeps its vault, its open recor
 - A device that first hears of a new device after the approver was revoked does not trust the new one. That one is revoked, and leaves and joins again.
 - A revoked device keeps the keys and values it had. With the token of another device it can store envelopes that do not open, because their signature is wrong. Together with whoever controls the server it can store envelopes with its own signature. They are shown to a person and never taken by a device that heard of its revocation.
 - What a stolen device changed before it was revoked, and what the revoking device had read of it, is vouched for like any other content. Its earlier values are in the history.
-- An item whose current envelope no device can open, and for which no device has a side of its own, stays on the list as unreadable.
-- A stolen device can settle a conflict without keeping the values in the history. On a device that still trusts it, a kept value that stands nowhere else is then lost.
+- An item whose current envelope no device can open, and for which no device has a side of its own, stays on the server. A person sets it aside on each device.
 - Until the epoch and the rewriting that complete a revocation are stored and read, devices that have not heard of it seal with a key that the revoked device holds. It cannot fetch those envelopes with its own token.
 - A device that got no key for an epoch skips the items sealed with it until a device that holds the key makes a new epoch, or until it leaves and joins again. An epoch of its own does not help it.
 - A stolen token can fill the 1,000 places for revocations of IDs without a device record. They are free again when its device is revoked. Such a revocation has no right signature, so no device follows it.
