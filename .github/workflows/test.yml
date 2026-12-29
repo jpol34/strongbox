@@ -109,6 +109,11 @@ jobs:
           $result = Invoke-Pester -Path Tests/*.Tests.ps1 -PassThru
           if ($result.Result -ne 'Passed') { exit 1 }
 
+      - name: Let programs make namespaces, as Debian does
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        shell: bash
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - name: Run shell tests
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         shell: bash
@@ -191,6 +196,7 @@ jobs:
           start shared/current/bin/rclone --version
           start shared/current/bin/ssh -V
           start shared/current/bin/cloudflared --version
+          start shared/current/bin/pasta --version
           start strongbox/current/bin/pwsh --version
           start strongbox/current/bin/sqlite3 --version
           start vaultwarden/current/bin/vaultwarden --version
@@ -267,7 +273,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/copy/deploy" "$HOME/.config/strongbox-lapis"
           cp -r deploy/lapis "$copy"
           rm -rf "$copy"/*/units
-          touch "$HOME/.config/strongbox-lapis/config.env"
+          printf '%s=https://name.example\n' DOMAIN SYNC_DOMAIN >"$HOME/.config/strongbox-lapis/config.env"
           units=$copy/tunnel/units
           mkdir -p "$units"
           service=$'[Service]\nExecStart=/usr/bin/sleep infinity\n[Install]\nWantedBy=default.target'
@@ -681,6 +687,49 @@ jobs:
           sudo journalctl --no-pager _UID="$(id -u)" | grep 'backup: ' | tee "$RUNNER_TEMP/said"
           ! grep -e example -e made-up -e "$place" "$RUNNER_TEMP/said" "$state" || fail 'a name is in the log or the state'
           systemctl --user start backup-vaultwarden.timer
+
+      - name: Keep the tunnel in a network of its own with the real bubblewrap and pasta
+        run: |
+          # Ubuntu's AppArmor lets a program make a user namespace without any right in it.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          # Addresses that stand for the home network, and one for a router's outside address.
+          home=()
+          for address in 10.99.0.1 172.30.99.1 192.168.99.1 169.254.99.1 100.99.0.1 203.0.113.1; do
+            sudo ip address add "$address/32" dev lo
+            home+=("$address:20774")
+          done
+          bash Tests/deploy/own-network-real.sh "${home[@]}"
+
+      - name: Start the real cloudflared with a made-up token
+        run: |
+          fail() {
+            echo "NOT OK: $1"
+            journalctl --user -u strongbox-tunnel.service -n 50 --no-pager || true
+            exit 1
+          }
+          XDG_RUNTIME_DIR=/run/user/$(id -u)
+          export XDG_RUNTIME_DIR
+          # It reads its arguments, settings and token file, and ends before it opens a connection.
+          copy=$RUNNER_TEMP/tunnel/deploy/lapis
+          sealed=$HOME/.config/strongbox-lapis/sealed
+          link=$HOME/.config/systemd/user/strongbox-tunnel.service
+          reason=$HOME/.local/state/strongbox-lapis/tunnel/reason
+          mkdir -p "$RUNNER_TEMP/tunnel/deploy" "$sealed"
+          cp -r deploy/lapis "$copy"
+          echo 20771 >"$copy/vaultwarden/port"
+          (umask 077 && echo bWFkZS11cC10b2tlbg== >"$sealed/tunnel-token.plain")
+          ln -s "$copy/tunnel/units/strongbox-tunnel.service" "$link"
+          systemctl --user daemon-reload
+          systemctl --user start strongbox-tunnel.service || true
+          expected='tunnel-token is not a token of a tunnel; seal it again'
+          for _ in $(seq 60); do
+            ! grep -qxF "$expected" "$reason" 2>/dev/null || break
+            sleep 1
+          done
+          grep -qxF "$expected" "$reason" || fail "the reason is: $(cat "$reason")"
+          systemctl --user stop strongbox-tunnel.service
+          rm "$sealed/tunnel-token.plain" "$link"
+          systemctl --user daemon-reload
 
       - name: Compare with the committed lock
         if: ${{ !cancelled() }}

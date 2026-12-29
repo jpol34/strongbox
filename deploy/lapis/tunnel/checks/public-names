@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Asks each public name of config.env from outside, through Cloudflare. Texts name the setting and
+# never the address. SYNC_DOMAIN=none says that this name is not open yet.
+#
+# The name is looked up over HTTPS at a public resolver, so /etc/hosts and the resolver of the
+# device or of the home network cannot answer. An answer counts only from a public address, with
+# the mark that Cloudflare puts on it, and with the text of the service.
+set -uo pipefail
+export LC_ALL=C
+unset CURL_CA_BUNDLE SSL_CERT_FILE SSL_CERT_DIR
+
+resolver=https://1.1.1.1/dns-query
+longest=12 # seconds for one name; write-health ends the check after 30
+config=$HOME/.config/strongbox-lapis/config.env
+
+if [ ! -e "$HOME/.config/systemd/user/strongbox-tunnel.service" ] &&
+    [ ! -e "$HOME/.local/state/strongbox-lapis/tunnel" ]; then
+    echo 'note the tunnel is not installed on this device'
+    exit
+fi
+command -v curl >/dev/null || { echo 'bad curl is missing on this device'; exit; }
+[ -r "$config" ] || { echo 'bad config.env cannot be read'; exit; }
+
+setting() {
+    local value
+    value=$(sed -n "s/^$1=//p" "$config" | tail -n 1)
+    value=${value%"${value##*[![:space:]]}"}
+    [[ $value =~ ^\"(.*)\"$ || $value =~ ^\'(.*)\'$ ]] && value=${BASH_REMATCH[1]}
+    printf '%s' "$value"
+}
+
+is_local() {
+    case "$1" in
+        '' | 0.* | 10.* | 127.* | 169.254.* | 192.168.* | ::* | [fF][cCdD]* | [fF][eE][89aAbB]*) return 0 ;;
+    esac
+    [[ $1 =~ ^172\.(1[6-9]|2[0-9]|3[01])\. || $1 =~ ^100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\. ]]
+}
+
+# ask <address> <path> <pattern of the body>: prints what is wrong, or nothing.
+ask() {
+    local answer code status ip ray
+    [ -n "$1" ] || { echo 'is not set in config.env'; return; }
+    [[ $1 =~ ^https://[A-Za-z0-9.-]+/?$ ]] || { echo 'is not of the form https://name'; return; }
+    answer=$(curl -q -s --noproxy '*' --proto =https --doh-url "$resolver" --max-time "$longest" \
+        -w '\n%{http_code} %{remote_ip} %header{cf-ray}' "${1%/}$2" 2>/dev/null | tr -d '\0')
+    code=$?
+    case $code in
+        0) ;;
+        6) echo 'is not found by a public resolver, or the network is away'; return ;;
+        51 | 60) echo 'has a wrong certificate'; return ;;
+        *) echo "gives no answer (curl $code)"; return ;;
+    esac
+    read -r status ip ray <<<"${answer##*$'\n'}"
+    answer=${answer%$'\n'*}
+    if is_local "$ip"; then echo 'was answered from a local address, not from outside'
+    elif [ -z "$ray" ]; then echo 'was not answered through Cloudflare'
+    elif [ "$status" = 530 ]; then echo 'has no tunnel behind it (status 530)'
+    elif [ "$status" = 502 ]; then echo 'reaches the tunnel but not the service (status 502)'
+    elif [[ $status == 3?? ]]; then echo "answers with a redirect (status $status)"
+    elif [ "$status" != 200 ]; then echo "answers with status $status"
+    elif [[ ! $answer =~ $3 ]]; then echo 'answers with the page of something else'
+    fi
+}
+
+wrong=()
+check_name() {
+    local problem
+    problem=$(ask "$(setting "$1")" "$2" "$3")
+    [ -z "$problem" ] || wrong+=("$1 $problem")
+}
+check_name DOMAIN /alive '^"[0-9]{4}-[0-9]{2}-[0-9]{2}T[^"]*"[[:space:]]*$'
+sync_open=1
+if [ "$(setting SYNC_DOMAIN)" = none ]; then
+    sync_open=''
+else
+    check_name SYNC_DOMAIN /v2/health '^[[:space:]]*\{[[:space:]]*"ok"[[:space:]]*:[[:space:]]*true[[:space:]]*\}[[:space:]]*$'
+fi
+
+if [ ${#wrong[@]} -gt 0 ]; then
+    printf -v text '%s; ' "${wrong[@]}"
+    echo "bad ${text%; }"
+elif [ -z "$sync_open" ]; then
+    echo 'note DOMAIN answers from outside, and SYNC_DOMAIN is not open yet'
+else
+    echo 'ok DOMAIN and SYNC_DOMAIN answer from outside'
+fi
