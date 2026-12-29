@@ -89,7 +89,7 @@ Get-Command -Module Strongbox
 | `Set-StrongboxSecret -Name X -Value Y [-Owner ...] [-RotationDays N] [-Scope Project [-Project slug]]` | Write a value; stamps `LastRotated` automatically. `-Scope Project` writes a project-scoped secret instead of global |
 | `New-StrongboxPassword -Name X [-Length 24] [-Owner ...] [-RotationDays N] [-Force]` | Store a new random password without returning it. Won't replace an existing secret unless `-Force` |
 | `Remove-StrongboxSecret -Name X` | Delete a value |
-| `Get-StrongboxSecretList` | Every tracked secret's name/owner/purpose/rotation/staleness/scope/sync state - never values |
+| `Get-StrongboxSecretList` | Every secret's name/owner/purpose/rotation/staleness/scope/sync state - never values |
 | `Get-StrongboxStaleSecrets` | Just the entries past their `RotationDays` policy |
 | `Test-Strongbox` | Drift check: confirms `manifest.json` and the vault agree on what secrets exist |
 | `Export-StrongboxBackup` / `Import-StrongboxBackup` | See [Backup / restore](#backup--restore) |
@@ -103,7 +103,7 @@ Get-Command -Module Strongbox
 A subcommand wrapper over the module functions above - pure presentation layer, no new logic.
 
 ```
-strongbox list [--json]                    List every tracked secret
+strongbox list [--json]                    List every secret
 strongbox stale [--json]                   List only secrets past their rotation policy
 strongbox check                            Drift check: manifest vs. vault
 
@@ -250,6 +250,8 @@ Export-StrongboxBackup -Path strongbox-backup.json -Passphrase $pass
 $pass = Read-Host -AsSecureString "Backup passphrase"
 Import-StrongboxBackup -Path strongbox-backup.json -Passphrase $pass   # add -Force to overwrite existing entries
 ```
+
+A backup covers every secret in the vault, whether or not `manifest.json` describes it.
 
 The backup file is AES-256-GCM encrypted with a key derived from your passphrase (PBKDF2, 210,000
 iterations, random per-file salt) - deliberately *not* Windows DPAPI, since a DPAPI-"protected"

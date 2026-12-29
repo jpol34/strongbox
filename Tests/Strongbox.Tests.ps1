@@ -367,6 +367,23 @@ Describe 'Get-StrongboxSecretList / Get-StrongboxStaleSecrets' {
 }
 
 Describe 'Get-StrongboxSecretList scope/sync properties' {
+    It 'lists vault secrets the manifest does not track, with their scope' {
+        $manifestPath = Join-Path $TestDrive 'manifest.json'
+        '[]' | Set-Content -LiteralPath $manifestPath
+        Mock -ModuleName Strongbox Get-StrongboxManifestPath { $manifestPath }
+        Mock -ModuleName Strongbox Get-SecretInfo {
+            @(
+                [pscustomobject]@{ Name = 'plain-key'; Metadata = @{} }
+                [pscustomobject]@{ Name = 'plain-key::owner/myapp'; Metadata = @{} }
+            )
+        }
+
+        $list = @(Get-StrongboxSecretList)
+        $list.Name | Should -Be @('plain-key', 'plain-key')
+        $list.Scope | Should -Be @('global', 'project')
+        $list[1].Project | Should -Be 'owner/myapp'
+    }
+
     It 'surfaces scope/project/sync fields from a project-scoped manifest entry' {
         $manifestPath = Join-Path $TestDrive 'manifest.json'
         @(
@@ -497,6 +514,44 @@ Describe 'Export-StrongboxBackup / Import-StrongboxBackup' {
         $restored = @(Get-Content -LiteralPath $freshManifestPath -Raw | ConvertFrom-Json)
         $restored.Count | Should -Be 2
         ($restored | Where-Object scope -eq 'project').project | Should -Be 'owner/myapp'
+    }
+
+    It 'backs up and restores vault secrets the manifest does not track' {
+        Mock -ModuleName Strongbox Get-SecretInfo {
+            @(
+                [pscustomobject]@{ Name = 'tools.Example'; Metadata = @{} }
+                [pscustomobject]@{ Name = 'untracked-key'; Metadata = @{ Owner = 'me'; RotationDays = 30 } }
+                [pscustomobject]@{ Name = 'untracked-key::owner/myapp'; Metadata = @{} }
+            )
+        }
+        Mock -ModuleName Strongbox Get-Secret { "value of $Name" }
+        $backupPath = Join-Path $TestDrive 'backup-all.json'
+        $pass = ConvertTo-SecureString 'pass' -AsPlainText -Force
+        Export-StrongboxBackup -Path $backupPath -Passphrase $pass
+
+        $freshManifestPath = Join-Path $TestDrive 'fresh-all.json'
+        '[]' | Set-Content -LiteralPath $freshManifestPath
+        Mock -ModuleName Strongbox Get-StrongboxManifestPath { $freshManifestPath }
+        Mock -ModuleName Strongbox Get-SecretInfo { }
+        Mock -ModuleName Strongbox Set-Secret { }
+        Mock -ModuleName Strongbox Set-SecretInfo { }
+        Import-StrongboxBackup -Path $backupPath -Passphrase $pass
+
+        foreach ($expected in 'tools.Example', 'untracked-key', 'untracked-key::owner/myapp') {
+            Should -Invoke -ModuleName Strongbox Set-Secret -Times 1 -Exactly -ParameterFilter {
+                $Name -eq $expected -and $Secret -eq "value of $expected"
+            }
+        }
+        Should -Invoke -ModuleName Strongbox Set-SecretInfo -Times 1 -Exactly -ParameterFilter {
+            $Name -eq 'untracked-key' -and $Metadata.Owner -eq 'me' -and $Metadata.RotationDays -eq 30
+        }
+    }
+
+    It 'writes no backup when the vault cannot be listed' {
+        Mock -ModuleName Strongbox Get-SecretInfo { throw 'vault locked' }
+        $backupPath = Join-Path $TestDrive 'backup-locked.json'
+        { Export-StrongboxBackup -Path $backupPath -Passphrase (ConvertTo-SecureString 'pass' -AsPlainText -Force) } | Should -Throw
+        Test-Path -LiteralPath $backupPath | Should -BeFalse
     }
 
     It 'warns about an entry whose value cannot be read' {
