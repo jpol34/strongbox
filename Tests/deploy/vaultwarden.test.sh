@@ -50,6 +50,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/register":
             database.execute("INSERT INTO users VALUES ('made-up@example.com')")
         self.send_response(200)
+        self.send_header("Content-Length", "0")
         self.end_headers()
     def log_message(self, *arguments):
         pass
