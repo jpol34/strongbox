@@ -248,6 +248,37 @@ Describe 'A backup file' {
         "$seen" | Should -Not -Match "$made|AGE-SECRET-KEY"
     }
 
+    It 'is written while other programs open the new file at once' {
+        $watch = [hashtable]::Synchronized(@{ Path = (Join-Path $folder 'new'); Stop = $false; Read = 0 })
+        $readers = foreach ($n in 1..3) {
+            $shell = [powershell]::Create()
+            $null = $shell.AddScript({
+                param($watch)
+                $path = $watch.Path
+                while (-not $watch.Stop) {
+                    if ([System.IO.File]::Exists($path)) {
+                        try { [System.IO.FileStream]::new($path, 'Open', 'Read', 'ReadWrite, Delete').Dispose(); $watch.Read++ } catch { continue }
+                    }
+                }
+            }).AddArgument($watch)
+            @{ Shell = $shell; Run = $shell.BeginInvoke() }
+        }
+        try {
+            InModuleScope Strongbox -Parameters @{ Path = $watch.Path } {
+                param($Path)
+                foreach ($n in 1..5000) {
+                    Write-StrongboxPrivateFile -Path $Path -Bytes ([byte[]](1, 2, 3))
+                    # On Windows a file that is deleted while a reader holds it keeps its name for a moment.
+                    while ([System.IO.File]::Exists($Path)) { try { [System.IO.File]::Delete($Path) } catch [System.IO.IOException], [System.UnauthorizedAccessException] { } }
+                }
+            }
+        } finally {
+            $watch.Stop = $true
+            foreach ($reader in $readers) { $null = $reader.Shell.EndInvoke($reader.Run); $reader.Shell.Dispose() }
+        }
+        $watch.Read | Should -BeGreaterThan 0
+    }
+
     It 'never puts a value on the disk in plain text' {
         $made = New-MadeUpText
         $watch = [hashtable]::Synchronized(@{ Folder = $folder; Text = $made; Stop = $false; Looks = 0; Plain = @(); Fault = $null })
