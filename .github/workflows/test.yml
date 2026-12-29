@@ -172,10 +172,13 @@ jobs:
           mkdir -p "$HOME/.config/strongbox-lapis"
           echo 'DOMAIN=https://vault.example' >"$HOME/.config/strongbox-lapis/config.env"
           echo "SETS=$HOME/.local/state/strongbox-lapis" >>"$GITHUB_ENV"
+          # The user manager does not know this home folder, so the units stay out.
+          cp -r deploy/lapis "$RUNNER_TEMP/programs"
+          rm -rf "$RUNNER_TEMP/programs"/*/units
           for lane in shared strongbox vaultwarden; do
-            bash deploy/lapis/install.sh --dry-run "$lane"
-            bash deploy/lapis/install.sh "$lane"
-            bash deploy/lapis/install.sh "$lane" | tee "$RUNNER_TEMP/second"
+            bash "$RUNNER_TEMP/programs/install.sh" --dry-run "$lane"
+            bash "$RUNNER_TEMP/programs/install.sh" "$lane"
+            bash "$RUNNER_TEMP/programs/install.sh" "$lane" | tee "$RUNNER_TEMP/second"
             grep -qxF "$lane: nothing to change" "$RUNNER_TEMP/second"
           done
 
@@ -333,6 +336,51 @@ jobs:
             [ ! -e "$HOME/.config/systemd/user/$name" ] || fail "$name is linked"
             rm "$units/$name"
           done
+
+      - name: Write the health file with the real systemd
+        run: |
+          fail() {
+            echo "NOT OK: $1"
+            systemctl --user status write-health.timer write-health.service || true
+            sudo journalctl --no-pager _UID="$(id -u)" -n 50 || true
+            exit 1
+          }
+          XDG_RUNTIME_DIR=/run/user/$(id -u)
+          export XDG_RUNTIME_DIR
+          health=$HOME/.local/state/strongbox-lapis/health.json
+          [ ! -e "$health" ] || fail 'the file is there before its timer'
+          # Waits for a file of another run than $1.
+          written() {
+            for _ in $(seq 120); do
+              if [ -e "$health" ] && [ "$(jq -er .at "$health")" != "$1" ]; then return; fi
+              sleep 1
+            done
+            fail 'the timer wrote no file'
+          }
+
+          bash deploy/lapis/install.sh shared
+          systemctl --user is-enabled write-health.timer
+          systemctl --user is-active write-health.timer
+          written ''
+          cat "$health"
+          for name in disk memory units plain-secrets; do
+            jq -e --arg name "$name" '.checks[] | select(.name == $name) | .level == "ok"' "$health" || fail "$name is not ok"
+          done
+          first=$(jq -er .at "$health")
+
+          # As after a restart of the device: the user manager starts anew, and nobody signs in.
+          sudo systemctl restart "user@$(id -u).service"
+          loginctl list-sessions
+          written "$first"
+          for _ in $(seq 30); do
+            [ "$(systemctl --user is-active write-health.service)" != inactive ] || break
+            sleep 1
+          done
+          systemctl --user list-timers write-health.timer
+          systemctl --user show -p Result,ExecMainStatus,MemoryPeak write-health.service
+          [ "$(systemctl --user show -p Result --value write-health.service)" = success ] || fail 'the run did not end well'
+          bash deploy/lapis/install.sh shared | tee "$RUNNER_TEMP/out"
+          grep -qxF 'shared: nothing to change' "$RUNNER_TEMP/out" || fail 'shared is not settled'
 
       - name: Compare with the committed lock
         if: ${{ !cancelled() }}
