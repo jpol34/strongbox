@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Says whether the tunnel runs and is connected to Cloudflare, and why not.
+# Says whether the tunnel runs and is connected to Cloudflare, and why not. Also says when
+# Cloudflare gave it a route to something else than the ports of our lanes. Such a route reaches
+# nothing (own-network), but somebody else may have made it.
 set -uo pipefail
 export LC_ALL=C
 
@@ -16,10 +18,26 @@ fi
 command -v curl >/dev/null || { echo 'bad curl is missing on this device'; exit; }
 active=$(systemctl --user show -p ActiveState --value "$unit" 2>/dev/null) ||
     { echo 'bad systemctl --user does not answer'; exit; }
-ready=$(curl -q -s --noproxy '*' --max-time 5 -o /dev/null -w '%{http_code}' "http://$(<"$here/metrics-address")/ready")
+metrics=http://$(<"$here/metrics-address")
+ready=$(curl -q -s --noproxy '*' --max-time 5 -o /dev/null -w '%{http_code}' "$metrics/ready")
+
+check_routes() {
+    local ours='http_status:[0-9]+' lane routes
+    for lane in vaultwarden strongbox; do
+        [ ! -r "$here/../$lane/port" ] || ours+="|https?://(localhost|127\\.0\\.0\\.1):$(<"$here/../$lane/port")"
+    done
+    routes=$(curl -q -s --noproxy '*' --max-time 5 "$metrics/config" | tr -d '\0' | grep -o '"service":"[^"]*"')
+    if [ -z "$routes" ]; then
+        echo 'note the tunnel is connected to Cloudflare and does not say its routes'
+    elif grep -qvxE "\"service\":\"($ours)\"" <<<"$routes"; then
+        echo 'bad Cloudflare gives the tunnel a route that is not ours; look at its routes and at who can sign in'
+    else
+        echo 'ok the tunnel is connected to Cloudflare'
+    fi
+}
 
 if [ "$active" = active ] && [ "$ready" = 200 ]; then
-    echo 'ok the tunnel is connected to Cloudflare'
+    check_routes
 elif [ -s "$state/reason" ]; then
     echo "bad $(head -n 1 "$state/reason")"
 elif [ "$active" != active ]; then

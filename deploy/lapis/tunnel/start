@@ -3,8 +3,11 @@
 # Runs cloudflared for strongbox-tunnel.service with the sealed value tunnel-token. The opened
 # token stands only in the run-time folder that systemd gives and removes.
 #
-# When the token is the trouble, ~/.local/state/strongbox-lapis/tunnel/reason says so in one line,
-# for checks/service.
+# Whoever holds the Cloudflare account chooses the routes, so own-network decides what a route can
+# reach: the ports in ../vaultwarden/port and ../strongbox/port. A lane without that file has none.
+#
+# When cloudflared cannot start or its token is the trouble, ~/.local/state/strongbox-lapis/tunnel/reason
+# says so in one line, for checks/service.
 set +ax
 set -uo pipefail
 unset token
@@ -33,6 +36,21 @@ address=$(<"$here/metrics-address") && [ -n "$address" ] || fail 'the file metri
 program=$root/shared/current/bin/cloudflared
 [ -x "$program" ] || fail 'cloudflared is missing; run install.sh shared'
 
+ports=()
+for lane in vaultwarden strongbox; do
+    [ -e "$here/../$lane/port" ] || continue
+    port=$(<"$here/../$lane/port")
+    [[ $port =~ ^[1-9][0-9]{0,4}$ && $port -le 65535 && $port != "${address##*:}" ]] ||
+        fail "the file $lane/port does not hold one port of its own"
+    ports+=(--port "$port")
+done
+[ ${#ports[@]} -gt 0 ] || fail 'no lane names a port: there is no file vaultwarden/port or strongbox/port'
+
+# A route names the CA of Vaultwarden's certificate by its path here. The folder holds public
+# certificates only.
+certificates=$HOME/.local/share/strongbox-lapis/tls
+mkdir -p "$certificates" || fail 'the folder for the certificates cannot be made'
+
 token=$("$here/../shared/open-secret" tunnel-token 2>"$run/error") || {
     text=$(<"$run/error")
     fail "${text#open-secret: }"
@@ -48,7 +66,8 @@ follow_log() {
         [[ $line != *"$token"* ]] || line='(a line with the token was left out)'
         printf '%s\n' "$line" >&2
         case $line in
-            *'error="Unauthorized: '*) keep_reason 'Cloudflare refuses tunnel-token: the tunnel is deleted or its token was changed' ;;
+            'own-network: '*) keep_reason "${line#own-network: }" ;;
+            *'Register tunnel error from server side'*Unauthorized*) keep_reason 'Cloudflare refuses tunnel-token: the tunnel is deleted or its token was changed' ;;
             *'Provided Tunnel token is not valid'*) keep_reason 'tunnel-token is not a token of a tunnel; seal it again' ;;
             *'Registered tunnel connection'*) rm -f "$reason" ;;
         esac
@@ -65,8 +84,16 @@ trap stop TERM INT HUP
 exec {log}> >(follow_log)
 reader=$!
 # An empty environment and a home folder of its own: TUNNEL_TOKEN would win over the file, and
-# ~/.cloudflared belongs to another tunnel.
-env -i PATH="$PATH" HOME="$run" TUNNEL_MANAGEMENT_DIAGNOSTICS=false \
+# ~/.cloudflared belongs to another tunnel. Settings are variables where `run` has the same flag as
+# `tunnel`, because it does not see the one before it.
+#
+# The management name is what Cloudflare asks for the log and the name of the device. A made-up one
+# that nobody knows turns that off.
+env -i PATH="$PATH" HOME="$run" RUNTIME_DIRECTORY="$run" \
+    TUNNEL_MANAGEMENT_HOSTNAME="$(</proc/sys/kernel/random/uuid).invalid" TUNNEL_MANAGEMENT_DIAGNOSTICS=false \
+    TUNNEL_EDGE_IP_VERSION=4 TUNNEL_NO_PRECHECKS=true \
+    "$here/own-network" "${ports[@]}" --metrics "$address" \
+    --show "$run/token" --show "$here/config.yml" --show "$certificates" -- \
     "$program" tunnel --config "$here/config.yml" --no-autoupdate --metrics "$address" \
     run --token-file "$run/token" </dev/null >&"$log" 2>&1 {log}>&- &
 child=$!

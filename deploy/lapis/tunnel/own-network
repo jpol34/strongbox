@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# own-network --port <number>... [--metrics <address:port>] [--show <path>]... -- <program> [argument]...
+# Runs a program with a network and a file tree of its own, made by pasta without root. Out of
+# there it reaches:
+#   - each --port on 127.0.0.1, which is the same port of this device
+#   - the resolvers and the addresses of Cloudflare's edge below, over IPv4
+# Everything else has no route: the other ports of this device, the home network and the rest of
+# the internet. The program sees /usr, /nix/store, itself and each --show, so also no socket file
+# of another service. Of its own ports only --metrics can be reached from this device.
+#
+# It ends with the exit code of the program. TERM, INT and HUP are passed on as TERM. Whatever is
+# missing, the program does not start, and one line that begins with "own-network: " says why.
+set -uo pipefail
+export LC_ALL=C PATH=$PATH:/usr/sbin:/usr/bin:/sbin:/bin
+
+# developers.cloudflare.com, "Tunnel with firewall": region1 and region2, also those of the US.
+edge=198.41.192.0/19
+resolvers=(1.1.1.1 1.0.0.1)
+link=own0
+inner=192.0.2.2/30
+gateway=192.0.2.1
+
+fail() {
+    echo "own-network: $1" >&2
+    exit 1
+}
+
+# The first process in the new network, as the root of its namespaces only.
+if [ "${1-}" = --inside ]; then
+    work=$2 view=$2/view
+    shift 2
+    : >"$work/started" || fail 'the run-time folder cannot be written'
+
+    # There is no default route, so an address that is not named here cannot be reached.
+    ip link set "$link" up && ip address add "$inner" dev "$link" || fail 'the network cannot be set up'
+    for range in "$edge" "${resolvers[@]}"; do
+        ip route add "$range" via "$gateway" || fail 'the routes cannot be set'
+    done
+
+    # Shows a path of the device under the same name.
+    show() {
+        [ ! -e "$view$1" ] || return 0
+        if [ -d "$1" ]; then mkdir -p "$view$1"
+        else mkdir -p "$view${1%/*}" && : >"$view$1"; fi &&
+            mount --rbind "$1" "$view$1" || fail "$1 cannot be shown"
+    }
+    mount -t tmpfs -o mode=755,size=1m,nosuid,nodev own-network "$view" && mkdir "$view/etc" &&
+        echo '127.0.0.1 localhost' >"$view/etc/hosts" &&
+        printf 'nameserver %s\n' "${resolvers[@]}" >"$view/etc/resolv.conf" ||
+        fail 'the file tree cannot be made'
+    for name in /bin /sbin /lib /lib64; do
+        if [ -L "$name" ]; then cp -P "$name" "$view$name" || fail "$name cannot be shown"
+        elif [ -d "$name" ]; then show "$name"; fi
+    done
+    for name in /usr /nix/store /etc/ssl/certs/ca-certificates.crt; do
+        [ ! -e "$name" ] || show "$name"
+    done
+    while [ "$1" != -- ]; do
+        show "$1"
+        shift
+    done
+    shift
+
+    # Without capabilities the program can change neither the routes nor the file tree.
+    exec {order}<&0
+    chroot "$view" setpriv --bounding-set=-all --inh-caps=-all --no-new-privs -- "$@" </dev/null {order}<&- &
+    program=$!
+    # stdin ends when the outer half is asked to stop, and also when it or pasta is gone.
+    { while read -r _; do :; done; kill -TERM "$program"; } <&"$order" 2>/dev/null &
+    exec {order}<&-
+    wait "$program"
+    exit
+fi
+
+ports=() metrics=none shown=()
+while [ $# -gt 0 ]; do
+    case $1 in
+        --port)
+            [[ ${2-} =~ ^[1-9][0-9]{0,4}$ && $2 -le 65535 ]] || fail '--port needs a port number'
+            ports+=("$2")
+            ;;
+        --metrics)
+            [[ ${2-} =~ ^127\.0\.0\.1:([1-9][0-9]{0,4})$ ]] || fail '--metrics needs 127.0.0.1 and a port'
+            metrics=127.0.0.1/${BASH_REMATCH[1]}
+            ;;
+        --show)
+            [[ ${2-} == /* && -e $2 ]] || fail "${2:-nothing} is not there to be shown"
+            shown+=("$2")
+            ;;
+        --)
+            shift
+            break
+            ;;
+        *) fail 'usage: own-network --port <number>... [--metrics <address:port>] [--show <path>]... -- <program> [argument]...' ;;
+    esac
+    shift 2
+done
+[ ${#ports[@]} -gt 0 ] || fail 'no port is named'
+[ $# -gt 0 ] || fail 'no program is named'
+program=$(readlink -e "$1") && [ -x "$program" ] || fail "$1 is not a program"
+shift
+for tool in pasta ip mount chroot setpriv; do
+    command -v "$tool" >/dev/null || fail "$tool is missing on this device"
+done
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P) || exit 1
+work=$(mktemp -d "${RUNTIME_DIRECTORY:-${TMPDIR:-/tmp}}/own-network.XXXXXX") &&
+    mkdir "$work/view" && mkfifo "$work/order" && exec {order}<>"$work/order" ||
+    fail 'the run-time folder cannot be written'
+clean_up() {
+    rm -f "$work/order" "$work/started"
+    rmdir "$work/view" "$work"
+}
+trap clean_up EXIT
+
+stopping=''
+stop() {
+    [ -n "$stopping" ] || exec {order}>&-
+    stopping=1
+}
+trap stop TERM INT HUP
+
+# pasta takes no address, route or resolver from the device, so it starts without a network too and
+# goes on after a change of the network: its sockets are bound to no interface.
+options=(--quiet --ipv4-only --address "$inner" --gateway "$gateway" --no-map-gw --dns none --search none
+    --no-dhcp --no-icmp --ns-ifname "$link" --host-lo-to-ns-lo
+    --tcp-ports "$metrics" --udp-ports none --udp-ns none)
+tcp_ns=$(IFS=,; echo "${ports[*]}")
+pasta "${options[@]}" --tcp-ns "$tcp_ns" -- \
+    bash "$here/own-network" --inside "$work" ${shown[@]+"${shown[@]}"} "$program" -- "$program" "$@" \
+    <"$work/order" {order}>&- &
+pasta=$!
+
+# A signal ends wait before pasta has ended.
+while :; do
+    wait "$pasta"
+    code=$?
+    kill -0 "$pasta" 2>/dev/null || break
+done
+[ -e "$work/started" ] || fail "pasta cannot make a network of its own (code $code); its message is in the log"
+exit "$code"

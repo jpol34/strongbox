@@ -10,7 +10,7 @@ Restart=always
 RestartSec=5s
 RestartSteps=4
 RestartMaxDelaySec=1min
-# start ends cloudflared itself. What is left after that is killed.
+# start ends cloudflared itself, which may take 30 seconds. What is left after that is killed.
 KillMode=mixed
 TimeoutStopSec=45s
 # Holds the opened token. systemd removes it however the service ends.
@@ -19,12 +19,13 @@ RuntimeDirectoryMode=0700
 # The programs of the system stop when they find Nix's libraries.
 UnsetEnvironment=LD_LIBRARY_PATH LD_PRELOAD
 
-# Only what a user unit can have without a namespace of its own.
+# Only what a user unit can have without a namespace of its own. pasta makes the namespaces of
+# own-network, and these are the kinds it needs.
 NoNewPrivileges=yes
 UMask=0077
 LockPersonality=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
-RestrictNamespaces=yes
+RestrictNamespaces=user mnt net pid ipc uts
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
 SystemCallArchitectures=native

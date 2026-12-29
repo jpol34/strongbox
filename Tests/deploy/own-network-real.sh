@@ -1,0 +1,282 @@
+#!/usr/bin/env bash
+# own-network-real.sh [--outside] [address:port]...
+# Runs own-network with the real pasta of the set `shared`, as a unit of the user with the
+# settings of strongbox-tunnel.service, against made-up servers. Each row is tried from this device
+# first, so that "not reached" from inside means something. Every argument is one more address that
+# this device reaches and the tunnel must not, such as the router's 192.168.1.1:80.
+#
+# It needs no root, works beside the running tunnel and removes what it made. Every server is a
+# made-up one. Only --outside goes out: it looks up the names of Cloudflare's edge at 1.1.1.1 and
+# opens connections to the edge and to 8.8.8.8, without sending anything over them.
+set -u
+export LC_ALL=C
+go_out=''
+if [ "${1-}" = --outside ]; then
+    go_out=1
+    shift
+fi
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P) || exit 1
+tunnel=$(cd "$here/../../deploy/lapis/tunnel" && pwd -P) || exit 1
+programs=$HOME/.local/state/strongbox-lapis/shared/current/bin
+export PATH=$programs:$PATH:/usr/sbin:/sbin
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+[ -x "$programs/pasta" ] || { echo 'pasta is missing; run install.sh shared'; exit 1; }
+
+unit=strongbox-own-network-test.service
+unit_file=$XDG_RUNTIME_DIR/systemd/user/$unit
+one=20771 two=20772 other=20773 everywhere=20774 metrics=20775 inner=20776
+
+work=$(mktemp -d) || exit 1
+servers=()
+clean_up() {
+    systemctl --user stop "$unit" 2>/dev/null
+    rm -f "$unit_file"
+    systemctl --user daemon-reload
+    systemctl --user reset-failed "$unit" 2>/dev/null
+    [ ${#servers[@]} -eq 0 ] || kill "${servers[@]}" 2>/dev/null
+    rm -rf "${work:?}"
+}
+trap clean_up EXIT
+mkdir "$work/shown" "$work/hidden"
+
+passed=0 failed=0
+check() {
+    if "${@:2}"; then
+        passed=$((passed + 1))
+        echo "  ok: $1"
+    else
+        failed=$((failed + 1))
+        echo "  not ok: $1"
+    fi
+}
+not() { ! "$@"; }
+soon() {
+    for _ in $(seq 300); do
+        if "$@"; then return 0; fi
+        sleep 0.1
+    done
+    return 1
+}
+line() { grep -qxF -- "$2" "$1" 2>/dev/null; }
+
+# serve <address:port or path>...: answers "made-up" over TCP and UDP, or on a socket file.
+cat >"$work/serve.py" <<'PY'
+import selectors, socket, sys
+choose = selectors.DefaultSelector()
+for place in sys.argv[1:]:
+    if place.startswith("/"):
+        found = [(socket.AF_UNIX, socket.SOCK_STREAM, place)]
+    else:
+        address, port = place.rsplit(":", 1)
+        found = [(socket.AF_INET, kind, (address, int(port))) for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM)]
+    for family, kind, where in found:
+        server = socket.socket(family, kind)
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(where)
+        if kind == socket.SOCK_STREAM:
+            server.listen()
+        choose.register(server, selectors.EVENT_READ)
+print("ready", flush=True)
+while True:
+    for key, _ in choose.select():
+        if key.fileobj.type == socket.SOCK_STREAM:
+            client = key.fileobj.accept()[0]
+            try:
+                client.sendall(b"made-up")
+            except OSError:
+                pass
+            client.close()
+        else:
+            key.fileobj.sendto(b"made-up", key.fileobj.recvfrom(100)[1])
+PY
+
+# look.py <rows> <results> [metrics port] [inner port]: tries each row. With ports it then listens
+# there and stays until it is asked to end.
+cat >"$work/shown/look.py" <<'PY'
+#!/usr/bin/python3
+import signal, socket, sys, time
+
+def reached(kind, where):
+    try:
+        if kind == "file":
+            target, family, how = where, socket.AF_UNIX, socket.SOCK_STREAM
+        else:
+            address, port = where.rsplit(":", 1)
+            target, family = (address, int(port)), socket.AF_INET
+            how = socket.SOCK_DGRAM if kind == "udp" else socket.SOCK_STREAM
+        with socket.socket(family, how) as client:
+            client.settimeout(5)
+            client.connect(target)
+            if kind == "open":
+                return True
+            if kind == "udp":
+                client.send(b"x")
+            return client.recv(100) == b"made-up"
+    except OSError:
+        return False
+
+folder = sys.argv[0].rsplit("/", 1)[0]
+def end(*_):
+    open(folder + "/ended", "w").write("asked\n")
+    sys.exit(0)
+signal.signal(signal.SIGTERM, end)
+with open(sys.argv[2], "w") as results:
+    for row in open(sys.argv[1]).read().splitlines():
+        kind, where = row.split()
+        results.write(f"{kind} {where} {'reached' if reached(kind, where) else 'not reached'}\n")
+servers = []
+for address, port in zip(("127.0.0.1", "0.0.0.0"), sys.argv[3:]):
+    server = socket.create_server((address, int(port)))
+    server.settimeout(0.1)
+    servers.append(server)
+open(folder + "/done", "w").close()
+while servers:
+    for server in servers:
+        try:
+            client = server.accept()[0]
+        except TimeoutError:
+            continue
+        client.sendall(b"made-up")
+        client.close()
+PY
+chmod 755 "$work/shown/look.py"
+
+# Asks only the routes of this device.
+own=$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+[ -n "$own" ] || { echo 'this device has no way to the internet now'; exit 1; }
+python3 "$work/serve.py" "127.0.0.1:$one" "127.0.0.1:$two" "127.0.0.1:$other" "0.0.0.0:$everywhere" \
+    "$work/hidden/socket" >"$work/ready" &
+servers+=($!)
+soon line "$work/ready" ready || { echo 'the made-up servers do not start'; exit 1; }
+
+inside=("tcp 127.0.0.1:$one" "tcp localhost:$one" "tcp 127.0.0.1:$two")
+outside=("tcp 127.0.0.1:$other" "udp 127.0.0.1:$other" "udp 127.0.0.1:$one" "tcp 127.0.0.1:$everywhere"
+    "tcp $own:$everywhere" "udp $own:$everywhere" "file $work/hidden/socket")
+if [ -n "$go_out" ]; then
+    inside+=('open 1.1.1.1:53' 'open region1.v2.argotunnel.com:7844' 'open region2.v2.argotunnel.com:7844')
+    outside+=('open 8.8.8.8:53')
+fi
+for address in "$@"; do outside+=("open $address"); done
+printf '%s\n' "${inside[@]}" "${outside[@]}" >"$work/shown/rows"
+python3 "$work/shown/look.py" "$work/shown/rows" "$work/here"
+echo 'From this device:'
+for row in "${inside[@]}" "${outside[@]}"; do check "$row reached" line "$work/here" "$row reached"; done
+# pasta's own addresses lead nowhere from this device.
+for row in "tcp 192.0.2.1:$everywhere" "tcp 192.0.2.2:$one"; do
+    outside+=("$row")
+    echo "$row" >>"$work/shown/rows"
+done
+
+# The unit.
+
+mkdir -p "${unit_file%/*}"
+command="$tunnel/own-network --port $one --port $two --metrics 127.0.0.1:$metrics --show $work/shown -- $work/shown/look.py $work/shown/rows $work/shown/results $metrics $inner"
+sed -e "s|^ExecStart=.*|Environment=\"PATH=$PATH\"\nExecStart=$command|" -e 's/^Restart=.*/Restart=no/' \
+    -e 's/^RuntimeDirectory=.*/RuntimeDirectory=strongbox-own-network-test/' -e '/^\[Install\]/,$d' \
+    "$tunnel/units/strongbox-tunnel.service" >"$unit_file"
+systemctl --user daemon-reload
+property() { systemctl --user show -p "$1" --value "$unit"; }
+ended() { [[ $(property ActiveState) == inactive || $(property ActiveState) == failed ]]; }
+begin() {
+    rm -f "$work/shown/done" "$work/shown/ended" "$work/shown/results"
+    systemctl --user reset-failed "$unit" 2>/dev/null
+    systemctl --user start "$unit"
+    soon [ -e "$work/shown/done" ]
+}
+from_here() {
+    echo "tcp $1" >"$work/row"
+    rm -f "$work/result"
+    python3 "$work/shown/look.py" "$work/row" "$work/result"
+    line "$work/result" "tcp $1 reached"
+}
+no_process() { [ -z "$(pgrep -f "$work/shown/look.py")" ]; }
+
+echo 'From inside, as a unit:'
+check 'the program runs' begin
+for row in "${inside[@]}"; do check "$row reached" line "$work/shown/results" "$row reached"; done
+for row in "${outside[@]}"; do check "$row not reached" line "$work/shown/results" "$row not reached"; done
+echo 'Into it:'
+check 'the metrics port reached from this device' from_here "127.0.0.1:$metrics"
+check "the metrics port not reached at $own" not from_here "$own:$metrics"
+check 'another port of the program not reached' not from_here "127.0.0.1:$inner"
+rm -f "$work/shown/ended"
+echo 'Its end:'
+systemctl --user stop "$unit"
+check 'the program was asked to end' line "$work/shown/ended" asked
+check 'the unit ended well' [ "$(property Result)" = success ]
+check 'no process is left' no_process
+check 'the run-time folder is gone' [ ! -e "$XDG_RUNTIME_DIR/strongbox-own-network-test" ]
+
+begin
+pasta=$(pgrep -P "$(property MainPID)")
+kill -KILL "$pasta"
+check 'pasta is killed: the unit ends' soon ended
+check 'pasta is killed: that is an error' [ "$(property Result)" != success ]
+check 'pasta is killed: no process is left' soon no_process
+check 'it starts again' begin
+systemctl --user stop "$unit"
+if [ $failed -gt 0 ]; then journalctl --user -u "$unit" -n 40 --no-pager; fi
+
+# A network that comes after the start and then changes. The network here is a made-up one with
+# nothing but its loopback interface, and Cloudflare's edge is a server in it.
+
+echo 'A network that comes later:'
+cat >"$work/later.sh" <<SH
+ip link set lo up
+python3 "$work/serve.py" 127.0.0.1:$one >"$work/later-ready" &
+server=\$!
+until [ -s "$work/later-ready" ]; do sleep 0.1; done
+"$tunnel/own-network" --port $one --show "$work/shown" -- "$work/shown/later.py" &
+tunnel=\$!
+until [ -e "$work/shown/started" ] || ! kill -0 \$tunnel; do sleep 0.1; done
+for address in 198.41.192.7 198.41.200.13; do
+    ip link add "net\${address##*.}" type dummy
+    ip address add \$address/24 dev "net\${address##*.}"
+    ip address add 1.1.1.1/32 dev "net\${address##*.}"
+    ip address add 8.8.8.8/32 dev "net\${address##*.}"
+    ip link set "net\${address##*.}" up
+    python3 "$work/serve.py" \$address:7844 1.1.1.1:53 8.8.8.8:53 &
+    edge=\$!
+    for _ in \$(seq 100); do [ ! -e "$work/shown/\$address" ] || break; sleep 0.1; done
+    ip link delete "net\${address##*.}"
+    kill \$edge
+done
+kill \$tunnel
+wait \$tunnel
+kill \$server
+SH
+cat >"$work/shown/later.py" <<PY
+#!/usr/bin/python3
+import socket, time
+def reached(*where):
+    try:
+        with socket.create_connection(where, 1) as client:
+            return client.recv(100) == b"made-up"
+    except OSError:
+        return False
+folder = "$work/shown/"
+if reached("127.0.0.1", $one):
+    open(folder + "port", "w").close()
+if not reached("198.41.192.7", 7844):
+    open(folder + "before", "w").close()
+open(folder + "started", "w").close()
+for address in ("198.41.192.7", "198.41.200.13"):
+    while not (reached(address, 7844) and reached("1.1.1.1", 53)) or reached("8.8.8.8", 53):
+        time.sleep(0.1)
+    open(folder + address, "w").close()
+while True:
+    time.sleep(1)
+PY
+chmod 755 "$work/shown/later.py"
+unshare --user --map-root-user --net bash "$work/later.sh"
+check 'without a network the program starts and reaches its port' [ -e "$work/shown/port" ]
+check 'and the edge not' [ -e "$work/shown/before" ]
+check 'it reaches the edge and the resolver, and no other address, once there is a network' [ -e "$work/shown/198.41.192.7" ]
+check 'and after a change of the network' [ -e "$work/shown/198.41.200.13" ]
+
+echo 'cloudflared:'
+"$tunnel/own-network" --port "$one" -- "$programs/cloudflared" --version
+check 'cloudflared runs in there' [ $? -eq 0 ]
+
+echo "  $passed passed, $failed failed"
+[ "$failed" -eq 0 ]
