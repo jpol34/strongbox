@@ -142,7 +142,8 @@ esac
 
 # Runs one check, <name> <program> [argument], and prints "<level> <text>" whatever happens.
 run_check() {
-    local name=$1 began=$SECONDS answer code reader_code
+    # In microseconds, because SECONDS also grows by one within a moment.
+    local name=$1 began=${EPOCHREALTIME/./} answer code reader_code
     # A program that a check leaves behind must not hold the lock.
     exec {lock}>&- 2>/dev/null
     answer=$(
@@ -160,7 +161,7 @@ run_check() {
     answer=${answer%$'\n'*}
     if [ "$code" -eq 126 ] || [ "$code" -eq 127 ]; then
         echo "bad the check $name cannot be started"
-    elif [ "$code" -ne 0 ] && [ $((SECONDS - began)) -ge "$limit" ]; then
+    elif [ "$code" -ne 0 ] && [ $((${EPOCHREALTIME/./} - began)) -ge $((limit * 1000000)) ]; then
         echo "bad the check $name did not end within $limit seconds"
     elif [ "$reader_code" -ne 0 ]; then
         echo "bad the check $name left a program running that holds its output"
