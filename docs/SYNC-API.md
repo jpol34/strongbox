@@ -12,7 +12,7 @@ An **item** is one secret with its notes. A **device** is one machine that joine
 - Bytes are standard base64 with padding, unless this file says hex. Hex is lowercase.
 - `vaultId`, `deviceId` and `recordId` are 16 random bytes in hex. `itemId` is 32 bytes in hex, `inviteId` 16 bytes in hex.
 - Times are UTC text such as `2030-01-05T09:30:00Z`. The server's clock decides about invites and failed sign-ins.
-- Revisions, key epochs and entry numbers are whole numbers from 1 up. Revision 0 marks an envelope that is no revision, and `expectedRevision` 0 means that the server has none.
+- Revisions, key epochs and entry numbers are whole numbers from 1 up. Revisions and key epochs are signed 64-bit numbers, written as plain JSON numbers, and no reader may round them. Revision 0 marks an envelope that is no revision, and `expectedRevision` 0 means that the server has none.
 - HKDF is HKDF-SHA256 with an empty salt, the given text in UTF-8 as `info`, and 32 bytes of output unless stated.
 - HMACs are HMAC-SHA256 over UTF-8 text, written in hex, and compared in constant time. Fields in that text are joined with `|`. A device name stands in it as the base64 of its UTF-8 bytes.
 
@@ -90,8 +90,8 @@ An item, and a content that is only kept:
 ```
 
 - A removal is a **tombstone**: `deleted` is true, and `value` and `notes` are missing.
-- `recordId` names the change record that made the revision. In a payload of kind `kept` it is null, because a kept content is no accepted change.
-- `settles` is empty but for a revision that decides a conflict. In a payload of kind `kept` it is always empty.
+- `recordId` names the change record that made the revision. It is null in a step on the way to a revision out of reach, see "Steps". In a payload of kind `kept` it is null, because a kept content is no accepted change.
+- `settles` is empty but for a revision that decides a conflict, or the first of its steps. In a payload of kind `kept` it is always empty.
 - `usedBy` is a list of texts, `rotationDays` a whole number, the other notes are texts.
 - `lastRotated` and `changedAt` are shown to people and play no part in any decision.
 
@@ -562,6 +562,7 @@ New envelopes use the new epoch. What is stored stays as it is: a new epoch make
 ## Revisions and history
 
 - **Order.** The revision of a new envelope is one above the higher of the stored revision and the highest one that this device ever saw for the item. Only envelopes that the device could open count as seen. The stored revision counts even when its envelope does not open.
+- **Steps.** A restored server can be so far behind that this revision is more than 1,000,000 above the stored one. Then the device goes up in steps of 1,000,000, each an ordinary `PUT` with `expectedRevision` set to the step before, until the revision is in reach. Every step is a revision of kind `item` with the content of the record. The steps before the last have `recordId` null. The first one alone carries `settles` and `alsoKeep`, and the last one alone carries the `recordId`. After a stop or a 409 between steps, the table under "What a device sends" is asked again, as always. When the server still has the content of a step, a set or a removal is `equal` there.
 - **Compare and store.** The server compares `expectedRevision` and stores in one transaction. Of several writers with the same `expectedRevision`, one wins. Within one database no revision number of an item is used twice, also after a removal, because a removal is a revision like any other.
 - **History.** No envelope in the history is ever changed or deleted by a request. A reader opens each as its own kind. The choices of a conflict envelope count as known values, and settle nothing.
 - **Lost answers.** A device that finds the `recordId` of its own change in a revision (kind `item`) of the item's history counts the change as accepted. It never sends it again, whatever is current by now. A device that got no answer from `POST /v2/join` asks `GET /v2/join/:id`: `open` means send again. After `POST /v2/first` it asks `GET /v2/keys` with its new token: 200 means that it was added. A 409 for a repeated approval or a repeated `POST /v2/keys` can mean that the first one was stored: the device finds its own device ID in `GET /v2/devices`, or its own `hmac` in `GET /v2/keys`. For an invite whose answer was lost, it makes a new code. All other requests can be sent again as they are.
@@ -664,7 +665,8 @@ A device that leaves asks the server nothing. It keeps its vault, its open recor
 - The proxy sees device tokens and could use them until the devices are revoked. A token cannot open an envelope.
 - A stolen token by itself can do this until it is revoked:
   - Store envelopes and key epochs that no device can check. Devices name them. A person's pick replaces such an envelope, and a later key epoch passes over such an epoch.
-  - Revoke devices. A device revoked that way leaves and joins again through one that is still active. The stolen token itself can always be stopped on the server's database file.
+  - Revoke devices. A device revoked that way leaves and joins again through one that is still active. When it has revoked every other device, its own token is stopped with `-RevokeDevice` on the server, which works on the database file while the server is stopped. The others then leave and join a new vault, on a new database.
   - Add a device, whose own token goes on working after the stolen one is revoked. That device gets no vault key and its record does not pass. Every device names it, and it has to be revoked too.
 - A revoked device keeps the keys and values it had. If it works together with whoever controls the server, it could use an old vault key to make envelopes, a device record or a key epoch that pass. Devices name such an epoch when they hold a newer key than its `hmacEpoch`. The list of devices shows who approved each one.
+- A device that lacks the key of an epoch's `hmacEpoch` cannot check that epoch. It names it, and has to leave and join again.
 - `CF-Connecting-IP` is believed as it comes, because only the proxy and programs on the same machine can reach the server. Such a program can get around the count of failed sign-ins.
