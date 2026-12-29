@@ -1,7 +1,7 @@
 function Export-StrongboxBackup {
     <#
     .SYNOPSIS
-        Backs up manifest.json + every tracked secret's value to one passphrase-encrypted file.
+        Backs up every secret in the vault, with its manifest details, to one passphrase-encrypted file.
     .DESCRIPTION
         SecretStore has no documented backup/restore path of its own - if the vault's underlying
         store is lost (OS reinstall, corrupted profile), every secret is gone with it. This is
@@ -24,23 +24,24 @@ function Export-StrongboxBackup {
         [Parameter(Mandatory)][System.Security.SecureString] $Passphrase
     )
     Assert-StrongboxVault
-    $manifest = Get-Content (Get-StrongboxManifestPath) -Raw | ConvertFrom-Json
-    $entries = $manifest | Where-Object { $_.status -in 'keep', 'keep-unverified' }
-
-    $backupEntries = foreach ($e in $entries) {
-        $resolved = Resolve-StrongboxManifestScope -Entry $e
-        $internalName = Resolve-StrongboxSecretStoreName -Name $e.newName -Scope $resolved.Scope -Project $resolved.Project
-        $info = Get-SecretInfo -Vault $script:StrongboxVaultName -Name $internalName -ErrorAction SilentlyContinue
+    $backupEntries = foreach ($item in (Get-StrongboxEntry)) {
+        $e = $item.Entry
+        $info = $item.Info
+        $internalName = $item.InternalName
         $value = Get-Secret -Name $internalName -Vault $script:StrongboxVaultName -AsPlainText -ErrorAction SilentlyContinue
         if ($null -eq $value) {
             Write-Warning "Not backed up: '$internalName' has no readable value in this vault."
             continue
         }
+        if ($value -isnot [string]) {
+            Write-Warning "Not backed up: '$internalName' is a $($value.GetType().Name), and backups hold text only."
+            continue
+        }
         [pscustomobject]@{
             oldName = $e.oldName
             newName = $e.newName
-            scope = $resolved.Scope
-            project = $resolved.Project
+            scope = $item.Scope
+            project = $item.Project
             value = $value
             usedBy = $e.usedBy
             purpose = $e.purpose
