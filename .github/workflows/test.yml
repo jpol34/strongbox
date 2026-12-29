@@ -396,7 +396,8 @@ jobs:
           XDG_RUNTIME_DIR=/run/user/$(id -u)
           export XDG_RUNTIME_DIR
           lane=$PWD/deploy/lapis/vaultwarden
-          port=$(cat "$lane/port")
+          fixed=$(cat "$lane/port")
+          port=$fixed
           ca=$HOME/.local/share/strongbox-lapis/tls/ca.pem
           key=$XDG_RUNTIME_DIR/strongbox-vaultwarden/tls.key
           opening=vaultwarden-open-signups.service
@@ -414,8 +415,12 @@ jobs:
             ask /identity/accounts/register/send-verification-email \
               -H 'Content-Type: application/json' -d '{"email":"made-up@example.com","name":"Made Up"}'
           }
-          service_is_back() { is vaultwarden.service active && alive && [ "$(token)" = 400 ]; }
-          open_for_sign_ups() { is "$opening" active && alive && [ "$(token)" = 200 ]; }
+          service_is_back() { port=$fixed; is vaultwarden.service active && alive && [ "$(token)" = 400 ]; }
+          open_for_sign_ups() {
+            is "$opening" active && read -r port <"$XDG_RUNTIME_DIR/strongbox-vaultwarden/open-port" &&
+              alive && [ "$(token)" = 200 ]
+          }
+          property() { systemctl --user show -p "$1" --value vaultwarden.service; }
 
           echo 'DOMAIN=https://vault.example' >"$HOME/.config/strongbox-lapis/config.env"
           bash deploy/lapis/install.sh vaultwarden
@@ -424,6 +429,7 @@ jobs:
           [ "$(stat -c %a "$key")" = 600 ] || fail 'others can read the key'
           systemd-analyze --user --man=no verify "$HOME/.config/systemd/user/"vaultwarden*.service
           ls -l "$HOME/.config/strongbox-lapis/sealed"
+          [ "$(property RuntimeMaxUSec)" = '4w 2d' ] || fail "it runs on for $(property RuntimeMaxUSec)"
 
           systemctl --user stop vaultwarden.service
           [ ! -e "$key" ] || fail 'the key is there after a stop'
@@ -467,39 +473,65 @@ jobs:
           kill -HUP "$command"
           soon service_is_back
 
-          "$lane/start" --open-signups &
+          "$lane/start" --open-signups >"$RUNNER_TEMP/said" &
           command=$!
           soon open_for_sign_ups
+          [ "$port" != "$fixed" ] || fail 'sign-ups open at the fixed port'
+          if curl -s -m 10 -o /dev/null --cacert "$ca" "https://localhost:$fixed/alive"; then
+            fail 'the fixed port answers while sign-ups are open'
+          fi
           jq -n --arg token "$(tr -d '"' <"$RUNNER_TEMP/body")" '{
             email: "made-up@example.com", emailVerificationToken: $token, kdf: 0, kdfIterations: 600000,
             masterPasswordHash: "bWFkZSB1cA==", key: "2.bWFkZQ==|dXA=|dXA=",
             keys: { publicKey: "bWFkZQ==", encryptedPrivateKey: "2.bWFkZQ==|dXA=|dXA=" } }' >"$RUNNER_TEMP/account"
           [ "$(ask /identity/accounts/register/finish -H 'Content-Type: application/json' -d @"$RUNNER_TEMP/account")" = 200 ] ||
             fail "no account was made: $(head -c 300 "$RUNNER_TEMP/body")"
+          opened=$port
           wait "$command" || fail 'the first account does not end it well'
+          cat "$RUNNER_TEMP/said"
+          grep -qF "https://localhost:$opened " "$RUNNER_TEMP/said" || fail 'the port is not told'
+          grep -qF 'One account exists' "$RUNNER_TEMP/said" || fail 'the account is not told'
+          grep -qF 'systemctl --user start strongbox-tunnel.service' "$RUNNER_TEMP/said" || fail 'the stopped tunnel is not told'
           soon service_is_back
           if "$lane/start" --open-signups; then fail 'sign-ups open again'; fi
           service_is_back || fail 'the service was stopped'
 
-          # A taken port ends in "failed", which the health file shows.
+          # While the port is taken the health file shows it. Once it is free, the service comes back
+          # by itself, also after more failed starts than systemd allows by default.
           systemctl --user stop vaultwarden.service
-          systemctl --user reset-failed vaultwarden.service || true
-          python3 -m http.server --bind 127.0.0.1 "$port" >/dev/null 2>&1 &
+          python3 -m http.server --bind 127.0.0.1 "$fixed" >/dev/null 2>&1 &
           holder=$!
           sleep 1
           systemctl --user start vaultwarden.service || true
-          for _ in $(seq 120); do
-            if is vaultwarden.service failed; then break; fi
+          health_shows_it() { deploy/lapis/shared/write-health units | grep '^bad .*vaultwarden.service'; }
+          soon health_shows_it
+          started_often() { [ "$(property NRestarts)" -ge 5 ]; }
+          for _ in $(seq 300); do
+            if started_often; then break; fi
             sleep 1
           done
-          is vaultwarden.service failed || fail 'it never counts as failed'
-          deploy/lapis/shared/write-health units | tee "$RUNNER_TEMP/out"
-          grep -q '^bad .*vaultwarden.service' "$RUNNER_TEMP/out" || fail 'the health file does not show it'
+          started_often || fail 'it gives up'
           kill "$holder"
-          systemctl --user reset-failed vaultwarden.service
-          systemctl --user start vaultwarden.service
+          for _ in $(seq 60); do
+            if service_is_back; then break; fi
+            sleep 1
+          done
           soon service_is_back
-          systemctl --user show -p MemoryCurrent,MemoryPeak vaultwarden.service
+
+          # A stranger's requests that fill the memory end the server, and it comes back by itself.
+          systemctl --user show -p MemoryCurrent,MemoryPeak,MemoryMax,MemorySwapMax vaultwarden.service
+          restarts=$(property NRestarts)
+          head -c 400M /dev/zero | tr '\0' a >"$RUNNER_TEMP/large"
+          for _ in 1 2 3; do
+            curl -s -m 60 -o /dev/null --cacert "$ca" -F "password=<$RUNNER_TEMP/large" \
+              "https://localhost:$fixed/identity/connect/token" &
+            uploads+=("$!")
+          done
+          for upload in "${uploads[@]}"; do wait "$upload" || true; done
+          was_restarted() { [ "$(property NRestarts)" -gt "$restarts" ]; }
+          soon was_restarted
+          soon service_is_back
+          sudo journalctl --no-pager _UID="$(id -u)" -n 40 | grep -i 'oom\|memory' || true
 
       - name: Compare with the committed lock
         if: ${{ !cancelled() }}

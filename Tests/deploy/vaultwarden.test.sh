@@ -18,8 +18,14 @@ export WORK=$work TMPDIR=$work/tmp
 lapis=$work/checkout/deploy/lapis
 export START=$lapis/vaultwarden/start
 port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+fixed=$port
 
-ln -s "$(command -v openssl)" "$work/set/bin/openssl"
+# The real openssl, with a record of its arguments.
+cat >"$work/set/bin/openssl" <<STUB
+#!/bin/bash
+printf '%s\n' "\$@" >>"$work/openssl-arguments"
+exec "$(command -v openssl)" "\$@"
+STUB
 # Gets no environment but the one of `start`, so the folder stands in the text.
 cat >"$work/set/bin/vaultwarden" <<STUB
 #!/usr/bin/python3
@@ -60,7 +66,7 @@ def end(*arguments):
     say(stamp("vaultwarden", "INFO") + "ended\n")
     os._exit(0)
 signal.signal(signal.SIGTERM, end)
-say(stamp("start", "INFO") + "Rocket has launched\n")
+say(stamp("start", "INFO") + f"Rocket has launched from https://127.0.0.1:{os.environ['ROCKET_PORT']}\n")
 while True:
     server.handle_request()
 STUB
@@ -122,7 +128,7 @@ else
     printf '%s' "${sealed#stand-in:}" | rev | base64 -d
 fi
 STUB
-chmod +x "$work/tools/"* "$work/set/bin/"{vaultwarden,sqlite3}
+chmod +x "$work/tools/"* "$work/set/bin/"*
 export PATH=$work/tools:$PATH
 
 passed=0 failed=0
@@ -141,8 +147,9 @@ fresh() {
     cp -r "$source/shared" "$source/vaultwarden" "$lapis/"
     chmod +x "$START" "$lapis/shared/"*-secret
     chmod -x "$lapis/vaultwarden/units/"*
+    port=$fixed
     echo "$port" >"$lapis/vaultwarden/port"
-    rm -f "$work/"{environment,calls,opening,invocation,unit,unit-pid,processes,say}
+    rm -f "$work/"{openssl-arguments,environment,calls,opening,invocation,unit,unit-pid,processes,say}
     HOME=$(mktemp -d "$work/home.XXXXXX") || exit 1
     XDG_RUNTIME_DIR=$(mktemp -d "$work/run.XXXXXX") || exit 1
     export HOME XDG_RUNTIME_DIR
@@ -171,6 +178,7 @@ soon() {
 }
 # In the background, until it answers or ends.
 start() {
+    port=$fixed
     "$START" "$@" >"$work/out" 2>"$work/err" &
     pid=$!
     running+=("$pid")
@@ -214,6 +222,7 @@ cd / || exit 1
 runtime=$XDG_RUNTIME_DIR/strongbox-vaultwarden
 sort >"$work/expected" <<SETTINGS
 DATA_FOLDER=$data
+DISABLE_ICON_DOWNLOAD=true
 DOMAIN=https://vault.example
 ENV_FILE=/dev/null
 INVITATIONS_ALLOWED=false
@@ -243,6 +252,9 @@ check "its folder is for this user only" [ "$(stat -c %a "$runtime")" = 700 ]
 check "the log is for this user only" [ "$(stat -c %a "$log")" = 600 ]
 secret=$(sed -n 2p "$opened")
 check "the key is there" [ ${#secret} -gt 20 ]
+check "what was started is recorded" [ -s "$work/processes" ]
+check "and every argument of openssl" grep -qxF genpkey "$work/openssl-arguments"
+check "no private key is in an argument of openssl" not grep -qF -e "PRIVATE KEY" -e "$secret" "$work/openssl-arguments"
 check "the key is nowhere else" [ "$(grep -rlF -- "$secret" "$HOME" "$XDG_RUNTIME_DIR" "$work/tmp")" = "$opened" ]
 check "the key is in no argument and no environment" not grep -qF -- "$secret" "$work/processes"
 check "no other key was written" not grep -rl 'PRIVATE KEY' "$HOME" "$work/tmp"
@@ -257,7 +269,7 @@ check "the opened key is gone after a stop" [ ! -e "$opened" ]
 rm "$work/calls"
 check "it starts again" start
 check "with the same certificate" [ "$(print_of "$tls/ca.pem")" = "$first" ]
-check "and the tunnel is left alone" not grep -qF try-restart "$work/calls"
+check "and the tunnel is left alone" not grep -qsF try-restart "$work/calls"
 "$START" >"$work/out" 2>"$work/err" </dev/null
 check "a taken port fails" [ $? -ne 0 ]
 check "and the journal says why" says 'the port is in use'
@@ -381,25 +393,40 @@ stop
 # Sign-ups.
 fresh
 sed -i 's/^        sleep 5$/        sleep 1/' "$START"
+is_open() {
+    port=$(sed -n 's/^Sign-ups open at https:\/\/localhost:\([0-9]*\) .*/\1/p' "$work/out")
+    [ -n "$port" ] && [ "$(cat "$work/opening" 2>/dev/null)" = active ] && alive
+}
 # Runs `start --open-signups` as a person would, until it ends or sign-ups are open.
 person() {
+    : >"$work/out"
     "$START" --open-signups >"$work/out" 2>"$work/err" &
     pid=$!
     running+=("$pid")
-    soon eval 'gone || { [ "$(cat "$work/opening" 2>/dev/null)" = active ] && alive; }'
+    soon eval 'gone || is_open'
 }
 ends() { soon gone && { wait "$pid"; code=$?; }; }
 closed() { soon not alive && soon eval '[ "$(cat "$work/opening")" != active ]'; }
+tells() { grep -qF -- "$1" "$work/out"; }
 
 person
 check "sign-ups open" sets SIGNUPS_ALLOWED=true
-check "and no other setting opens with them" [ "$(grep -v '^LC_CTYPE=\|^SIGNUPS_ALLOWED=' "$work/environment" | grep -c '')" -eq 15 ]
-check "the person reads where" grep -qF "https://localhost:$port" "$work/out"
+check "and no other setting opens with them" [ "$(grep -v '^LC_CTYPE=\|^SIGNUPS_ALLOWED=' "$work/environment" | grep -c '')" -eq 16 ]
+check "the person reads where" tells "https://localhost:$port"
+check "it is not the fixed port" [ "$port" != "$fixed" ]
+check "which gives no answer meanwhile" not curl -s -m 5 -o /dev/null --cacert "$tls/ca.pem" "https://localhost:$fixed/alive"
+check "the port is above 1024" [ "$port" -gt 1024 ]
+check "neither the log nor the journal shows it" not grep -qF ":$port" "$log" "$work/unit"
+check "though both say that it runs" eval 'logged "Rocket has launched" && grep -qF "Rocket has launched" "$work/unit"'
+one=$port
 ask /register >/dev/null
 check "the first account ends it" ends
 check "and that is a good end" [ "$code" -eq 0 ]
+check "and it is said" tells 'One account exists'
+check "with how to start the tunnel" tells 'systemctl --user start strongbox-tunnel.service'
 check "nothing answers any more" closed
 check "the key is gone" [ ! -e "$opened" ]
+check "and the port is forgotten" [ "$(ls -A "${opened%/*}")" = '' ]
 rm "$work/environment"
 person
 check "with an account it is refused" eval 'ends && [ "$code" -ne 0 ]'
@@ -407,7 +434,37 @@ check "and says why" says 'an account exists'
 check "and nothing was started" [ ! -e "$work/environment" ]
 start
 check "a normal start is closed" sets SIGNUPS_ALLOWED=false
+check "at the fixed port" sets "ROCKET_PORT=$fixed"
 stop
+
+fresh
+person
+check "another run has another port" [ "$port" != "$one" ]
+ask /register >/dev/null
+ask /register >/dev/null
+check "a second account is no good end" eval 'ends && [ "$code" -ne 0 ]'
+check "and it is said" says '2 accounts exist'
+check "without a word on starting the tunnel" not tells 'systemctl --user start'
+
+# A port that is taken, or that a lane has, is passed over.
+fresh
+mkdir "$lapis/made-up"
+echo 21001 >"$lapis/made-up/port"
+python3 -c 'import socket, sys, time
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+s.listen()
+print(s.getsockname()[1], flush=True)
+time.sleep(600)' >"$work/busy" &
+running+=("$!")
+soon [ -s "$work/busy" ]
+free=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+sed -i "s/SRANDOM % 64511/drawn[n++] - 1025/; s/^open_minutes=/drawn=($fixed 21001 $(cat "$work/busy") $free) n=0\n&/" "$START"
+person
+check "only a free port is taken" [ "$port" = "$free" ]
+kill "$pid"
+check "and it closes" closed
+wait "$pid" 2>/dev/null
 
 fresh
 for state_of_tunnel in active activating reloading deactivating ''; do
@@ -421,6 +478,8 @@ export TUNNEL=inactive TUNNEL_LATER=active
 person
 check "a tunnel that starts in between stops it too" eval 'ends && [ "$code" -ne 0 ]'
 check "without opening" [ ! -e "$work/environment" ]
+check "and it is said" says 'vaultwarden-open-signups.service failed'
+check "with how to start the tunnel" tells 'systemctl --user start strongbox-tunnel.service'
 unset TUNNEL TUNNEL_LATER
 
 fresh
@@ -429,19 +488,28 @@ echo 'not a database, but a file that is long enough to be looked at as one' >"$
 person
 check "accounts that cannot be counted refuse it" eval 'ends && [ "$code" -ne 0 ]'
 
+fresh
+person
+echo 'not a database, but a file that is long enough to be looked at as one' >"$data/db.sqlite3"
+kill "$pid"
+check "accounts that cannot be counted afterwards are no good end" eval 'ends && [ "$code" -ne 0 ]'
+check "and it is said" says 'the accounts cannot be counted'
+
 for signal in HUP INT TERM; do
     fresh
+    : >"$work/out"
     # A background program of a script ignores INT unless it is reset.
     setsid python3 -c 'import os, signal, sys
 signal.signal(signal.SIGINT, signal.SIG_DFL)
 os.execv(sys.argv[1], sys.argv[1:])' "$START" --open-signups >"$work/out" 2>"$work/err" &
     pid=$!
     running+=("$pid")
-    soon alive
+    soon is_open
     check "sign-ups are open before $signal" alive
     kill -s "$signal" "$pid"
     check "$signal closes them" closed
-    wait "$pid" 2>/dev/null
+    check "and is no good end" eval 'ends && [ "$code" -gt 128 ]'
+    check "but the accounts are told" tells 'No account was made'
 done
 
 fresh
@@ -449,6 +517,7 @@ limit open_minutes 0
 person
 check "the time ends it" ends
 check "and it is closed" closed
+check "and it is said that there is no account" tells 'No account was made'
 
 fresh
 person
@@ -462,6 +531,10 @@ check "and that closes them" closed
 # The units.
 units=$source/vaultwarden/units
 has() { grep -qxF -- "$2" "$units/$1"; }
+check "the service is started again without end" has vaultwarden.service StartLimitIntervalSec=0
+check "after a minute at most" has vaultwarden.service RestartMaxDelaySec=1min
+check "and looks at its certificate every month" has vaultwarden.service RuntimeMaxSec=30d
+check "a stranger cannot take the memory of the device" has vaultwarden.service MemoryMax=1G
 if command -v systemd-analyze >/dev/null; then
     mkdir "$work/units"
     for unit in "$units/"*; do ln -s "$lapis/vaultwarden/units/${unit##*/}" "$work/units/"; done

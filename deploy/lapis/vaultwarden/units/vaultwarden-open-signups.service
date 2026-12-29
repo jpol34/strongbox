@@ -24,6 +24,11 @@ RestrictSUIDSGID=yes
 SystemCallArchitectures=native
 RuntimeDirectory=strongbox-vaultwarden
 RuntimeDirectoryMode=0700
+# Vaultwarden keeps up to 525 MB of one request in memory before it looks at the sign-in, and has
+# no setting for it. Without requests it uses 40 MB. Past the limit it ends and is started again,
+# and the rest of the device goes on.
+MemoryMax=1G
+MemorySwapMax=0
 # The programs of the system stop when they find Nix's libraries.
 UnsetEnvironment=LD_LIBRARY_PATH LD_PRELOAD BASH_ENV
 # `start` ends the server itself and then removes the opened key.

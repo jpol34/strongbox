@@ -6,7 +6,9 @@
 # cannot seal.
 #
 # --open-signups runs vaultwarden-open-signups.service in place of the service until the first
-# account exists, for 14 minutes at most. The service comes back by itself.
+# account exists, for 14 minutes at most. The service comes back by itself. The open server listens
+# at a random port that only this command prints, because another tunnel of this device could lead
+# to the fixed one.
 #
 # Every setting comes from here. The environment, .env and Rocket.toml are not read, and a
 # config.json stops the start, because its settings would win.
@@ -43,6 +45,7 @@ state=$HOME/.local/state/strongbox-lapis/vaultwarden
 data=$HOME/.local/share/strongbox-lapis/vaultwarden
 tls=$HOME/.local/share/strongbox-lapis/tls
 log=$state/vaultwarden.log
+runtime=${XDG_RUNTIME_DIR:?}/strongbox-vaultwarden
 tunnel=strongbox-tunnel.service
 opening=vaultwarden-open-signups.service
 
@@ -66,6 +69,47 @@ may_open() {
     found=$(accounts) && [[ $found =~ ^[0-9]+$ ]] || fail 'sign-ups stay closed: the accounts cannot be counted'
     [ "$found" -eq 0 ] || fail 'sign-ups stay closed: an account exists'
 }
+# A port that nothing uses and that no lane has as its own.
+random_port() {
+    local candidate _
+    for _ in {1..100}; do
+        candidate=$((1025 + SRANDOM % 64511))
+        ! grep -qsxF "$candidate" "$here"/../*/port || continue
+        ! grep -qs "$(printf ':%04X ' "$candidate")" /proc/net/tcp /proc/net/tcp6 || continue
+        echo "$candidate"
+        return
+    done
+    return 1
+}
+# Runs at the end of the command, whatever ended it: closes sign-ups and says what is there.
+close_signups() {
+    local code=$? found
+    trap '' HUP INT TERM
+    systemctl --user stop "$opening"
+    case $(systemctl --user is-active "$opening") in
+        inactive) ;;
+        failed)
+            systemctl --user reset-failed "$opening"
+            echo "start: $opening failed. See journalctl --user -u $opening" >&2
+            code=1
+            ;;
+        *) fail "sign-ups may still be open: $opening does not stop" ;;
+    esac
+    found=$(accounts)
+    case $found in
+        0) echo 'Sign-ups are closed. No account was made.' ;;
+        1) echo 'Sign-ups are closed. One account exists.' ;;
+        *)
+            [[ $found =~ ^[0-9]+$ ]] ||
+                fail "sign-ups are closed, but the accounts cannot be counted. Count them before you start $tunnel"
+            fail "sign-ups are closed, but $found accounts exist. Remove the ones that are not yours before you start $tunnel"
+            ;;
+    esac
+    case $(systemctl --user is-active "$tunnel") in
+        inactive | failed) echo "$tunnel is stopped. Start it with: systemctl --user start $tunnel" ;;
+    esac
+    exit "$code"
+}
 
 if [ -n "$open" ]; then
     may_open
@@ -73,20 +117,21 @@ if [ -n "$open" ]; then
     # Outside the unit this only starts it and waits. The unit has its own end, whatever happens
     # to this script and its terminal.
     if [ -z "$invocation" ] || [ "${INVOCATION_ID-}" != "$invocation" ]; then
-        trap 'systemctl --user stop "$opening"' EXIT
+        trap close_signups EXIT
         trap 'exit 129' HUP
         trap 'exit 130' INT
         trap 'exit 143' TERM
         systemctl --user start "$opening" || fail "$opening does not start. Run install.sh vaultwarden first"
-        echo "Sign-ups open at https://localhost:$port until the first account exists, for $open_minutes minutes at most. Ctrl-C closes them."
-        while [ "$(systemctl --user is-active "$opening")" = active ]; do sleep 1; done
-        if [ "$(systemctl --user is-active "$opening")" = failed ]; then
-            systemctl --user reset-failed "$opening"
-            fail "$opening failed. See journalctl --user -u $opening"
-        fi
-        echo 'Sign-ups are closed.'
+        port=''
+        while [ "$(systemctl --user is-active "$opening")" = active ]; do
+            if [ -z "$port" ] && read -r port 2>/dev/null <"$runtime/open-port"; then
+                echo "Sign-ups open at https://localhost:$port until the first account exists, for $open_minutes minutes at most. Ctrl-C closes them."
+            fi
+            sleep 1
+        done
         exit
     fi
+    port=$(random_port) || fail 'no free port was found'
 fi
 
 [ -f "$config" ] || fail "$config is missing"
@@ -172,6 +217,7 @@ write_log() {
             done
             line=${text% }
         fi
+        [ -z "$open" ] || line=${line//":$port"/:(hidden)}
         # Until the server runs, the journal says why it does not.
         [ -z "$starting" ] || printf '%s\n' "$line" >&2
         [[ $line =~ ^\[[0-9]{4}- ]] || continue
@@ -193,20 +239,22 @@ write_log() {
     done
 }
 
-runtime=${XDG_RUNTIME_DIR:?}/strongbox-vaultwarden
 server=''
 stop() {
     [ -n "$server" ] || exit 143
     kill "$server" 2>/dev/null
 }
-trap 'rm -f "$runtime/tls.key"' EXIT
+trap 'rm -f "$runtime/tls.key" "$runtime/open-port"' EXIT
 trap stop HUP INT TERM
 mkdir -p "$runtime" && chmod 700 "$runtime" && printf '%s\n' "$key" >"$runtime/tls.key" ||
     fail 'the server key cannot be put into the run-time folder'
 unset key
 
 signups=false
-[ -z "$open" ] || signups=true
+if [ -n "$open" ]; then
+    signups=true
+    echo "$port" >"$runtime/open-port" || fail 'the port cannot be told'
+fi
 settings=(
     ENV_FILE=/dev/null
     ROCKET_CONFIG=/dev/null
@@ -219,6 +267,9 @@ settings=(
     SIGNUPS_ALLOWED=$signups
     INVITATIONS_ALLOWED=false
     SHOW_PASSWORD_HINT=false
+    # /icons answers without a sign-in. It would connect to any server a stranger names, which
+    # shows this device's address, and keep what it gets on the disk.
+    DISABLE_ICON_DOWNLOAD=true
     IP_HEADER=CF-Connecting-IP
     # The tunnel connects from here. So can any program on this device, naming any address.
     IP_HEADER_TRUSTED_PROXIES=127.0.0.1

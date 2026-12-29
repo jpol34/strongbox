@@ -1,8 +1,8 @@
 [Unit]
 Description=Vaultwarden, closed to sign-ups
-# After 5 starts in 10 minutes it stays failed, which the health file shows.
-StartLimitIntervalSec=10min
-StartLimitBurst=5
+# Never gives up: a taken port or a full disk passes, and nobody watches at night. Meanwhile the
+# health file shows it, because write-health counts a unit that waits for its next start as bad.
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec
@@ -10,6 +10,10 @@ Type=exec
 ExecStart="%Y/../start"
 Restart=always
 RestartSec=10
+RestartSteps=4
+RestartMaxDelaySec=1min
+# `start` looks at the certificate only when it runs, and renews it 90 days before its end.
+RuntimeMaxSec=30d
 
 # Shared by both units: only what a user unit can have without a namespace of its own.
 NoNewPrivileges=yes
@@ -23,6 +27,11 @@ RestrictSUIDSGID=yes
 SystemCallArchitectures=native
 RuntimeDirectory=strongbox-vaultwarden
 RuntimeDirectoryMode=0700
+# Vaultwarden keeps up to 525 MB of one request in memory before it looks at the sign-in, and has
+# no setting for it. Without requests it uses 40 MB. Past the limit it ends and is started again,
+# and the rest of the device goes on.
+MemoryMax=1G
+MemorySwapMax=0
 # The programs of the system stop when they find Nix's libraries.
 UnsetEnvironment=LD_LIBRARY_PATH LD_PRELOAD BASH_ENV
 # `start` ends the server itself and then removes the opened key.

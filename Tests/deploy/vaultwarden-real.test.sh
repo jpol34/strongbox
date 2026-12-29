@@ -26,7 +26,8 @@ mkdir -p "$state" "$HOME/.config/strongbox-lapis"
 ln -s "$set" "$state/current"
 echo 'DOMAIN=https://vault.example' >"$HOME/.config/strongbox-lapis/config.env"
 port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-echo "$port" >"$work/lapis/vaultwarden/port"
+fixed=$port
+echo "$fixed" >"$work/lapis/vaultwarden/port"
 # The user manager knows nothing of this run.
 cat >"$work/tools/systemctl" <<'STUB'
 #!/usr/bin/env bash
@@ -52,17 +53,20 @@ not() { ! "$@"; }
 ask() { curl -s -m 20 -o "$work/body" -w '%{http_code}' --cacert "$ca" "${@:2}" "https://localhost:$port$1"; }
 gives() { [ "$(ask "${@:2}")" = "$1" ] || { echo "  $2 does not give $1: $(head -c 300 "$work/body")"; return 1; }; }
 start() {
+    port=$fixed
     "$work/lapis/vaultwarden/start" --allow-plain-file "$@" >"$work/out" 2>&1 &
     wait_for
 }
 start_open() {
+    port=''
     INVOCATION_ID=made-up-invocation "$work/lapis/vaultwarden/start" --open-signups >"$work/out" 2>&1 &
     wait_for
 }
 wait_for() {
     pid=$!
     for _ in $(seq 300); do
-        [ "$(ask /alive)" != 200 ] || return 0
+        [ -n "$port" ] || read -r port 2>/dev/null <"$XDG_RUNTIME_DIR/strongbox-vaultwarden/open-port"
+        [ -z "$port" ] || [ "$(ask /alive)" != 200 ] || return 0
         kill -0 "$pid" 2>/dev/null || break
         sleep 0.1
     done
@@ -95,6 +99,9 @@ accounts() { "$set/bin/sqlite3" "$data/db.sqlite3" 'SELECT count(*) FROM users';
 
 # The first account.
 check "it starts open for the first account" start_open
+check "at another port than the fixed one" [ "$port" != "$fixed" ]
+check "which gives no answer" not curl -s -m 5 -o /dev/null --cacert "$ca" "https://localhost:$fixed/alive"
+check "and is not in the log" not grep -qF ":$port" "$log"
 check "a token for the first account" [ "$(token_for first@example.com)" = 200 ]
 first=$(tr -d '"' <"$work/body")
 check "and one for a second" [ "$(token_for second@example.com)" = 200 ]
@@ -135,6 +142,16 @@ ask /identity/accounts/register/finish "${json[@]}" -d '{"masterPasswordHash":"m
 sleep 1
 check "the log shows the address" [ "$(grep -cF 'IP: 198.51.100.7. Username: (hidden)' "$log")" -eq 5 ]
 check "and no mail address, name, password or body" not grep -E 'example\.com|made.up|bWFkZ' "$log"
+
+# What a stranger could make the server fetch or keep. Of the routes that answer without a sign-in,
+# only these two would connect out, and write what they get.
+files() { find "$data" -type f | sort; }
+before=$(files)
+check "no icon is fetched" gives 404 /icons/example.com/icon.png
+check "no other sign-in service is asked" gives 400 \
+    '/identity/connect/authorize?client_id=web&redirect_uri=x&state=x&code_challenge=x&code_challenge_method=S256'
+check "and nothing of it is kept" [ "$("$set/bin/sqlite3" "$data/db.sqlite3" 'SELECT count(*) FROM sso_auth')" = 0 ]
+check "no file is left behind" [ "$(files)" = "$before" ]
 
 # Plain http requests, each of which makes Vaultwarden panic.
 before=$(stat -c %s "$log")
