@@ -54,7 +54,7 @@ Checks run in the order 429, 409 of `POST /v2/first`, 401, 413, 400, 403, 404, 4
 | `baseKey` | 32 random bytes, once, by the first device | Item IDs and `base`. It never changes, whatever the key epoch |
 | Vault key of an epoch | 32 random bytes, by the first device for epoch 1 and by the maker of each later one, see "Key epochs" | Envelopes |
 | `age` key pair | By each device for itself | Receiving wrapped keys. The private half never leaves the device |
-| Signing key pair | By each device for itself, together with its `age` key pair and its token | Signing device records, revocations and key epochs. The private half never leaves the device |
+| Signing key pair | By each device for itself, together with its `age` key pair and its token | Signing envelopes, device records, revocations and key epochs. The private half never leaves the device |
 
 Keys derived with HKDF:
 
@@ -66,10 +66,10 @@ Keys derived with HKDF:
 **Wrapped keys.** `wrappedKeys` is the base64 of an `age` file, encrypted to one device's public key. Inside is the JSON
 
 ```json
-{ "format": 2, "vaultId": "<vaultId>", "baseKey": "<base64>", "keys": [ { "epoch": 1, "madeBy": "<deviceId>", "key": "<base64>" } ] }
+{ "format": 2, "vaultId": "<vaultId>", "baseKey": "<base64>", "revoked": [ "<deviceId>" ], "keys": [ { "epoch": 1, "key": "<base64>" } ] }
 ```
 
-It holds every vault key that the wrapping device has, so its receiver can also open old envelopes. `keys` goes by rising epoch, and `madeBy` names the device that made the epoch. Where the wrapping device holds two keys with one epoch number, both stand in it, and the one it seals with comes last. `age` does not say who wrapped a file. So the wrapped keys of a key epoch travel with the signature of its maker, and those of an approval with an HMAC made with the invite secret. A device checks that before it opens them.
+It holds every vault key that the wrapping device has, so its receiver can also open old envelopes. `keys` goes by rising epoch. `revoked` holds every ID that the maker of the key epoch knew as revoked when it made the epoch. In the file of an approval it is the `revoked` of the epoch named by `keyEpoch`. Where the wrapping device holds two keys with one epoch number, both stand in it, and the one it seals with comes last. `age` does not say who wrapped a file. So the wrapped keys of a key epoch travel with the signature of its maker, and those of an approval with an HMAC made with the invite secret. A device checks that before it opens them.
 
 The file of an approval also holds the approving device's list of devices, with the new device on it, see "The list of devices":
 
@@ -146,6 +146,7 @@ All the server and the proxy see of an item:
   "nonce": "QEFCQ0RFRkdISUpL",
   "tag": "k5m6wl5ZCmdjk8U3gItslA==",
   "ciphertext": "uXbb7iIbpH9wCGIEpyE4HHesp6GcNMKzTNK2aRSPokuuMSU8BevFRXqjDOevsdaO6P3aVoTf5Jwa1PFTR8Y2cgLWzL9xEwsyiSwwRlW7B1A5JRXagoaepiIEFKAXbQZFtiMhoR7Xve2G/ZMlZQxravZhi2fz7GPI5+Oj2hj+CJLNc/EMm+QUdGTPAX7MmgMzODUsqeJ2Pznp9N3WTZXmizXgZFNv75XoU/13y3hmVOi6aQ6dn1ghodmABZ+Oy4Bix51cB6x9sh4N0uM1lwFgn/mLUVbzylEEnQdjEjEK79w43AIu8fMraPK7kTyGG9NFdMErtvjqFRLHNxZG6NE4au1fBm3pv8Wph71wD0orKhG7FTIzzpRYW1M8nQ8akL+6jgsHl8qP4PdMPZsxud5x97EPi1Hr3TrcqJ4lEPjShC5eUHtHeVTnRbmrE2VjBSbEmWWNPACHvtM0rz3dvAg7uCgE0snFfsJiaOj+xZ5ls9MnCI+Q0zJs6sv1PbRRf6G1UecrY16J0GxMsDxpN3kCA33X/6xMbPupHwKHyxLzYFV4dc8wvc8B5uoQJFFlFxp7u2BBT2v87ODafffCLEH2D0Ftqt6nARQ3crvLfuGaUlSYH2yG1A==",
+  "signature": "1U3BCmKVTkQnrrlKWTzYh487D59ePLBWc2m8gwUoHVdrSS+ncYWAHvaMKvJ9WdaUGiee7wsYBxEDOz6VVLqt9g==",
   "deviceId": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
   "updatedAt": "2030-01-05T09:30:01Z"
 }
@@ -153,18 +154,33 @@ All the server and the proxy see of an item:
 
 - The plaintext is the payload as JSON in UTF-8. The cipher is AES-256-GCM with the vault key of `keyEpoch`, a fresh random 12-byte `nonce` for every envelope, and a 16-byte `tag`.
 - The associated data is the UTF-8 text `strongbox-sync/2|<vaultId>|<itemId>|<revision>|<keyEpoch>`. So an envelope opens only as the item, the revision, the vault and the epoch it was made for.
-- A client sends `itemId`, `revision`, `keyEpoch`, `nonce`, `tag` and `ciphertext`. The server adds `deviceId`, from the token, and `updatedAt`, from its clock. A `deviceId` sent along must be the sender's own, else the answer is 403. A sent `updatedAt` is ignored.
-- `deviceId` and `updatedAt` are the server's word. Which device made a change is told by `changedBy` in the payload.
+- A client sends `itemId`, `revision`, `keyEpoch`, `nonce`, `tag`, `ciphertext` and `signature`. The server adds `deviceId`, from the token, and `updatedAt`, from its clock. A `deviceId` sent along must be the sender's own, else the answer is 403. A sent `updatedAt` is ignored.
+- `signature` is made by the device that makes the envelope, whatever its kind, steps after a restore included. It goes over
+  `strongbox-sync/2|envelope|<kind>|<vaultId>|<itemId>|<revision>|<keyEpoch>|<deviceId>|<hex SHA-256 of nonce, tag and ciphertext>`, where `kind` is the one in the payload and the hash goes over the bytes of the three, one after the other. So `deviceId` is proven by the signature. `updatedAt` is the server's word.
+- Which device made a change is told by `changedBy` in the payload. It differs from `deviceId` only in a rewrite, see "Rewriting after a revocation".
 - An envelope of kind `item` has a revision from 1 up. A **kept envelope** and a **conflict envelope** have revision 0.
 
-After decrypting, a reader checks that `itemId` inside equals the one outside, that `kind` is one it asked for, and for kind `item` that `itemId` follows from name and project. For an envelope with revision 0 out of the history it asks for `kept` and `conflict`, and `kind` tells which it is. An envelope **does not open** when a check fails or when the device lacks the key. What happens then depends on where it stands:
+After decrypting, a reader checks that `itemId` inside equals the one outside, that `kind` is one it asked for, and for kind `item` that `itemId` follows from name and project, and that `signature` is right with the signing key that its list of devices holds for `deviceId`. For an envelope with revision 0 out of the history it asks for `kept` and `conflict`, and `kind` tells which it is. An envelope **does not open** when a check fails, when the device lacks the key, or when `deviceId` is not on its list with a signing key. For an unknown `deviceId` the device first brings its list up to date and tries again. What happens then depends on where it stands:
 
 - **The current envelope of an item.** The device skips the item, names its ID and changes nothing of it. "An envelope that does not open" under "Conflicts" gives the way out.
 - **An envelope in the history, or a conflict envelope of another device.** The device passes over this one envelope and names it. It adds nothing to the known contents, and the item is synced as usual.
 
-**Which key.** A device seals with the vault key of the highest epoch that counts on it, see "Key epochs". Where no epoch counts, or the maker of the highest one is revoked on its list, it makes a new epoch first and seals nothing until that is stored. A device can hold two keys with the same epoch number, after a restore of the server. Then:
+**What a signature is worth.** An envelope that opens has a maker who is on the list. What it may do depends on that maker:
 
-- It seals with the key that the server's present `GET /v2/keys` holds for that number, in an entry that counts. An entry with a `previousEpoch` goes before the one the device got when it was added. In an entry with two keys of its own number, the last one counts. Where the server holds none for that number, the device uses the one it took last.
+| | Maker not revoked | Maker revoked, revision among those this device took or sent | Maker revoked, any other revision |
+|---|---|---|---|
+| Is taken as the current one, or compared with a record | Yes | Yes | No. The item is skipped and shown, see "An envelope that does not open" |
+| Accepts a change record by its `recordId` | Yes | Yes | No |
+| Settles a conflict by its `settles` | Yes | Yes | No |
+| Raises the highest revision ever seen | Yes | Yes | No |
+| Its content, or each choice of a conflict envelope, is known | Yes | Yes | Yes, because it stays readable in the history |
+| Can be listed and brought back out of the history | Yes | Yes, marked with its maker | Yes, marked with its maker |
+
+Kept envelopes and conflict envelopes are no revisions. They accept and settle nothing, whoever made them.
+
+**Which key.** A device seals with the vault key of the highest epoch that counts on it ("Key epochs") and whose `revoked` names every ID that its own list marks as revoked. It makes a new epoch first, and seals nothing until that is stored, in two cases: where there is no such epoch, and where `GET /v2/keys` holds no entry for the newest epoch of the server. A device can hold two keys with the same epoch number, after a restore of the server. Then:
+
+- It seals with the key that the server's present `GET /v2/keys` holds for that number, in an entry that counts and names those IDs. An entry with a `previousEpoch` goes before the one the device got when it was added. In an entry with two keys of its own number, the last one counts. Where the server holds none for that number, the device uses the one it took last.
 - It opens envelopes with each key it holds under that number, until one fits.
 
 ### Worked example
@@ -200,7 +216,7 @@ The payload, encrypted without the line feed at its end:
 {"format":2,"kind":"item","itemId":"37dc741c2aea6e3f954ad083acbc76d7d070c0abe9a71a6475f5c52075b2f143","recordId":"e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1","name":"demo.Api_Key","project":"shop","value":"made-up-01","deleted":false,"notes":{"purpose":null,"usedBy":["web","worker"],"owner":null,"rotationDays":90,"status":"keep","oldName":null},"lastRotated":"2030-01-05T09:29:00Z","changedAt":"2030-01-05T09:29:00Z","changedBy":"d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1","settles":[]}
 ```
 
-With `revision` 1 and `keyEpoch` 1 it gives the envelope shown under "Envelope".
+With `revision` 1 and `keyEpoch` 1 it gives the envelope shown under "Envelope". Its signature is checked with the `signingKey` shown under `POST /v2/first`.
 
 ## Item routes
 
@@ -211,7 +227,7 @@ The current envelope of every item, tombstones included. The server cannot tell 
 Answer 200, one stored envelope for each item, all in one answer:
 
 ```json
-{ "items": [ { "itemId": "37dc741c2aea6e3f954ad083acbc76d7d070c0abe9a71a6475f5c52075b2f143", "revision": 1, "keyEpoch": 1, "nonce": "QEFCQ0RFRkdISUpL", "tag": "k5m6wl5ZCmdjk8U3gItslA==", "ciphertext": "uXbb7iIbpH9wCGIE...", "deviceId": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "updatedAt": "2030-01-05T09:30:01Z" } ] }
+{ "items": [ { "itemId": "37dc741c2aea6e3f954ad083acbc76d7d070c0abe9a71a6475f5c52075b2f143", "revision": 1, "keyEpoch": 1, "nonce": "QEFCQ0RFRkdISUpL", "tag": "k5m6wl5ZCmdjk8U3gItslA==", "ciphertext": "uXbb7iIbpH9wCGIE...", "signature": "1U3BCmKVTkQnrrlKWTzYh487D59ePLBWc2m8gwUoHVdrSS+ncYWAHvaMKvJ9WdaUGiee7wsYBxEDOz6VVLqt9g==", "deviceId": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "updatedAt": "2030-01-05T09:30:01Z" } ] }
 ```
 
 Statuses: 200, 401, 429, 500, 503.
@@ -223,8 +239,8 @@ Stores a new revision. The body holds `envelope`, `expectedRevision`, which is t
 ```json
 {
   "expectedRevision": 0,
-  "envelope": { "itemId": "37dc741c2aea6e3f954ad083acbc76d7d070c0abe9a71a6475f5c52075b2f143", "revision": 1, "keyEpoch": 1, "nonce": "QEFCQ0RFRkdISUpL", "tag": "k5m6wl5ZCmdjk8U3gItslA==", "ciphertext": "uXbb7iIbpH9wCGIE..." },
-  "alsoKeep": [ { "itemId": "37dc741c2aea6e3f954ad083acbc76d7d070c0abe9a71a6475f5c52075b2f143", "revision": 0, "keyEpoch": 1, "nonce": "UFFSU1RVVldYWVpb", "tag": "iTSGB5NxC2YNFXJUErUzGQ==", "ciphertext": "yoLOfUNCFnkWNTg2..." } ]
+  "envelope": { "itemId": "37dc741c2aea6e3f954ad083acbc76d7d070c0abe9a71a6475f5c52075b2f143", "revision": 1, "keyEpoch": 1, "nonce": "QEFCQ0RFRkdISUpL", "tag": "k5m6wl5ZCmdjk8U3gItslA==", "ciphertext": "uXbb7iIbpH9wCGIE...", "signature": "1U3BCmKVTkQnrrlKWTzYh487D59ePLBWc2m8gwUoHVdrSS+ncYWAHvaMKvJ9WdaUGiee7wsYBxEDOz6VVLqt9g==" },
+  "alsoKeep": [ { "itemId": "37dc741c2aea6e3f954ad083acbc76d7d070c0abe9a71a6475f5c52075b2f143", "revision": 0, "keyEpoch": 1, "nonce": "UFFSU1RVVldYWVpb", "tag": "iTSGB5NxC2YNFXJUErUzGQ==", "ciphertext": "yoLOfUNCFnkWNTg2...", "signature": "qDjlEWUYThT/p3th8EpxNf1K9P36HZAUi2GH5IUW0MZu28ZGqEHPKAEmJof9H2uuTBSJ5/6mxXHh/nFZaZSOmQ==" } ]
 }
 ```
 
@@ -235,7 +251,7 @@ Answer 200: `{ "revision": 1, "updatedAt": "2030-01-05T09:30:01Z" }`
 Answer 409, with the envelope the server has, or null where it has none:
 
 ```json
-{ "error": "conflict", "stored": { "itemId": "37dc741c2aea6e3f954ad083acbc76d7d070c0abe9a71a6475f5c52075b2f143", "revision": 1, "keyEpoch": 1, "nonce": "QEFCQ0RFRkdISUpL", "tag": "k5m6wl5ZCmdjk8U3gItslA==", "ciphertext": "uXbb7iIbpH9wCGIE...", "deviceId": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "updatedAt": "2030-01-05T09:30:01Z" } }
+{ "error": "conflict", "stored": { "itemId": "37dc741c2aea6e3f954ad083acbc76d7d070c0abe9a71a6475f5c52075b2f143", "revision": 1, "keyEpoch": 1, "nonce": "QEFCQ0RFRkdISUpL", "tag": "k5m6wl5ZCmdjk8U3gItslA==", "ciphertext": "uXbb7iIbpH9wCGIE...", "signature": "1U3BCmKVTkQnrrlKWTzYh487D59ePLBWc2m8gwUoHVdrSS+ncYWAHvaMKvJ9WdaUGiee7wsYBxEDOz6VVLqt9g==", "deviceId": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "updatedAt": "2030-01-05T09:30:01Z" } }
 ```
 
 Statuses: 200, 400, 401, 403, 409, 413, 429, 500, 503.
@@ -247,7 +263,7 @@ Every envelope ever stored for the item, the current one included: revisions, ke
 Answer 200:
 
 ```json
-{ "entries": [ { "entry": 41, "envelope": { "itemId": "37dc741c2aea6e3f954ad083acbc76d7d070c0abe9a71a6475f5c52075b2f143", "revision": 1, "keyEpoch": 1, "nonce": "QEFCQ0RFRkdISUpL", "tag": "k5m6wl5ZCmdjk8U3gItslA==", "ciphertext": "uXbb7iIbpH9wCGIE...", "deviceId": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "updatedAt": "2030-01-05T09:30:01Z" } } ] }
+{ "entries": [ { "entry": 41, "envelope": { "itemId": "37dc741c2aea6e3f954ad083acbc76d7d070c0abe9a71a6475f5c52075b2f143", "revision": 1, "keyEpoch": 1, "nonce": "QEFCQ0RFRkdISUpL", "tag": "k5m6wl5ZCmdjk8U3gItslA==", "ciphertext": "uXbb7iIbpH9wCGIE...", "signature": "1U3BCmKVTkQnrrlKWTzYh487D59ePLBWc2m8gwUoHVdrSS+ncYWAHvaMKvJ9WdaUGiee7wsYBxEDOz6VVLqt9g==", "deviceId": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "updatedAt": "2030-01-05T09:30:01Z" } } ] }
 ```
 
 Statuses: 200, 400, 401, 429, 500, 503.
@@ -257,7 +273,7 @@ Statuses: 200, 400, 401, 429, 500, 503.
 Adds kept envelopes to the history and changes no current revision. The server need not know the item. Sending a content twice stores two entries, which does no harm.
 
 ```json
-{ "envelopes": [ { "itemId": "37dc741c2aea6e3f954ad083acbc76d7d070c0abe9a71a6475f5c52075b2f143", "revision": 0, "keyEpoch": 1, "nonce": "UFFSU1RVVldYWVpb", "tag": "iTSGB5NxC2YNFXJUErUzGQ==", "ciphertext": "yoLOfUNCFnkWNTg2..." } ] }
+{ "envelopes": [ { "itemId": "37dc741c2aea6e3f954ad083acbc76d7d070c0abe9a71a6475f5c52075b2f143", "revision": 0, "keyEpoch": 1, "nonce": "UFFSU1RVVldYWVpb", "tag": "iTSGB5NxC2YNFXJUErUzGQ==", "ciphertext": "yoLOfUNCFnkWNTg2...", "signature": "qDjlEWUYThT/p3th8EpxNf1K9P36HZAUi2GH5IUW0MZu28ZGqEHPKAEmJof9H2uuTBSJ5/6mxXHh/nFZaZSOmQ==" } ] }
 ```
 
 Answer 200, in the order of the request: `{ "entries": [ 42 ] }`
@@ -281,7 +297,7 @@ Adds the first device. It needs the admin token. The device makes the vault ID, 
 ```json
 {
   "vaultId": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
-  "device": { "deviceId": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "name": "device-one", "publicKey": "age1madeupkeyofdeviceone", "signingKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEAaE6FnSIj3NCLaEFUP87Mqq1jhUPUwzl439ra35n3Mi5chYU/GH+S+xIHaYdBahV35arANl1ksR7ILj+PsE8rg==", "approvedBy": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "signature": "KgtYfcy8NgRJoFxN/WHV+cbS+qPYJSV8Dz6koXRza83LnIvl9BSWxlsA3ueHCLG2Hv56dObRKbygZ9dqqgdT1A==" },
+  "device": { "deviceId": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "name": "device-one", "publicKey": "age1madeupkeyofdeviceone", "signingKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEHZDfpSPmgm7iDLxgBS9m+F1Fcd+esct+jjqGPJ3pL2nMkqBiFa0JP2KSBus9tGxIwSFZ5Z/GEHkPBjzk6zqadw==", "approvedBy": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "signature": "DjuZ//GfXriq5u54/RBHgSTfkwryIJEN+H9VGxc5hsT8J/rczVoVmbyGqje0KoYuWyRehj8T7LMP6deLJqAM7A==" },
   "tokenHash": "c57cc3b55d39f9a6f772f508e3821e0a280822352c0d0f0d259fba63b74da9a0",
   "wrappedKeys": "bWFkZS11cCBhZ2UgZmlsZSAx"
 }
@@ -316,9 +332,9 @@ A new device asks to join.
   "inviteId": "08352beb8e2c2e15770b23fa66cb9c17",
   "name": "device-two",
   "publicKey": "age1madeupkeyofdevicetwo",
-  "signingKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE7wCvG7SB83RKHbmjIRVAingq4AxEU8u2K1vrLRRN6s3XHsSp0HUDd8QKSNT+HuyYEuYhVutaTXHF7xkxoqMbxQ==",
+  "signingKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE8sTdBTMNFOf+QESLe+Ceu+C6cyHoaeopDtyu2YLpvGgCSdicOJvSNFCxcO5V+YnGIhtykYMIqfy+8l4QCEtgaA==",
   "tokenHash": "9d7032a81a4759803fd46d974e594bcd4f7a3b8a5c07270e58e9e12c14fd4cf0",
-  "hmac": "138a24009f189d9f23c02268a99f7b260d8db61fad25e5072905a91161412857"
+  "hmac": "a5619f2fa0d37b9b4b728990ac61c052fdf7edab5d9c752cf16641122a25587e"
 }
 ```
 
@@ -348,7 +364,7 @@ Answer 200 while the invite lives, one of:
   "approvedBy": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
   "keyEpoch": 1,
   "wrappedKeys": "bWFkZS11cCBhZ2UgZmlsZSAy",
-  "hmac": "4b0c2a83c12d4fc9293191d3e089636103f01658acc05f3e980f09c2219e752b"
+  "hmac": "61de18698e9cb89fb474fe9bc06b90f685cb49b271b58b4fb76ea4b1de03b151"
 }
 ```
 
@@ -364,8 +380,8 @@ Answer 200:
 
 ```json
 { "joins": [ { "inviteId": "08352beb8e2c2e15770b23fa66cb9c17", "name": "device-two", "publicKey": "age1madeupkeyofdevicetwo",
-  "signingKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE7wCvG7SB83RKHbmjIRVAingq4AxEU8u2K1vrLRRN6s3XHsSp0HUDd8QKSNT+HuyYEuYhVutaTXHF7xkxoqMbxQ==",
-  "tokenHash": "9d7032a81a4759803fd46d974e594bcd4f7a3b8a5c07270e58e9e12c14fd4cf0", "hmac": "138a24009f189d9f23c02268a99f7b260d8db61fad25e5072905a91161412857", "askedAt": "2030-01-05T09:31:00Z" } ] }
+  "signingKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE8sTdBTMNFOf+QESLe+Ceu+C6cyHoaeopDtyu2YLpvGgCSdicOJvSNFCxcO5V+YnGIhtykYMIqfy+8l4QCEtgaA==",
+  "tokenHash": "9d7032a81a4759803fd46d974e594bcd4f7a3b8a5c07270e58e9e12c14fd4cf0", "hmac": "a5619f2fa0d37b9b4b728990ac61c052fdf7edab5d9c752cf16641122a25587e", "askedAt": "2030-01-05T09:31:00Z" } ] }
 ```
 
 Statuses: 200, 401, 429, 500, 503.
@@ -376,14 +392,14 @@ Lets the waiting device in. `:id` is the invite ID, and only the device that mad
 
 ```json
 {
-  "device": { "deviceId": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2", "name": "device-two", "publicKey": "age1madeupkeyofdevicetwo", "signingKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE7wCvG7SB83RKHbmjIRVAingq4AxEU8u2K1vrLRRN6s3XHsSp0HUDd8QKSNT+HuyYEuYhVutaTXHF7xkxoqMbxQ==", "approvedBy": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "signature": "kVL2Fdw/IDFTct50s6izGGZbXmIPtGOEcy9Bn8TXnSOiz+La81YKv2OhjcVD2bIk/2p7WAELqsMUteSEBzpjJQ==" },
+  "device": { "deviceId": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2", "name": "device-two", "publicKey": "age1madeupkeyofdevicetwo", "signingKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE8sTdBTMNFOf+QESLe+Ceu+C6cyHoaeopDtyu2YLpvGgCSdicOJvSNFCxcO5V+YnGIhtykYMIqfy+8l4QCEtgaA==", "approvedBy": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "signature": "yPEumtzc50WHhARGhuFz0nokchELVrEbVx5aGjiHzaHHpX1cY6c0GONooEseMox2qagV1Yw15rdQQ74lnLCANA==" },
   "keyEpoch": 1,
   "wrappedKeys": "bWFkZS11cCBhZ2UgZmlsZSAy",
-  "hmac": "4b0c2a83c12d4fc9293191d3e089636103f01658acc05f3e980f09c2219e752b"
+  "hmac": "61de18698e9cb89fb474fe9bc06b90f685cb49b271b58b4fb76ea4b1de03b151"
 }
 ```
 
-`signature` is the one under "Device records". `hmac` belongs to the approval, see "Joining". In one transaction the server stores the device record with the token hash of the join, and the wrapped keys. Name and both public keys must equal those of the join, and `approvedBy` must be the caller, else 400.
+`signature` is the one under "Device records". `hmac` belongs to the approval, see "Joining". In one transaction the server stores the device record with the token hash of the join, and the wrapped keys. Name and both public keys must equal those of the join, and `approvedBy` must be the caller, else 400. An ID that the server knows already, as a device or as revoked, is a 409.
 
 Answer 200: `{ "deviceId": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2" }`
 
@@ -400,22 +416,23 @@ Every device record, revoked ones included. No request body.
 Answer 200:
 
 ```json
-{ "devices": [ { "deviceId": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "name": "device-one", "publicKey": "age1madeupkeyofdeviceone", "signingKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEAaE6FnSIj3NCLaEFUP87Mqq1jhUPUwzl439ra35n3Mi5chYU/GH+S+xIHaYdBahV35arANl1ksR7ILj+PsE8rg==", "approvedBy": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "signature": "KgtYfcy8NgRJoFxN/WHV+cbS+qPYJSV8Dz6koXRza83LnIvl9BSWxlsA3ueHCLG2Hv56dObRKbygZ9dqqgdT1A==", "addedAt": "2030-01-05T09:00:00Z", "revokedAt": null, "revokedBy": null, "revokeSignature": null } ] }
+{ "devices": [ { "deviceId": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "name": "device-one", "publicKey": "age1madeupkeyofdeviceone", "signingKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEHZDfpSPmgm7iDLxgBS9m+F1Fcd+esct+jjqGPJ3pL2nMkqBiFa0JP2KSBus9tGxIwSFZ5Z/GEHkPBjzk6zqadw==", "approvedBy": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "signature": "DjuZ//GfXriq5u54/RBHgSTfkwryIJEN+H9VGxc5hsT8J/rczVoVmbyGqje0KoYuWyRehj8T7LMP6deLJqAM7A==", "addedAt": "2030-01-05T09:00:00Z", "revokedAt": null, "revokedBy": null, "revokeSignature": null } ],
+  "revocations": [ { "deviceId": "d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3", "revokedAt": "2030-01-06T08:05:00Z", "revokedBy": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "revokeSignature": "En52ePWX5m5q9ZgOaPbbMUe2XffDitcQ3wmq5CjKZYYKLVbpCB8i/fHTkgtmXh+Rdrg97SreKuq3yYaJWfNgFg==" } ] }
 ```
 
-`revokedAt`, `revokedBy` and `revokeSignature` are null for an active device. The last two are also null for a device that was revoked on the database file. Statuses: 200, 401, 429, 500, 503.
+`revokedAt`, `revokedBy` and `revokeSignature` are null for an active device. The last two are also null for a device that was revoked on the database file. `revocations` holds the signed revocations of IDs that the server has no device record for. Statuses: 200, 401, 429, 500, 503.
 
 ### `POST /v2/devices/:id/revoke`
 
 Revokes a device as "Revoking" says. The server stores the caller as `revokedBy`, and `signature` as `revokeSignature`.
 
 ```json
-{ "signature": "gM1V/h6oWBaiz7bMWzyVq4ypwlhkpZKfZwyFsv5V59ZHZJzhgCx7elAGBgLzmLmFcFZPqjB8YxGjqqILQuhTjw==" }
+{ "signature": "fjwcIZWNlX8hqVRPr/V5pBgEwuWiqtQH+92KHMMfVmdtMQkOTCuUIFAx0UjqQUb+cXqyJxH0qetjwTVBDXAWIQ==" }
 ```
 
-Answer 200: `{ "revokedAt": "2030-01-06T08:00:00Z" }`. For a device that is revoked already, nothing is stored and the answer is the same with the first time. Answer 404: no device has this ID.
+Answer 200: `{ "revokedAt": "2030-01-06T08:00:00Z" }`. For a device that is revoked already, nothing is stored and the answer is the same with the first time. An ID without a device record can be revoked too: the server stores the revocation and gives it to every device in `revocations`. It holds at most 1,000 of those, and a further one is a 409.
 
-Statuses: 200, 400, 401, 404, 413, 429, 500, 503.
+Statuses: 200, 400, 401, 409, 413, 429, 500, 503.
 
 ### `GET /v2/keys`
 
@@ -426,7 +443,7 @@ Answer 200:
 ```json
 { "newestEpoch": 2, "keys": [
   { "epoch": 1, "previousEpoch": null, "madeBy": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "wrappedKeys": "bWFkZS11cCBhZ2UgZmlsZSAy", "signature": null },
-  { "epoch": 2, "previousEpoch": 1, "madeBy": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "wrappedKeys": "bWFkZS11cCBhZ2UgZmlsZSAz", "signature": "+ZW9l5mENxiRcgctW0M9MLbux2l3hY8j1XEy4A9Tp8BX3QuhY+xBs3uy5SW6mAVrtDWndFa7kts8491xQfVGlg==" }
+  { "epoch": 2, "previousEpoch": 1, "madeBy": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "wrappedKeys": "bWFkZS11cCBhZ2UgZmlsZSAz", "signature": "xxYxMXtFB2TyTzXNh+9hzYnBzD9VkePnz1wHjL1AjabPl28m2aS5ziVrVQ/BODUeyTRgtK9jtXzCiOBfWK+nPA==" }
 ] }
 ```
 
@@ -438,8 +455,8 @@ Adds a key epoch, with wrapped keys for every active device, the caller included
 
 ```json
 { "epoch": 2, "previousEpoch": 1, "keys": [
-  { "deviceId": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "wrappedKeys": "bWFkZS11cCBhZ2UgZmlsZSA0", "signature": "uerOvrl3xxtPWPTxkrjsuoT7IM8Uh7HZqU47bHlnHTfga+PE1FZfck3FCmfQOkRMglDZE7GBuTpODOkMiTlOuQ==" },
-  { "deviceId": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2", "wrappedKeys": "bWFkZS11cCBhZ2UgZmlsZSAz", "signature": "+ZW9l5mENxiRcgctW0M9MLbux2l3hY8j1XEy4A9Tp8BX3QuhY+xBs3uy5SW6mAVrtDWndFa7kts8491xQfVGlg==" }
+  { "deviceId": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1", "wrappedKeys": "bWFkZS11cCBhZ2UgZmlsZSA0", "signature": "hGDBmipWwoZd/yXbsK8QJs++1jWQ6f7/Nkn3ogepJR6IGi6QgTNHGGPl9dS1x4g4bq3pWMqwLU+hXrZGnrvmng==" },
+  { "deviceId": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2", "wrappedKeys": "bWFkZS11cCBhZ2UgZmlsZSAz", "signature": "xxYxMXtFB2TyTzXNh+9hzYnBzD9VkePnz1wHjL1AjabPl28m2aS5ziVrVQ/BODUeyTRgtK9jtXzCiOBfWK+nPA==" }
 ] }
 ```
 
@@ -494,7 +511,7 @@ Statuses: 200, 401, 429, 500, 503.
 Stores the calling device's own open conflict for the item, in place of the one it stored before. The body holds one conflict envelope. The server sees the item ID and the device, and neither name nor choices.
 
 ```json
-{ "envelope": { "itemId": "37dc741c2aea6e3f954ad083acbc76d7d070c0abe9a71a6475f5c52075b2f143", "revision": 0, "keyEpoch": 1, "nonce": "cHFyc3R1dnd4eXp7", "tag": "HL0NBkjcODC8zM9Ve7fYeQ==", "ciphertext": "ElwEBKXFpioKIRJs..." } }
+{ "envelope": { "itemId": "37dc741c2aea6e3f954ad083acbc76d7d070c0abe9a71a6475f5c52075b2f143", "revision": 0, "keyEpoch": 1, "nonce": "cHFyc3R1dnd4eXp7", "tag": "YSWkcxEjVosk9+i52bzRcQ==", "ciphertext": "ElwEBKXFpioKIRJs...", "signature": "I4g75f6W2Zlry62a7jj0Lc23WkGGcamS94Cw8L2LM3316c34sC511uTH12OjTJfWggXLkTGeHd68UlmBVZZ+jQ==" } }
 ```
 
 Answer 200: `{ "ok": true }`. Answer 403: the envelope names another device.
@@ -517,7 +534,7 @@ Answer 200:
 
 ```json
 { "conflicts": [ { "itemId": "37dc741c2aea6e3f954ad083acbc76d7d070c0abe9a71a6475f5c52075b2f143", "deviceId": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2",
-  "envelope": { "itemId": "37dc741c2aea6e3f954ad083acbc76d7d070c0abe9a71a6475f5c52075b2f143", "revision": 0, "keyEpoch": 1, "nonce": "cHFyc3R1dnd4eXp7", "tag": "HL0NBkjcODC8zM9Ve7fYeQ==", "ciphertext": "ElwEBKXFpioKIRJs...", "deviceId": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2", "updatedAt": "2030-01-05T09:30:01Z" } } ] }
+  "envelope": { "itemId": "37dc741c2aea6e3f954ad083acbc76d7d070c0abe9a71a6475f5c52075b2f143", "revision": 0, "keyEpoch": 1, "nonce": "cHFyc3R1dnd4eXp7", "tag": "YSWkcxEjVosk9+i52bzRcQ==", "ciphertext": "ElwEBKXFpioKIRJs...", "signature": "I4g75f6W2Zlry62a7jj0Lc23WkGGcamS94Cw8L2LM3316c34sC511uTH12OjTJfWggXLkTGeHd68UlmBVZZ+jQ==", "deviceId": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2", "updatedAt": "2030-01-05T09:30:01Z" } } ] }
 ```
 
 Statuses: 200, 401, 429, 500, 503.
@@ -547,8 +564,8 @@ A join that is not finished when the invite expires leaves nothing on the new de
 Every device keeps its own list of devices: ID, both public keys, approver, and whether the device is revoked. **The list, and not the server, says whom to trust.** The first device starts it with itself. Every other device gets it with its approval, inside the file that the HMAC with the invite secret covers.
 
 - An ID on the list never gets another key. What a device sends to another one is encrypted to the `publicKey` on the list.
-- A device marks an ID as revoked when the server says so, which is a `revokedAt` in `GET /v2/devices`, or when the record holds the signed revocation of a device that is on the list and not revoked. It never takes the mark back, whatever the server says later.
-- An ID that is not on the list and that the server shows as revoked goes on the list as revoked, so its record never passes later.
+- A device marks an ID as revoked when the server says so, which is a `revokedAt` in `GET /v2/devices`, or when a signed revocation of a device that is on the list and not revoked says so. A revocation in `revocations`, for an ID without a device record, counts only with such a signature. The device never takes the mark back, whatever the server says later.
+- An ID that is not on the list and that is marked this way goes on the list as revoked, so its record never passes later.
 - A device that is on the list and that the server does not name stays as it is. Absence is no revocation.
 
 ## Device records
@@ -571,7 +588,22 @@ Any joined device can revoke another one.
 1. The revoking device signs
    `strongbox-sync/2|revoke|<vaultId>|<deviceId>|<revokedBy>`, where `deviceId` is the device to be revoked and `revokedBy` the revoking one, and sends `POST /v2/devices/:id/revoke`. Within one transaction the server stops the token, stores who revoked it with the signature, deletes the device's health report and moves its open conflict envelopes into the history of their items. So a device that is gone leaves no report and no open conflict, and its choices stay readable to the others. The same can be done on the server's database file while the server is stopped, without a signature.
 2. The revoking device marks the ID on its list. It shows which devices the revoked one approved and offers to revoke them too, before the next step. The same goes for each of those.
-3. It makes a new key epoch, also when the token was stopped before. The revocation is complete when that epoch is stored. After a stop in between, revoking the same device again does the rest.
+3. It makes a new key epoch, also when the token was stopped before.
+4. It rewrites the items of the revoked device, see below.
+
+The revoking device remembers the ID until all of this is done, and its next run finishes what a stop left. Until then the revocation is not complete. When that device cannot finish it, or the device was revoked on the database file, revoking it again from any other device does steps 2 to 4 there.
+
+**A device that left and joined again** has a new ID, and nobody uses the old one any more. After its first sync under the new ID it offers to revoke the old one, also when the server does not know it because its database was restored. It does so after that sync and not before, because it can rewrite only what it has read.
+
+### Rewriting after a revocation
+
+The revoking device vouches for what it knew. For each item whose current envelope the revoked device made, and whose revision it had taken or sent before, it stores the same content once more, removals included: an ordinary `PUT` with the next revision, the new key epoch and its own signature. The payload stays the same, but for `recordId`, which is null, and `settles`, which is empty.
+
+- An open record of the item goes first. When it is sent, the current envelope is the revoking device's own, and there is nothing to rewrite.
+- A 409 means that the item moved on. The device looks again, and rewrites only when the revoked device made the current envelope.
+- An item of the revoked device that the revoking one had not read is not rewritten. It is shown on every device that had not read it, and a person picks.
+
+So a device that joins later finds no current item of a revoked maker, but for those that wait for a person.
 
 The revoked device keeps what it has already read, so the secrets it could read are to be changed where they are used.
 
@@ -586,17 +618,17 @@ where `deviceId` is the receiver.
 **Reading.** In each run, before it seals anything, a device reads `GET /v2/keys` and then `GET /v2/devices`, in this order, so that the maker of an epoch is known when the epoch is looked at. It brings its list of devices up to date and then goes through the entries by rising epoch. An epoch **counts** on a device when the device made it, got it with its approval, or finds all of this in an entry that it did not take before:
 
 - `madeBy` is on its list and not revoked now, and the signature is right with the signing key that the list holds for `madeBy`.
-- The file opens, `vaultId` and `baseKey` inside equal its own, and `keys` holds a key for this epoch with this `madeBy`.
+- The file opens, `vaultId` and `baseKey` inside equal its own, and `keys` holds a key for this epoch.
 
 Anything else is ignored and named. It does not keep the device from using the entries after it, and it is looked at again in the next run. An epoch that counted once stays usable for opening envelopes, also when its maker is revoked later. The other vault keys in such a file, as far as the device lacks them, serve only for opening envelopes.
 
 **Making.** A device makes a new epoch when it revokes another device, and when "Which key" under "Envelope" asks for one:
 
 1. It reads keys and devices as above.
-2. It wraps its keys for every active device. When one of them is to be revoked, it names it and makes no epoch, because the server refuses an epoch that leaves out an active device. A person revokes that device first.
+2. It wraps its keys for every active device, and names in `revoked` every ID that its list marks as revoked. The signature covers that list, because it covers the hash of the file. When one of those devices is to be revoked, it names it and makes no epoch, because the server refuses an epoch that leaves out an active device. A person revokes that device first.
 3. The number is one above the higher of its own highest epoch that counts and the newest epoch of the server. Numbers in envelopes, or in epochs that do not count, are not looked at otherwise. `previousEpoch` is the newest epoch of the server, also when that one does not count.
 4. When that number is more than 1,000 above the newest epoch of the server, which a restored database can cause, the device first adds epochs in steps of 1,000, made like any other, until the number is in reach.
-5. After a 409 it reads again. A device that revokes starts over with its own epoch. A device that needed an epoch to seal uses one that another device made meanwhile, when it counts and its maker is not revoked.
+5. After a 409 it reads again. A device that revokes starts over with its own epoch. A device that needed an epoch to seal uses one that another device made meanwhile, when "Which key" allows it.
 
 So a key epoch that counts nowhere, which any valid token can store, uses up a number and stops neither a later epoch nor a join.
 
@@ -604,25 +636,25 @@ New envelopes use the new epoch. What is stored stays as it is: a new epoch make
 
 ## Revisions and history
 
-- **Order.** The revision of a new envelope is one above the higher of the stored revision and the highest one that this device ever saw for the item. Only envelopes that the device could open count as seen. The stored revision counts even when its envelope does not open.
-- **Steps.** A restored server can be so far behind that this revision is more than 1,000,000 above the stored one. Then the device goes up in steps of 1,000,000, each an ordinary `PUT` with `expectedRevision` set to the step before, until the revision is in reach. Every step is a revision of kind `item` with the content of the record. The steps before the last have `recordId` null. The first one alone carries `settles` and `alsoKeep`, and the last one alone carries the `recordId`. After a stop or a 409 between steps, the table under "What a device sends" is asked again, as always. When the server still has the content of a step, a set or a removal is `equal` there.
+- **Order.** The revision of a new envelope is one above the higher of the stored revision and the highest one that this device ever saw for the item. An envelope counts as seen as the table under "Envelope" says. The stored revision counts even when its envelope does not open.
+- **Steps.** A restored server can be so far behind that this revision is more than 1,000,000 above the stored one. Then the device goes up in steps of 1,000,000, each an ordinary `PUT` with `expectedRevision` set to the step before, until the revision is in reach. Every step is a revision of kind `item` with the content of the record. The steps before the last have `recordId` null. Every step is signed like any other envelope. The first one alone carries `settles` and `alsoKeep`, and the last one alone carries the `recordId`. After a stop or a 409 between steps, the table under "What a device sends" is asked again, as always. When the server still has the content of a step, a set or a removal is `equal` there.
 - **Compare and store.** The server compares `expectedRevision` and stores in one transaction. Of several writers with the same `expectedRevision`, one wins. Within one database no revision number of an item is used twice, also after a removal, because a removal is a revision like any other.
 - **History.** No envelope in the history is ever changed or deleted by a request. A reader opens each as its own kind. The choices of a conflict envelope count as known values, and settle nothing.
-- **Lost answers.** A device that finds the `recordId` of its own change in a revision (kind `item`) of the item's history counts the change as accepted. It never sends it again, whatever is current by now. A device that got no answer from `POST /v2/join` asks `GET /v2/join/:id`: `open` means send again. After `POST /v2/first` it asks `GET /v2/keys` with its new token: 200 means that it was added. A 409 for a repeated approval or a repeated `POST /v2/keys` can mean that the first one was stored: the device finds its own device ID in `GET /v2/devices`, or its own `signature` in `GET /v2/keys`. For an invite whose answer was lost, it makes a new code. All other requests can be sent again as they are.
+- **Lost answers.** A device that finds the `recordId` of its own change in a revision (kind `item`) of the item's history counts the change as accepted, when the table under "Envelope" lets that revision accept a record. It never sends it again, whatever is current by now. A device that got no answer from `POST /v2/join` asks `GET /v2/join/:id`: `open` means send again. After `POST /v2/first` it asks `GET /v2/keys` with its new token: 200 means that it was added. A 409 for a repeated approval or a repeated `POST /v2/keys` can mean that the first one was stored: the device finds its own device ID in `GET /v2/devices`, or its own `signature` in `GET /v2/keys`. For an invite whose answer was lost, it makes a new code. All other requests can be sent again as they are.
 - **Keeping the loser.** `alsoKeep` puts values that would otherwise be lost into the history, in the same transaction as the revision that takes their place.
 - **Keeping what was found.** A content whose value is known and whose notes alone are unknown goes into the history by itself, with `POST /v2/items/:itemId/kept`, before the device writes over it. It opens no conflict.
 
 ## What a device sends
 
-**Only recorded changes become revisions.** Each change on a device is a change record with an ID, made before the vault is written. The vault itself is never a source of revisions: a value that changed or vanished without a record is not sent as one. The oldest open record of an item goes first. All items of the vault are synced but `tools.StrongboxSelfTest`.
+**Only recorded changes become revisions**, but for the rewriting after a revocation, which repeats a content that is current already. Each change on a device is a change record with an ID, made before the vault is written. The vault itself is never a source of revisions: a value that changed or vanished without a record is not sent as one. The oldest open record of an item goes first. All items of the vault are synced but `tools.StrongboxSelfTest`.
 
 **Every run compares every item.** A device fetches all envelopes, and the history of each item that is not as last seen, has an open record or conflict, or is held on the device otherwise than the server has it.
 
-For each item a device remembers the revision and `tag` it last saw, the highest revision it ever saw in an envelope that it could open, and the `base` and `valueBase` of every revision it took or sent, with their revision and `tag`. An item whose current envelope does not open is skipped before this point, and its records wait. The states of the server, first match wins:
+For each item a device remembers the revision and `tag` it last saw, the highest revision it ever saw, and the `base` and `valueBase` of every revision it took or sent, with their revision and `tag`. An item whose current envelope does not open, or is not taken because its maker is revoked, is skipped before this point, and its records wait. The states of the server, first match wins:
 
 - **Rewound:** the server's revision is below the one this device last saw, or the server's history does not hold that one with the same `tag`. That covers a lower revision, the same number with other content, an item that is gone, and a restored server that has since moved past the number.
 - **Nothing:** no envelope, and this device never saw one.
-- **As last seen**, **newer value**, **newer tombstone**.
+- **As last seen**, **newer value**, **newer tombstone**. For an open record, a newer revision whose `base` equals that of the revision last seen counts as last seen, and `expectedRevision` is the newer one. So a rewrite causes no conflict. Without a record it is a newer value or tombstone and is taken as usual, which makes it the last seen.
 
 A record is a set, a removal or a **pick**, which decides a conflict. It is based on the revision last seen when it was made. A record that follows another open one of the same item counts as based on the last seen. A record that was accepted is handled before this table is asked: its revision becomes the last seen, but never a lower one than before.
 
@@ -649,7 +681,7 @@ A record is a set, a removal or a **pick**, which decides a conflict. It is base
 - Without a record, "same content" for a rewound item compares the server with what the device holds. Where the device holds no value, that is a removal if it last saw a tombstone. If the device merely lost the item, the server's value is put back.
 - A content that is missing, in a vault or in an answer, is never taken for a removal. Only a tombstone removes.
 
-**Known contents.** A content is known when it stands among the revisions this device took or sent, in the server's history, in an open record or in the item's open conflict. Its value is known when its `valueBase` stands there. When an item was rewound, the device first drops from its own list every revision that the server's history no longer holds with that `tag`.
+**Known contents.** A content is known when it stands among the revisions this device took or sent, in the server's history, in an open record or in the item's open conflict. Its value is known when its `valueBase` stands there. In the history that needs an envelope that opens, whether or not its maker is revoked since. When an item was rewound, the device first drops from its own list every revision that the server's history no longer holds with that `tag`.
 
 **What goes along.** Before a record is dropped or a content is written over, each value in it is known apart from that record, or is kept in a conflict. Therefore:
 
@@ -663,7 +695,7 @@ A device stores each of its open conflicts with `PUT /v2/conflicts/:itemId` and 
 
 Any device can settle the conflict of any other. The pick is an ordinary change: a new revision with the chosen content, a removal included. Its `settles` holds the `base` of every choice the person saw, the chosen one included, and `alsoKeep` holds the other choices. A removal holds no value and need not be kept.
 
-A device closes a kept value when it equals the server's content, or when its `base` stands in `settles` of a revision above the one up to which the device has looked for picks. Only `settles` in payloads of kind `item` counts. That mark starts at the server's revision when the conflict opens, 0 where the server has nothing. After each comparison it becomes the server's revision. For a rewound item it starts at the highest revision this device saw that the server's history still holds, 0 for none, also when the conflict was open before. When no kept value is left, the conflict is closed. So one pick closes a conflict on every device that held the same values, also when the item changed again after it.
+A device closes a kept value when it equals the server's content, or when its `base` stands in `settles` of a revision above the one up to which the device has looked for picks. Only `settles` in payloads of kind `item` counts, and only when the table under "Envelope" lets that revision settle. That mark starts at the server's revision when the conflict opens, 0 where the server has nothing. After each comparison it becomes the server's revision. For a rewound item it starts at the highest revision this device saw that the server's history still holds, 0 for none, also when the conflict was open before. When no kept value is left, the conflict is closed. So one pick closes a conflict on every device that held the same values, also when the item changed again after it.
 
 ### An envelope that does not open
 
@@ -671,8 +703,9 @@ Any valid token can store an envelope that no device can open, and it stays the 
 
 - The device's list of conflicts shows the item as unreadable on the server when the envelope's epoch is one that the device holds, or one for which `GET /v2/keys` has no entry that counts. When there is such an entry, the device takes the key first and tries again.
 - The list says that the server's value could not be read and may be newer than this device's, and gives the date of this device's value, its `lastRotated`. The device may merely lack the key. Devices that could open the newer value take a pick like any other newer value, without a question.
+- The same goes for a current envelope that opens but whose maker is revoked, when this device had not taken or sent that revision before. The list then says that a device that was cut off wrote it, and gives the date of this device's value. The envelope stays readable in the history, marked with its maker.
 - The choice is the value that this device holds. Where it holds none, the choice is a removal if it last saw a tombstone, and else this device offers no choice.
-- A pick writes that content as an ordinary revision, with `expectedRevision` set to the unreadable revision. The table under "What a device sends" is not asked for it. After a 409 nothing is stored and the person is asked again. The unreadable envelope stays in the history, so a device that has its key can still open it there.
+- A pick writes that content as an ordinary revision, with `expectedRevision` set to the revision that is shown this way. The table under "What a device sends" is not asked for it. After a 409 nothing is stored and the person is asked again. That envelope stays in the history, so a device that has its key can still open it there.
 - Without a pick nothing is sent.
 - Each device finds this by itself. It is not stored as a conflict envelope.
 
@@ -680,12 +713,13 @@ Any valid token can store an envelope that no device can open, and it stays the 
 
 A device that has joined makes a record based on nothing for each item in its vault that has no open record, and the table above does the rest: the same content is `equal`, and another content or a tombstone is a `conflict`. So an item that was removed while a device was away is never sent again by itself.
 
-A device that leaves asks the server nothing. It keeps its vault, its open records, which are then based on nothing, and its conflicts. The server's content in such a conflict becomes one of the kept values. The mark up to which the device has looked for picks is cleared. Its token, its keys and its list of devices serve no longer. A cleared mark closes nothing by picks, and the first comparison after joining sets it to the server's revision. A new join gives a new device ID, new key pairs and a new list. The old device record stays active until it is revoked. When the device joins another vault, its items have other IDs there.
+A device that leaves asks the server nothing. It keeps its vault, its open records, which are then based on nothing, and its conflicts. The server's content in such a conflict becomes one of the kept values. The mark up to which the device has looked for picks is cleared. Its token, its keys and its list of devices serve no longer. A cleared mark closes nothing by picks, and the first comparison after joining sets it to the server's revision. A new join gives a new device ID, new key pairs and a new list. The old ID stays trusted on the lists of the others until it is revoked, which "Revoking" offers. When the device joins another vault, its items have other IDs there.
 
 ## A restored database
 
 - **Items.** Each device notices for each item by itself that the server was rewound. Nothing is sent or taken by that alone: equal contents stay as they are, and others become a conflict.
-- **Devices.** A restored database holds the device records of its time. The token of a device that was revoked since then works again until the device is revoked again. That is done before the server can be reached from outside. It changes nothing on the lists: devices that heard of the revocation name that device, wrap no key for it and ignore its epochs. A device added since then is unknown, gets 401, and leaves and joins again.
+- **Devices.** A restored database holds the device records of its time. The token of a device that was revoked since then works again until the device is revoked again. That is done before the server can be reached from outside. It changes nothing on the lists: devices that heard of the revocation name that device, wrap no key for it and ignore its epochs. A device added since then is unknown, gets 401, and leaves and joins again. Then it offers to revoke its old ID.
+- **Revocations.** The database can lack revocations of IDs without a device record, and rewrites. Lists keep their marks. Revoking the same device again rewrites its current items again.
 - **Keys.** The database can lack the newest key epoch. A device seals with its highest epoch that counts all the same, and a new epoch gets a number above that. A device that never got this key skips the items sealed with it and names them. It gets the key with the next epoch that a device holding it makes, or when it leaves and joins again through such a device.
 
 ## What the protocol guarantees, and by which rule
@@ -697,7 +731,8 @@ A device that leaves asks the server nothing. It keeps its vault, its open recor
 | A change that was not sent yet is not overwritten | "What a device sends", the table and known contents |
 | A removal is remembered, and no revision number is used twice | "Revisions and history", compare and store |
 | One device can be shut out without the others | "Transport and sign-in", device token; "Revoking"; "Key epochs", also after an epoch that counts nowhere |
-| A device record, a signed revocation or a key epoch comes from the device it names | "The list of devices", "Device records", "Key epochs" |
+| An envelope, a device record, a signed revocation or a key epoch comes from the device it names | "Envelope", "The list of devices", "Device records", "Key epochs" |
+| What a device writes after it was cut off is taken by no device that heard of it | "Envelope", what a signature is worth |
 | The server and the proxy cannot read names, projects or values | "Item ID", "Envelope" |
 | Stored data offers no passphrase to guess, because every key is random | "Keys" |
 | Every item is synced, without being marked | "What a device sends", every run compares every item |
@@ -716,6 +751,11 @@ A device that leaves asks the server nothing. It keeps its vault, its open recor
 - Two devices that revoke each other both lose their tokens. When no other device is left, that takes a new vault on a new database, and a device that should stay out is stopped with `-RevokeDevice`.
 - A device that slept through a revocation, or from which the server withholds it, goes on trusting the revoked device until it hears of it.
 - A device that first hears of a new device after the approver was revoked does not trust the new one. That one is revoked, and leaves and joins again.
-- A revoked device keeps the keys and values it had. With the token of another device, or together with whoever controls the server, it can still store envelopes sealed with an old vault key. They open, and devices take them like any other change. It can make no device record, no signed revocation and no key epoch that counts on a device that heard of its revocation.
-- Until the epoch that completes a revocation is stored and read, devices seal with a key that the revoked device holds. It cannot fetch those envelopes with its own token.
+- A revoked device keeps the keys and values it had. With the token of another device it can store envelopes that do not open, because their signature is wrong. Together with whoever controls the server it can store envelopes with its own signature. They are shown to a person and never taken by a device that heard of its revocation.
+- What a stolen device changed before it was revoked, and what the revoking device had read of it, is vouched for like any other content. Its earlier values are in the history.
+- An item that only the revoked device had written, and that no other device had read, has no choice on any device.
+- Until the epoch and the rewriting that complete a revocation are stored and read, devices that have not heard of it seal with a key that the revoked device holds. It cannot fetch those envelopes with its own token.
+- A device that got no key for an epoch skips the items sealed with it, also after it has made an epoch of its own.
+- A stolen token can fill the 1,000 places for revocations of IDs without a device record. Such a revocation has no right signature, so no device follows it.
+- After a restore, two devices can each know a revocation that neither the server nor the other one knows. Then each finds that the other's epoch does not name every ID, and they make epochs by turns until the devices have been revoked again.
 - `CF-Connecting-IP` is believed as it comes, because only the proxy and programs on the same machine can reach the server. Such a program can get around the count of failed sign-ins.
