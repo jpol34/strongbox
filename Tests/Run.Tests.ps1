@@ -79,6 +79,12 @@ static class Stub {
                 Write("ready\n");
                 for (int i = 0; i < 600 && !File.Exists(args[1]); i++) { Thread.Sleep(100); }
                 return 0;
+            case "tree":
+                var child = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(typeof(Stub).Assembly.Location, "wait never") { UseShellExecute = false });
+                File.WriteAllText(args[1] + ".new", System.Diagnostics.Process.GetCurrentProcess().Id + " " + child.Id);
+                File.Move(args[1] + ".new", args[1]);
+                child.WaitForExit();
+                return 0;
             case "env":
                 foreach (DictionaryEntry e in Environment.GetEnvironmentVariables()) { File.AppendAllText(args[1], e.Key + "=" + e.Value + "\n"); }
                 return 0;
@@ -112,6 +118,7 @@ case $mode in
     file) cat "$1" ;;
     stdin) cat ;;
     wait) both $'ready\n'; for ((i = 0; i < 600; i++)); do [ -e "$1" ] && break; sleep 0.1; done ;;
+    tree) sleep 60 & echo "$$ $!" > "$1.new"; mv "$1.new" "$1"; wait ;;
     env) env > "$1" ;;
     args) for word in "$@"; do both "<$word>"$'\n'; done ;;
     *) exit 99 ;;
@@ -296,19 +303,23 @@ Describe 'strongbox run' {
             $result.ExitCode | Should -Be 0
         }
 
-        It 'ends when the call is stopped' {
+        It 'ends when the call is stopped, and so does what it started' {
+            $ids = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
             $process = Start-Session @"
 `$shell = [powershell]::Create()
-`$null = `$shell.AddScript("Set-Location '$repo'; Import-Module '$module' -DisableNameChecking; Invoke-StrongboxRun -Command stub, wait, '$(Join-Path $TestDrive 'never')'")
+`$null = `$shell.AddScript("Set-Location '$repo'; Import-Module '$module' -DisableNameChecking; Invoke-StrongboxRun -Command stub, tree, '$ids'")
 `$null = `$shell.BeginInvoke()
-while (-not (`$child = Get-Process stub -ErrorAction Ignore | Where-Object { `$_.Parent.Id -eq `$PID })) { Start-Sleep -Milliseconds 50 }
+`$clock = [Diagnostics.Stopwatch]::StartNew()
+while (-not [IO.File]::Exists('$ids') -and `$clock.Elapsed.TotalSeconds -lt 30) { Start-Sleep -Milliseconds 50 }
+`$both = foreach (`$id in [IO.File]::ReadAllText('$ids').Trim() -split ' ') { Get-Process -Id `$id }
+[Console]::Error.WriteLine("running=`$(`$both.HasExited)")
 `$shell.Stop()
-[Console]::Error.WriteLine("ended=`$(`$child.WaitForExit(20000))")
+[Console]::Error.WriteLine("ended=`$(`$both | ForEach-Object { `$_.WaitForExit(20000) })")
 "@
             try {
                 $said = $process.StandardError.ReadToEndAsync()
-                $process.WaitForExit(60000) | Should -BeTrue
-                $said.Result | Should -Match 'ended=True'
+                $process.WaitForExit(90000) | Should -BeTrue
+                $said.Result | Should -Match 'running=False False\s+ended=True True'
             } finally { Stop-Session $process }
         }
 
@@ -473,6 +484,32 @@ exit `$code
             $result = Invoke-Session "$function`nstrongbox run -- stub args log -- file -p:A=B '' 'say `"hi`"' 007`nexit `$LASTEXITCODE"
             $result.Err | Should -BeExactly $result.Out
             $result.Out | Should -BeExactly "<log>`n<-->`n<file>`n<-p:A=B>`n<>`n<say `"hi`">`n<007>`n"
+        }
+
+        It 'puts a word together again that PowerShell cut, as typed <Case>' -ForEach @(
+            @{ Case = 'in a call'; Code = "strongbox run stub args {0}" }
+            @{ Case = 'after a --'; Code = "strongbox run -- stub args {0}" }
+            @{ Case = 'for a function that passes its words on'; Code = "function outer { strongbox run -- stub args @args }`nouter {0}" }
+        ) {
+            $typed = "-a.b:c -p:A=B '-q:' z -v: w 'a'b -a[b] -Dfoo=1.2 -n:007 -C . -x`"y z`""
+            $result = Invoke-Session "function strongbox { & '$cli' @args }`n$($Code.Replace('{0}', $typed))`nexit `$LASTEXITCODE"
+            $words = '-a.b:c', '-p:A=B', '-q:', 'z', '-v:', 'w', 'ab', '-a[b]', '-Dfoo=1.2', '-n:007', '-C', '.', '-xy z'
+            $result.Out | Should -BeExactly (@($words | ForEach-Object { "<$_>`n" }) -join '')
+        }
+
+        It 'passes the words of a list on as they are' {
+            $result = Invoke-Session "`$words = '-a:', 'b', '-a', '.b', '-a.b:c'`n& '$cli' run -- stub args @words"
+            $result.Out | Should -BeExactly "<-a:>`n<b>`n<-a>`n<.b>`n<-a.b:c>`n"
+        }
+
+        It 'refuses a word that may have been cut where the call does not show it: <_>' -ForEach '-a.b:c', '-p:zq7', '-Dzq7=1.2' {
+            $result = Invoke-Session "function outer { param(`$First) & '$cli' run -- stub args @args }`nouter 1 $_"
+            $result.ExitCode | Should -Be 1
+            $result.Out | Should -BeExactly ''
+            $said = $result.Err -replace '\e\[[\d;]*m' -replace '[\s|]+', ' '
+            $said | Should -Match 'PowerShell may have cut a word in two'
+            $said | Should -Not -Match 'zq7'
+            Assert-NeverBegan
         }
 
         It 'sets the exit code in the session of its caller, which goes on' {
