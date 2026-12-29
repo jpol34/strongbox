@@ -672,7 +672,8 @@ Describe 'Initialize-StrongboxSync' {
         { Get-Content -LiteralPath (Join-Path $cacheDir 'sync-passphrase') -Raw | ConvertTo-SecureString } | Should -Not -Throw
     }
 
-    It 'restricts the cached device token to the owning user on Linux/macOS' -Skip:(-not ($IsLinux -or $IsMacOS)) {
+    It 'restricts the cached device token to the owning user on Linux/macOS' {
+        if (-not ($IsLinux -or $IsMacOS)) { Set-ItResult -Skipped -Because 'Windows has no Unix file modes' }
         $cacheDir = Join-Path $TestDrive 'strongbox-home'
         Mock -ModuleName Strongbox Get-StrongboxSyncCachePath {
             param($Item)

@@ -2,25 +2,123 @@ name: Test
 
 on:
   push:
-    branches: [main]
+    branches: [main, lapis-server]
   pull_request:
 
 jobs:
   pester:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: pwsh
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Pester and SecretManagement/SecretStore
-        shell: pwsh
+      - name: Keep the local folder out of the home folder
         run: |
-          Install-Module -Name Pester -MinimumVersion 5.0.0 -Force -SkipPublisherCheck -Scope CurrentUser
-          Install-Module -Name Microsoft.PowerShell.SecretManagement -Force -Scope CurrentUser
-          Install-Module -Name Microsoft.PowerShell.SecretStore -Force -Scope CurrentUser
+          "STRONGBOX_HOME=$(Join-Path $env:RUNNER_TEMP 'strongbox-home')" >> $env:GITHUB_ENV
+
+      - name: Install PowerShell modules
+        run: |
+          $modules = [ordered]@{
+            'Pester' = '6.2.0'
+            'Microsoft.PowerShell.SecretManagement' = '1.1.2'
+            'Microsoft.PowerShell.SecretStore' = '1.0.6'
+            'Pode' = '2.14.1'
+          }
+          foreach ($name in $modules.Keys) {
+            Install-Module -Name $name -RequiredVersion $modules[$name] -Force -SkipPublisherCheck -Scope CurrentUser
+          }
+
+      - name: Install age and rclone
+        run: |
+          $ageVersion = '1.4.0'
+          $rcloneVersion = '1.76.1'
+          $system = $IsWindows ? 'windows' : 'linux'
+          $ageFile = "age-v$ageVersion-$system-amd64." + ($IsWindows ? 'zip' : 'tar.gz')
+          $rcloneFolder = "rclone-v$rcloneVersion-$system-amd64"
+          $downloads = @(
+            @{
+              Url = "https://github.com/FiloSottile/age/releases/download/v$ageVersion/$ageFile"
+              Sha256 = @{
+                windows = '127128b0b996b289f83515cf623665c720260cbfbb3546fbf5954e5f50b7b45f'
+                linux = '63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd'
+              }[$system]
+              Folder = 'age'
+            }
+            @{
+              Url = "https://github.com/rclone/rclone/releases/download/v$rcloneVersion/$rcloneFolder.zip"
+              Sha256 = @{
+                windows = 'dd427474e0cdb8bf1461c742340c893f153ec7bede92e5c1c80659248ec1dfa8'
+                linux = '76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31'
+              }[$system]
+              Folder = $rcloneFolder
+            }
+          )
+          $tools = Join-Path $env:RUNNER_TEMP 'tools'
+          New-Item -ItemType Directory -Path $tools -Force | Out-Null
+          foreach ($download in $downloads) {
+            $file = Join-Path $env:RUNNER_TEMP (Split-Path $download.Url -Leaf)
+            Invoke-WebRequest -Uri $download.Url -OutFile $file
+            $actual = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+            if ($actual -ne $download.Sha256) { throw "$file has checksum $actual, expected $($download.Sha256)." }
+            if ($file -like '*.zip') { Expand-Archive -LiteralPath $file -DestinationPath $tools -Force }
+            else { tar -xzf $file -C $tools }
+            Join-Path $tools $download.Folder >> $env:GITHUB_PATH
+          }
+          if ($IsLinux) { chmod +x (Join-Path $tools $rcloneFolder 'rclone') }
+
+      - name: Install SQLite's library
+        if: runner.os == 'Linux'
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-0
+
+      - name: Start every tool once
+        run: |
+          foreach ($tool in 'age', 'age-keygen') {
+            & $tool --version
+            if ($LASTEXITCODE -ne 0) { throw "$tool does not start." }
+          }
+          rclone version
+          if ($LASTEXITCODE -ne 0) { throw 'rclone does not start.' }
+
+          Import-Module Pode -RequiredVersion 2.14.1
+          $env:PODE_ANSWER = Join-Path $env:RUNNER_TEMP 'pode-answer.txt'
+          Start-PodeServer -ScriptBlock {
+            Add-PodeEndpoint -Address 127.0.0.1 -Port 18080 -Protocol Http
+            Add-PodeRoute -Method Get -Path '/' -ScriptBlock { Write-PodeTextResponse -Value 'started' }
+            Add-PodeTimer -Name 'ask-then-stop' -Interval 1 -Limit 1 -ScriptBlock {
+              try { Invoke-RestMethod -Uri 'http://127.0.0.1:18080/' | Set-Content -LiteralPath $env:PODE_ANSWER }
+              finally { Close-PodeServer }
+            }
+          }
+          if ((Get-Content -LiteralPath $env:PODE_ANSWER) -ne 'started') { throw 'Pode does not answer.' }
+
+          if ($IsLinux) {
+            [System.Runtime.InteropServices.NativeLibrary]::Load('libsqlite3.so.0') | Out-Null
+            'libsqlite3.so.0 loads'
+          }
 
       - name: Run Pester tests
-        shell: pwsh
         run: |
-          Import-Module Pester -MinimumVersion 5.0.0
-          $result = Invoke-Pester -Path Tests/Strongbox.Tests.ps1 -PassThru
-          if ($result.FailedCount -gt 0) { exit 1 }
+          Import-Module Pester -RequiredVersion 6.2.0
+          $result = Invoke-Pester -Path Tests/*.Tests.ps1 -PassThru
+          if ($result.Result -ne 'Passed') { exit 1 }
+
+      - name: Run shell tests
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        shell: bash
+        run: bash Tests/deploy/run-all.sh
+
+      - name: Check that no test wrote to the real folder
+        if: ${{ !cancelled() }}
+        run: |
+          $real = Join-Path $HOME '.strongbox'
+          if (Test-Path -LiteralPath $real) {
+            Get-ChildItem -LiteralPath $real -Recurse -Force | ForEach-Object FullName
+            throw "A test wrote to $real. Tests set STRONGBOX_HOME."
+          }
