@@ -219,6 +219,7 @@ Describe 'Open-StrongboxVault' {
         @{ Gone = 'storeconfig' }
     ) {
         Initialize-PasswordStore
+        Remove-Item -LiteralPath (Join-Path $env:FAKE_STORE_ORDERS 'unlocks')
         Remove-Item -LiteralPath (Join-Path $env:FAKE_STORE $Gone)
         $before = Get-Snapshot $env:FAKE_STORE
         InModuleScope Strongbox { { Unlock-StrongboxStore -Password (ConvertTo-StrongboxPassword 'made-up-right') } | Should -Throw '*has no *' }
@@ -529,6 +530,8 @@ $reads -gt 5
     }
 
     It 'keeps its settings when it is registered again' {
+        # The first run brings the last good copy up to date, which a removal leaves behind.
+        Invoke-Good $vaultHome '& (Join-Path $Repo "Register-StrongboxVault.ps1") 6>&1 | Out-Null'
         $before = Get-Snapshot (Get-StoreFolder $vaultHome)
         Invoke-Good $vaultHome '& (Join-Path $Repo "Register-StrongboxVault.ps1") 6>&1 | Out-String' | Should -BeLike '*keeps its settings*already exists*'
         Get-Snapshot (Get-StoreFolder $vaultHome) | Should -BeExactly $before
