@@ -402,12 +402,13 @@ jobs:
           key=$XDG_RUNTIME_DIR/strongbox-vaultwarden/tls.key
           opening=vaultwarden-open-signups.service
           ask() { curl -s -m 10 -o "$RUNNER_TEMP/body" -w '%{http_code}' --cacert "$ca" "${@:2}" "https://localhost:$port$1"; }
+          # The longest wait between two starts of the unit is a minute.
           soon() {
-            for _ in $(seq 60); do
+            for _ in $(seq 120); do
               if "$@"; then return; fi
               sleep 1
             done
-            fail "not within a minute: $*"
+            fail "not within two minutes: $*"
           }
           alive() { [ "$(ask /alive)" = 200 ]; }
           is() { [ "$(systemctl --user is-active "$1")" = "$2" ]; }
