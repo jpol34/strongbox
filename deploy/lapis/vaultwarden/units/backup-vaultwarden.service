@@ -4,9 +4,11 @@ Description=Back up Vaultwarden, checked and encrypted
 [Service]
 Type=oneshot
 # %Y is the folder of this file in the checkout, also where systemd finds it through a link.
-ExecStart="%h/.local/state/strongbox-lapis/shared/current/bin/pwsh" -NoProfile -NonInteractive -File "%Y/../backup"
+ExecStart="%h/.local/state/strongbox-lapis/shared/current/bin/pwsh" -NoProfile -NonInteractive -File "%Y/../backup.ps1"
 # A killed run leaves its plain copies. While another run holds the lock, they are that run's.
 ExecStopPost=-flock --nonblock "%h/.local/state/strongbox-lapis/vaultwarden/backup.lock" rm -rf "%t/strongbox-vaultwarden-backup" "%h/.local/state/strongbox-lapis/vaultwarden/backup-work"
+# A run that did not end by itself cannot take back the last verdict, so it goes with the state file.
+ExecStopPost=-sh -c '[ "$$EXIT_CODE" = exited ] && [ "$$EXIT_STATUS" -le 1 ] || rm -f "$${STRONGBOX_HOME-$$HOME/.strongbox}/vaultwarden-backup-state.json"'
 # Less than the hour of the timer. What is not sent by then goes with the next run.
 TimeoutStartSec=45min
 

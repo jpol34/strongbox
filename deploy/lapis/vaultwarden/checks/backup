@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Says whether the last backup of Vaultwarden went well and is confirmed here and at each place.
-# `backup` writes the state file that this reads, one field to a line.
+# `backup.ps1` writes the state file that this reads, one field to a line. The file is deleted when a
+# run was killed or could not write it.
 set -uo pipefail
 export LC_ALL=C
 
@@ -10,7 +11,7 @@ state=${STRONGBOX_HOME-$HOME/.strongbox}/vaultwarden-backup-state.json
 [ -e "$HOME/.local/state/strongbox-lapis/vaultwarden/current" ] ||
     { echo 'note Vaultwarden is not installed on this device'; exit; }
 [ -e "$state" ] ||
-    { echo 'bad Vaultwarden was never backed up; run install.sh vaultwarden, which starts the timer'; exit; }
+    { echo 'bad Vaultwarden was never backed up, or the last run broke off; see journalctl --user -u backup-vaultwarden, or run install.sh vaultwarden'; exit; }
 
 now=$(date +%s)
 # <time> <what> Prints what is wrong with the time, if anything.

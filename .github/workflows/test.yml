@@ -658,6 +658,24 @@ jobs:
           sudo mount -t tmpfs -o "size=64k,mode=700,uid=$(id -u)" tmpfs "$backups"
           fails 'free space'
           sudo umount "$backups"
+          # The folder of the state without a free byte. The backups lie on the large disk below it.
+          full=$HOME/.strongbox
+          mv "$full" "$full.kept"
+          mkdir "$full"
+          sudo mount -t tmpfs -o "size=1m,mode=700,uid=$(id -u)" tmpfs "$full"
+          (cd "$full.kept" && find . -mindepth 1 -maxdepth 1 ! -name backups -exec cp -a {} "$full/" \;)
+          [ -e "$state" ] || fail 'the state was not copied'
+          mkdir "$backups"
+          sudo mount --bind "$full.kept/backups" "$backups"
+          cat /dev/zero >"$full/filler" || true
+          fails 'broke off'
+          [ ! -e "$state" ] || fail 'the last state stays'
+          sudo journalctl --no-pager _UID="$(id -u)" -n 20 | grep 'there is no space left (saving the state)' ||
+            fail 'it was not the full disk'
+          sudo umount "$backups"
+          sudo umount "$full"
+          rmdir "$full"
+          mv "$full.kept" "$full"
           mv "$place" "$place.away"
           touch "$place"
           fails 'did not answer'
@@ -679,6 +697,7 @@ jobs:
           done
           [ "$(systemctl --user show -p Result --value "$unit")" = signal ] || fail 'it was not killed'
           nothing_plain || fail 'a killed run leaves a plain copy'
+          says bad 'broke off'
           back_up || fail 'the run after it'
           says ok '1 places'
           [ "$(find "$place" -name '*.age' | wc -l)" -eq "$(files)" ] || fail 'the place lacks a file'

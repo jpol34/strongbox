@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # needs: pwsh
-# Runs `backup` from a copied checkout with made-up logins, the real age and sqlite3, and an rclone
+# Runs `backup.ps1` from a copied checkout with made-up logins, the real age and sqlite3, and an rclone
 # that copies into folders. Also runs in the Git Bash of Windows. The job nix runs the real thing.
 set -u
 unset LD_LIBRARY_PATH LD_PRELOAD
@@ -24,13 +24,9 @@ trap clean_up EXIT
 mkdir -p "$work/tools" "$work/checkout/deploy/lapis"
 cp -r "$repo/Strongbox" "$work/checkout/"
 cp -r "$repo/deploy/lapis/shared" "$repo/deploy/lapis/vaultwarden" "$repo/deploy/lapis/flake.lock" "$work/checkout/deploy/lapis/"
-script=$work/checkout/deploy/lapis/vaultwarden/backup
+script=$work/checkout/deploy/lapis/vaultwarden/backup.ps1
 check=$work/checkout/deploy/lapis/vaultwarden/checks/backup
-if [ -n "$windows" ]; then
-    # Only pwsh on Linux takes a script without an ending.
-    cp "$script" "$script.ps1"
-    script=$script.ps1
-fi
+unit=$work/checkout/deploy/lapis/vaultwarden/units/backup-vaultwarden.service
 
 # The real age. $work/age-mode changes what it does when it encrypts:
 #   full  the disk is full after some bytes
@@ -349,8 +345,14 @@ changes 'an upload that ends after its row was saved'
 rm "$data/attachments/login-1/file-1"
 changes 'an attachment without its file'
 check "which it says" says 'no file for 1 of its attachments'
-printf 'x' >>"$(newest)"
+printf 'made-up kez' >"$data/rsa_key.pem"
+changes 'a key of the same size'
+printf '{ "made-up": 2 }' >"$data/config.json"
+changes 'settings of the same size'
+last=$(newest)
+printf 'x' >>"$last"
 changes 'a damaged last file'
+check "which it names" says "damaged on this device: $(basename "$last")"
 
 # Each failure once.
 good=$(newest)
@@ -426,6 +428,116 @@ jq '.places = []' "$STRONGBOX_HOME/backup-config.json" >"$work/edited"
 cat "$work/edited" >"$STRONGBOX_HOME/backup-config.json"
 check "no place at all: it fails" fails
 check "the check is bad" health bad 'no place'
+
+# Files damaged here while a place was away.
+fresh
+check "a first run" run
+echo away >"$work/mode-made-up-one"
+missed=()
+for try in 1 2 3; do
+    sql "UPDATE ciphers SET data = 'away $try' WHERE uuid = 'login-1'"
+    check "the place is away: it fails" fails
+    missed+=("$(newest)")
+done
+rm "$work/mode-made-up-one"
+one=$work/places/made-up-one/made-up-folder
+damaged=$(basename "${missed[0]}")
+printf 'x' >>"${missed[0]}"
+hash=$(sha256sum "${missed[0]}")
+check "with a damaged older file it fails" fails
+check "the place does not get it" [ ! -e "$one/$damaged" ]
+check "but the others" cmp -s "${missed[1]}" "$one/$(basename "${missed[1]}")"
+check "also the newest" cmp -s "${missed[2]}" "$one/$(basename "${missed[2]}")"
+check "the check names it" health bad "$damaged"
+check "it stays as it is" [ "$(sha256sum "${missed[0]}")" = "$hash" ]
+rm "$one/$(basename "${missed[1]}")"
+rm "${missed[1]}.sha256"
+check "a file without its hash: it fails" fails
+check "it is not sent either" [ ! -e "$one/$(basename "${missed[1]}")" ]
+check "the check counts both" health bad 'and 1 more'
+rm "${missed[0]}" "${missed[1]}"
+check "without them the run ends well" run
+check "as the check says" health ok
+
+# A failed run never leaves the good verdict of the last one.
+fresh
+check "a good run" run
+check "is good" health ok
+sql "UPDATE ciphers SET data = 'changed' WHERE uuid = 'login-1'"
+echo full >"$work/age-mode"
+mkdir "$state.tmp"
+check "a failure that cannot be saved: it fails" fails
+check "and says so" says 'the state file cannot be written'
+check "the check is bad" health bad 'broke off'
+rmdir "$state.tmp"
+rm "$work/age-mode"
+good_again() {
+    check "$1: the next run ends well" run
+    check "$1: the check is good again" health ok
+}
+good_again 'after it'
+mv "$lanes/shared/current" "$lanes/shared/away"
+check "no programs: it fails" fails
+check "the check says it" health bad 'the programs are not here'
+mv "$lanes/shared/away" "$lanes/shared/current"
+good_again 'with the programs'
+manifest=$work/checkout/Strongbox/Strongbox.psd1
+mv "$manifest" "$manifest.away"
+check "no module: it fails" fails
+check "and says so" says 'loading the module failed'
+check "the check is bad" health bad 'broke off'
+mv "$manifest.away" "$manifest"
+good_again 'with the module'
+rm "$lanes/vaultwarden/backup.lock"
+mkdir "$lanes/vaultwarden/backup.lock"
+check "a lock that cannot be opened: it fails at once" fails
+check "the check is bad" health bad 'broke off'
+rmdir "$lanes/vaultwarden/backup.lock"
+good_again 'with the lock'
+if [ -z "$windows" ]; then
+    # The size alone counts: the file takes up no space. Three times the size fits, and little more.
+    free=$(df --output=avail -B1 "$data" | tail -n 1)
+    truncate -s $(((free - 50000000) / 3)) "$data/attachments/login-1/large"
+    check "a disk that a backup would fill: it fails" fails
+    check "and says why" says 'too little free space'
+    rm "$data/attachments/login-1/large"
+    good_again 'with enough space'
+fi
+
+# What systemd runs after a run, with its two ways to write a dollar sign made one.
+after_run() {
+    EXIT_CODE=$1 EXIT_STATUS=$2 sh -c "$(sed -n "s/^ExecStopPost=-sh -c '\(.*\)'\$/\1/p" "$unit" | sed 's/\$\$/$/g')"
+}
+check "the unit starts this script" grep -q '^ExecStart=.* -File "%Y/\.\./backup\.ps1"$' "$unit"
+after_run exited 0
+check "a run that ended well keeps its state" health ok
+after_run exited 1
+check "one that failed too" health ok
+
+# One that waits for the lock too long, and the kill of the one that holds it.
+sed 's/^\$lockSeconds = 600 /$lockSeconds = 1 /' "$script" >"${script%/*}/impatient.ps1"
+sql "UPDATE ciphers SET data = 'changed again' WHERE uuid = 'login-1'"
+echo hold >"$work/age-mode"
+pwsh -NoProfile -NonInteractive -File "$script" >"$work/out-2" 2>&1 &
+holder=$!
+running+=("$holder")
+check "a run holds the lock" eventually [ -e "$work/held" ]
+check "the check is not bad meanwhile" health ok
+patient=$script
+script=${script%/*}/impatient.ps1
+check "another that waits too long fails" fails
+script=$patient
+check "and says why" says 'another backup did not end'
+check "it leaves the verdict to the first" health ok
+kill -KILL "$holder"
+wait "$holder" 2>/dev/null
+rm "$work/held" "$work/age-mode"
+after_run killed KILL
+check "after the kill the check is bad" health bad 'broke off'
+[ -z "$windows" ] || sleep 2
+good_again 'after the kill'
+after_run exited 203
+check "a pwsh that does not start is bad too" health bad 'broke off'
 
 # Two at once.
 fresh

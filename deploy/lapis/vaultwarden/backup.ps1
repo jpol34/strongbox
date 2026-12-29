@@ -1,5 +1,5 @@
 #!/usr/bin/env pwsh
-# backup
+# backup.ps1
 # Makes one encrypted file of everything Vaultwarden needs to come back, opens it, compares it, and
 # hands it to every backup place. backup-vaultwarden.service runs it with the pwsh of the set
 # `shared`:
@@ -7,7 +7,9 @@
 #
 # A run makes a file when something changed since the last one, and at least one a day. Any other run
 # confirms by hash that the last file is still here and at each place. Exit code 1 means that
-# something failed; ~/.strongbox/vaultwarden-backup-state.json then says what, for the check.
+# something failed; ~/.strongbox/vaultwarden-backup-state.json then says what, for the check. Where
+# that cannot be said, the file is deleted, so that it never calls a failed run good. The unit does
+# the same after a run that was killed.
 #
 # Names, addresses and what other programs print never reach the output or the state file.
 $ErrorActionPreference = 'Stop'
@@ -18,6 +20,7 @@ $env:LD_PRELOAD = $null
 # The run-time folder is memory that all services of this device share. A run needs twice the size
 # of the data for its plain copies; past this it takes the private folder on the encrypted disk.
 $mostMemory = 128MB
+$spare = 100MB # what a run leaves free on the disk
 $lockSeconds = 600 # a second run waits this long for the first
 # What counts as a change. Without `devices`, whose times move whenever an app refreshes its sign-in.
 $tables = 'ciphers', 'folders', 'folders_ciphers', 'attachments', 'sends', 'users', 'twofactor'
@@ -109,7 +112,10 @@ function Get-ContentMark([string] $Root) {
         # An upload writes its row first, so a file can come without a change in the database.
         foreach ($name in Get-DataFile $Root) {
             $file = [System.IO.FileInfo]::new("$Root/$name")
-            if ($file.Exists) { $hash.AppendData([System.Text.Encoding]::UTF8.GetBytes("$name $($file.Length)`n")) }
+            if (-not $file.Exists) { continue }
+            $hash.AppendData([System.Text.Encoding]::UTF8.GetBytes("$name $($file.Length)`n"))
+            # The keys and the settings can change and keep their size. An upload gets a new name.
+            if (-not $name.Contains('/')) { $hash.AppendData([System.IO.File]::ReadAllBytes($file.FullName)) }
         }
         [System.Convert]::ToHexString($hash.GetHashAndReset()).ToLowerInvariant()
     } finally {
@@ -130,8 +136,9 @@ function New-WorkFolder {
         $file = [System.IO.FileInfo]::new("$data/$name")
         if ($file.Exists) { $size += $file.Length }
     }
-    # Vaultwarden cannot save on a full disk, so a backup must not fill it.
-    if ([System.IO.DriveInfo]::new($backups).AvailableFreeSpace -lt 3 * $size) { Stop-Backup 'the disk has too little free space for a backup' }
+    # Vaultwarden cannot save on a full disk, so a backup must not fill it. With the plain copies on the
+    # disk, the opened tar, the files from it and the encrypted file lie there side by side.
+    if ([System.IO.DriveInfo]::new($backups).AvailableFreeSpace -lt 3 * $size + $spare) { Stop-Backup 'the disk has too little free space for a backup' }
     $folder = $workFolders[-1]
     if ($workFolders.Count -gt 1 -and 2 * $size -le $mostMemory -and [System.IO.DriveInfo]::new($env:XDG_RUNTIME_DIR).AvailableFreeSpace -ge 4 * $size) {
         $folder = $workFolders[0]
@@ -218,15 +225,23 @@ function New-Backup([string[]] $Recipients) {
         $file = [System.IO.File]::Open($newFile, 'Open', 'ReadWrite')
         try { $file.Flush($true) } finally { $file.Dispose() }
         if (-not $IsWindows) { [System.IO.File]::SetUnixFileMode($newFile, 'UserRead, UserWrite') }
+        # The hash comes first, so a file with its final name always has one.
+        [System.IO.File]::WriteAllText("$backups/$name.sha256", "$sha256  $name`n")
         [System.IO.File]::Move($newFile, "$backups/$name", $false)
     } finally {
         [System.IO.File]::Delete($newFile)
+        if (-not [System.IO.File]::Exists("$backups/$name")) { [System.IO.File]::Delete("$backups/$name.sha256") }
     }
     @{ Name = $name; Sha256 = $sha256; MadeAt = $time.ToString('o', [cultureinfo]::InvariantCulture); Mark = $mark }
 }
 
+function Test-Unchanged([string] $Path) {
+    # Whether the file has the hash it was made with. One that cannot be read counts as damaged.
+    try { (Get-FileHashText $Path) -ceq [System.IO.File]::ReadAllText("$Path.sha256").Split(' ')[0] } catch { $false }
+}
+
 function Send-ToPlace([object] $Place, [string] $Name, [string] $Sha256) {
-    # Returns after the newest file at the place was found to be this one.
+    # Returns what is wrong, or nothing when the place has this file as its newest and lacks no other.
     $there = @(Invoke-Private 'Get-StrongboxPlaceList' @{ Place = $Place } | Where-Object { $_ -clike 'vaultwarden-*' })
     if ($there -ccontains $Name) {
         $bytes = Invoke-Private 'Read-StrongboxFromPlace' @{ Place = $Place; Name = $Name }
@@ -235,11 +250,13 @@ function Send-ToPlace([object] $Place, [string] $Name, [string] $Sha256) {
         Invoke-Private 'Copy-StrongboxToPlace' @{ Place = $Place; Path = "$backups/$Name" }
     }
     if ($there -and [string]::CompareOrdinal($there[-1], $Name) -gt 0) { return 'a file with a later time is there' }
-    # What the place missed while it was away.
-    foreach ($file in [System.IO.Directory]::GetFiles($backups, 'vaultwarden-*.tar.age')) {
+    # What the place missed while it was away. A damaged file stays here for a person to look at.
+    $damaged = @(foreach ($file in [System.IO.Directory]::GetFiles($backups, 'vaultwarden-*.tar.age')) {
         $older = [System.IO.Path]::GetFileName($file)
-        if ($older -cne $Name -and $there -cnotcontains $older) { Invoke-Private 'Copy-StrongboxToPlace' @{ Place = $Place; Path = $file } }
-    }
+        if ($older -ceq $Name -or $there -ccontains $older) { continue }
+        if (Test-Unchanged $file) { $null = Invoke-Private 'Copy-StrongboxToPlace' @{ Place = $Place; Path = $file } } else { $older }
+    })
+    if ($damaged) { "not sent, because it is damaged on this device: $($damaged[0])$($damaged.Count -gt 1 ? " and $($damaged.Count - 1) more" : '')" }
 }
 
 function Read-State {
@@ -262,8 +279,39 @@ function Save-State {
     $newFile = "$stateFile.tmp"
     [System.IO.File]::Delete($newFile)
     $text = (ConvertTo-Json -InputObject $state -Depth 5) + "`n"
-    Invoke-Private 'Write-StrongboxPrivateFile' @{ Path = $newFile; Bytes = [System.Text.Encoding]::UTF8.GetBytes($text) }
-    [System.IO.File]::Move($newFile, $stateFile, $true)
+    try {
+        Invoke-Private 'Write-StrongboxPrivateFile' @{ Path = $newFile; Bytes = [System.Text.Encoding]::UTF8.GetBytes($text) }
+        [System.IO.File]::Move($newFile, $stateFile, $true)
+    } finally {
+        [System.IO.File]::Delete($newFile)
+    }
+}
+
+function Save-Failure {
+    if ($state) {
+        $state.error = $reason
+        try { Save-State; return } catch { Write-Host 'backup: the state file cannot be written' }
+    }
+    # The last state calls the backup good. Deleting it needs no space and no module.
+    try { [System.IO.File]::Delete($stateFile) } catch { Write-Host 'backup: the last state cannot be deleted' }
+}
+
+function Get-Lock {
+    # Waiting helps only while another program holds the lock: EWOULDBLOCK on Linux, a sharing violation on Windows.
+    $held = $IsWindows ? 0x80070020 : 11
+    $waited = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        try {
+            return [System.IO.FileStream]::new("$states/vaultwarden/backup.lock", 'OpenOrCreate', 'ReadWrite', 'None')
+        } catch {
+            if ($_.Exception.GetBaseException().HResult -ne $held) { throw }
+        }
+        if ($waited.Elapsed.TotalSeconds -ge $lockSeconds) {
+            $script:overtaken = $true
+            Stop-Backup "another backup did not end within $lockSeconds seconds"
+        }
+        Start-Sleep -Milliseconds (Get-Random -Minimum 10 -Maximum 50)
+    }
 }
 
 function Get-Now { [datetime]::UtcNow.ToString('o', [cultureinfo]::InvariantCulture) }
@@ -273,7 +321,10 @@ function Test-LastBackup([string] $Mark, [string] $Fingerprint) {
     if (-not $state.file -or $state.content -cne $Mark -or $state.recipientFingerprint -cne $Fingerprint) { return $false }
     if ("$($state.madeAt)".Split('T')[0] -cne (Get-Now).Split('T')[0]) { return $false }
     $file = "$backups/$($state.file)"
-    [System.IO.File]::Exists($file) -and (Get-FileHashText $file) -ceq $state.sha256
+    if (-not [System.IO.File]::Exists($file)) { return $false }
+    if ((Get-FileHashText $file) -ceq $state.sha256) { return $true }
+    Write-Host "backup: damaged on this device: $($state.file)"
+    $false
 }
 
 function Invoke-Backup {
@@ -341,52 +392,49 @@ function Invoke-Backup {
 }
 
 $lock = $null
-try {
-    if (-not $env:HOME) { Stop-Backup 'HOME is not set' }
-    $here = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($PSCommandPath))
-    $states = "$env:HOME/.local/state/strongbox-lapis"
-    $data = "$env:HOME/.local/share/strongbox-lapis/vaultwarden"
-    $step = 'loading the module'
-    $module = Import-Module "$here/../../../Strongbox/Strongbox.psd1" -PassThru -DisableNameChecking
-
-    # One path for the whole run, also when an update moves the links meanwhile.
-    $programs = foreach ($lane in 'shared', 'vaultwarden') {
-        $current = "$states/$lane/current"
-        if (-not [System.IO.Directory]::Exists($current)) { Stop-Backup "the programs are not here; run install.sh $lane" }
-        $target = [System.IO.Directory]::ResolveLinkTarget($current, $true)
-        "$($target ? $target.FullName : $current)/bin"
-    }
-    $env:PATH = @($programs) + $env:PATH -join [System.IO.Path]::PathSeparator
-    $sqlite = (Get-Command sqlite3 -CommandType Application -ErrorAction Ignore | Select-Object -First 1).Source
-    if (-not $sqlite) { Stop-Backup 'sqlite3 is not here; run install.sh vaultwarden' }
-
-    $step = 'waiting for another backup to end'
-    $lock = Invoke-Private 'Invoke-StrongboxFileRetry' @{
-        Seconds = $lockSeconds
-        What    = 'The lock of the backup'
-        Do      = { [System.IO.FileStream]::new("$states/vaultwarden/backup.lock", 'OpenOrCreate', 'ReadWrite', 'None') }
-    }
-} catch {
-    Write-Host "backup: $($reason ?? "$step failed ($($_.Exception.GetBaseException().GetType().Name))")"
-    exit 1
-}
-
-# Only the holder of the lock uses these folders, so what is there was left by a killed run.
-$workFolders = @(if ($env:XDG_RUNTIME_DIR -and [System.IO.Directory]::Exists($env:XDG_RUNTIME_DIR)) { "$env:XDG_RUNTIME_DIR/strongbox-vaultwarden-backup" }) + "$states/vaultwarden/backup-work"
+$overtaken = $false
+$workFolders = @()
 $work = $null
 $checkKey = $null
 $state = $null
+$stateFile = $null
 $failed = 1
 try {
     try {
+        if (-not $env:HOME) { Stop-Backup 'HOME is not set' }
+        $here = $PSScriptRoot
+        $states = "$env:HOME/.local/state/strongbox-lapis"
+        $data = "$env:HOME/.local/share/strongbox-lapis/vaultwarden"
+        # As in checks/backup. Not from the module, which may be what fails.
+        $stateFile = "$($env:STRONGBOX_HOME ?? "$env:HOME/.strongbox")/vaultwarden-backup-state.json"
+
+        $step = 'waiting for another backup to end'
+        $lock = Get-Lock
+        # Only the holder of the lock uses these folders, so what is there was left by a killed run.
+        $workFolders = @(if ($env:XDG_RUNTIME_DIR -and [System.IO.Directory]::Exists($env:XDG_RUNTIME_DIR)) { "$env:XDG_RUNTIME_DIR/strongbox-vaultwarden-backup" }) + "$states/vaultwarden/backup-work"
         $step = 'removing what a killed run left'
         Remove-PlainCopy
+
+        $step = 'loading the module'
+        $module = Import-Module "$here/../../../Strongbox/Strongbox.psd1" -PassThru -DisableNameChecking
         $step = 'reading the last state'
-        $stateFile = Invoke-Private 'Get-StrongboxLocalPath' @{ Item = 'vaultwarden-backup-state.json' }
+        $state = Read-State
         $backups = Invoke-Private 'Get-StrongboxLocalPath' @{ Item = 'backups' }
         if (-not [System.IO.Directory]::Exists($backups)) { $null = Invoke-Private 'New-StrongboxPrivateFolder' @{ Path = $backups } }
         foreach ($left in [System.IO.Directory]::GetFiles($backups, 'vaultwarden-*.tmp')) { [System.IO.File]::Delete($left) }
-        $state = Read-State
+
+        $step = 'looking for the programs'
+        # One path for the whole run, also when an update moves the links meanwhile.
+        $programs = foreach ($lane in 'shared', 'vaultwarden') {
+            $current = "$states/$lane/current"
+            if (-not [System.IO.Directory]::Exists($current)) { Stop-Backup "the programs are not here; run install.sh $lane" }
+            $target = [System.IO.Directory]::ResolveLinkTarget($current, $true)
+            "$($target ? $target.FullName : $current)/bin"
+        }
+        $env:PATH = @($programs) + $env:PATH -join [System.IO.Path]::PathSeparator
+        $sqlite = (Get-Command sqlite3 -CommandType Application -ErrorAction Ignore | Select-Object -First 1).Source
+        if (-not $sqlite) { Stop-Backup 'sqlite3 is not here; run install.sh vaultwarden' }
+
         $failed = Invoke-Backup
     } finally {
         Remove-PlainCopy
@@ -396,14 +444,12 @@ try {
     $inner = $_.Exception.GetBaseException()
     # The text of an unforeseen error can hold a path or an address.
     if (-not $reason) {
-        $reason = Test-FullDisk $inner.Message ? "there is no space left ($step)" : "$step failed ($($inner.GetType().Name))"
+        $reason = (Test-FullDisk $inner.Message) ?"there is no space left ($step)" : "$step failed ($($inner.GetType().Name))"
     }
     Write-Host "backup: $reason"
-    if ($state) {
-        $state.error = $reason
-        try { Save-State } catch { Write-Host 'backup: the state file cannot be written' }
-    }
+    # The run that holds the lock gives the verdict.
+    if ($stateFile -and -not $overtaken) { Save-Failure }
 } finally {
-    $lock.Dispose()
+    if ($lock) { $lock.Dispose() }
 }
 exit ($failed ? 1 : 0)
