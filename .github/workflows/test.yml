@@ -561,9 +561,23 @@ jobs:
           plain=("$XDG_RUNTIME_DIR/strongbox-vaultwarden-backup" "$lanes/vaultwarden/backup-work")
           address=https://localhost:$(cat deploy/lapis/vaultwarden/port)
           token=''
+          # Prints the answer. Any status but 200 fails, and the log shows it with the answer.
           ask() {
-            curl -s -f -m 20 --cacert "$HOME/.local/share/strongbox-lapis/tls/ca.pem" \
-              -H "Authorization: Bearer $token" "${@:2}" "$address$1"
+            local answer status
+            answer=$(curl -sS -m 20 --cacert "$HOME/.local/share/strongbox-lapis/tls/ca.pem" -w '\n%{http_code}' \
+              -H "Authorization: Bearer $token" "${@:2}" "$address$1") || true
+            status=${answer##*$'\n'}
+            answer=${answer%$'\n'*}
+            if [ "$status" != 200 ]; then
+              echo "$1 gives $status: ${answer:0:1000}" >&2
+              return 1
+            fi
+            printf '%s\n' "$answer"
+          }
+          # What the unit and systemd wrote about it. -a shows also what journalctl calls blob data.
+          journal() {
+            sudo journalctl --sync
+            sudo journalctl -a --no-pager "_UID=$(id -u)" "_SYSTEMD_USER_UNIT=$unit" + "_UID=$(id -u)" "USER_UNIT=$unit"
           }
           json=(-H 'Content-Type: application/json')
           save_login() {
@@ -602,21 +616,23 @@ jobs:
           ls -l "$HOME/.strongbox/local"
 
           # A login with an attachment.
-          token=$(ask /identity/connect/token --data-urlencode username=made-up@example.com \
+          token=$(ask /identity/connect/token -H 'Bitwarden-Client-Version: 2026.12.0' \
+            --data-urlencode username=made-up@example.com \
             --data-urlencode password=bWFkZSB1cA== -d grant_type=password -d client_id=web \
             -d 'scope=api offline_access' -d device_identifier=00000000-0000-4000-8000-000000000001 \
             -d device_name=made-up -d device_type=9 | jq -er .access_token) || fail 'no sign-in'
           login=$(save_login | jq -er .id) || fail 'no login was saved'
           head -c 100000 /dev/urandom >"$RUNNER_TEMP/attachment"
           url=$(ask "/api/ciphers/$login/attachment/v2" "${json[@]}" \
-            -d '{ "key": "2.bWFkZQ==|dXA=|dXA=", "fileName": "2.bWFkZQ==|dXA=|dXA=", "fileSize": 100000 }' | jq -er .url)
+            -d '{ "key": "2.bWFkZQ==|dXA=|dXA=", "fileName": "2.bWFkZQ==|dXA=|dXA=", "fileSize": 100000 }' | jq -er .url) ||
+            fail 'no attachment was announced'
           ask "/api$url" -F "data=@$RUNNER_TEMP/attachment;filename=2.bWFkZQ==|dXA=|dXA=" || fail 'no attachment was saved'
 
           # While logins are being saved.
-          count() { "$sqlite" "$1/db.sqlite3" 'SELECT count(*) FROM ciphers'; }
+          count() { "$sqlite" -cmd '.timeout 5000' "$1/db.sqlite3" 'SELECT count(*) FROM ciphers'; }
           before=$(count "$data")
           touch "$RUNNER_TEMP/saving"
-          while [ -e "$RUNNER_TEMP/saving" ]; do save_login >/dev/null || true; done &
+          while [ -e "$RUNNER_TEMP/saving" ]; do save_login >/dev/null || sleep 1; done &
           saving=$!
           back_up || fail 'no backup is made'
           rm "$RUNNER_TEMP/saving"
@@ -670,7 +686,7 @@ jobs:
           cat /dev/zero >"$full/filler" || true
           fails 'broke off'
           [ ! -e "$state" ] || fail 'the last state stays'
-          sudo journalctl --no-pager _UID="$(id -u)" -n 20 | grep 'there is no space left (saving the state)' ||
+          journal | grep 'there is no space left (saving the state)' ||
             fail 'it was not the full disk'
           sudo umount "$backups"
           sudo umount "$full"
@@ -700,11 +716,61 @@ jobs:
           says bad 'broke off'
           back_up || fail 'the run after it'
           says ok '1 places'
+          known() { journal | grep -c 'known from vaultwarden-backup-state.json.broke-off' || true; }
+          [ "$(known)" -eq 1 ] || fail 'the run after it does not say where it knows the last file from'
+
+          # A place that hangs: an rclone that does nothing and does not end at the first signal. The
+          # set `shared` is a folder of links meanwhile.
+          save_login >/dev/null
+          hung=$RUNNER_TEMP/hung
+          mkdir -p "$hung/bin"
+          ln -s "$shared"/* "$hung/bin/"
+          ln -s "$(readlink -e "$lanes/shared/current/share")" "$hung/share"
+          rm "$hung/bin/rclone"
+          printf '#!/bin/sh\ntrap "" TERM\nexec sleep 1000\n' >"$hung/bin/rclone"
+          chmod +x "$hung/bin/rclone"
+          mv "$lanes/shared/current" "$lanes/shared/current.kept"
+          ln -s "$hung" "$lanes/shared/current"
+          drop_in=$HOME/.config/systemd/user/$unit.d
+          mkdir "$drop_in"
+          printf '[Service]\nTimeoutStartSec=15s\nTimeoutStopSec=3s\n' >"$drop_in/short.conf"
+          systemctl --user daemon-reload
+          made=$(files)
+          for run in first second; do
+            fails 'broke off'
+            [ "$(systemctl --user show -p Result --value "$unit")" = timeout ] || fail "the $run run did not time out"
+            [ "$(files)" -eq $((made + 1)) ] || fail "not one new file after the $run run that hangs"
+          done
+          [ "$(known)" -eq 2 ] || fail 'the second run does not say where it knows the last file from'
+          back_up --no-block
+          for _ in $(seq 100); do
+            if [ -e "$state" ]; then break; fi
+            sleep 0.1
+          done
+          says bad 'not reached since a run that broke off'
+          systemctl --user stop "$unit"
+          says bad 'broke off'
+          [ ! -e "$state" ] || fail 'a stopped run leaves its state'
+          nothing_plain || fail 'a stopped run leaves a plain copy'
+          rm "$lanes/shared/current" "$drop_in/short.conf"
+          mv "$lanes/shared/current.kept" "$lanes/shared/current"
+          rmdir "$drop_in"
+          systemctl --user daemon-reload
+          back_up || fail 'the run after the stop'
+          says ok '1 places'
+          [ "$(files)" -eq $((made + 1)) ] || fail 'the run after the stop makes another file'
           [ "$(find "$place" -name '*.age' | wc -l)" -eq "$(files)" ] || fail 'the place lacks a file'
           bash deploy/lapis/shared/write-health
-          jq -e '.checks[] | select(.name == "vaultwarden/backup") | .level == "ok"' "$HOME/.local/state/strongbox-lapis/health.json"
-          sudo journalctl --no-pager _UID="$(id -u)" | grep 'backup: ' | tee "$RUNNER_TEMP/said"
-          ! grep -e example -e made-up -e "$place" "$RUNNER_TEMP/said" "$state" || fail 'a name is in the log or the state'
+          jq -e '.checks[] | select(.name == "vaultwarden/backup") | .level == "ok"' "$HOME/.local/state/strongbox-lapis/health.json" ||
+            fail 'the health file does not say ok'
+
+          # Every line of the unit, also what pwsh writes by itself and what systemd says.
+          journal >"$RUNNER_TEMP/said"
+          grep 'backup: ' "$RUNNER_TEMP/said" || fail 'the journal has no line of the script'
+          # Without the settings file pwsh would write its errors and scripts there.
+          ! grep -e Command_Health -e ScriptBlock "$RUNNER_TEMP/said" || fail 'pwsh keeps a journal of its own'
+          ! grep -e example -e made-up -e bWFkZ -e 'dXA=' -e "$login" -e "$place" -e age1 -e SECRET-KEY "$RUNNER_TEMP/said" "$state" ||
+            fail 'a name, an address or a key is in the journal or the state'
           systemctl --user start backup-vaultwarden.timer
 
       - name: Keep the tunnel in a network of its own with the real bubblewrap and pasta

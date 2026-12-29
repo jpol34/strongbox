@@ -3,13 +3,14 @@
 # Makes one encrypted file of everything Vaultwarden needs to come back, opens it, compares it, and
 # hands it to every backup place. backup-vaultwarden.service runs it with the pwsh of the set
 # `shared`:
-#     ~/.local/state/strongbox-lapis/shared/current/bin/pwsh -NoProfile -File <this file>
+#     ~/.local/state/strongbox-lapis/shared/current/bin/pwsh -NoProfile -SettingsFile <powershell.config.json> -File <this file>
 #
 # A run makes a file when something changed since the last one, and at least one a day. Any other run
-# confirms by hash that the last file is still here and at each place. Exit code 1 means that
+# confirms by hash that the last file is still here and at each place. Exit code 20 means that
 # something failed; ~/.strongbox/vaultwarden-backup-state.json then says what, for the check. Where
-# that cannot be said, the file is deleted, so that it never calls a failed run good. The unit does
-# the same after a run that was killed.
+# that cannot be said, the file is set aside as <name>.broke-off, so that it never calls a failed run
+# good, and the next run still knows the last backup. The unit does the same after any other code
+# than 0 and 20, as after a kill or a script that pwsh cannot read.
 #
 # Names, addresses and what other programs print never reach the output or the state file.
 $ErrorActionPreference = 'Stop'
@@ -22,6 +23,7 @@ $env:LD_PRELOAD = $null
 $mostMemory = 128MB
 $spare = 100MB # what a run leaves free on the disk
 $lockSeconds = 600 # a second run waits this long for the first
+$failedCode = 20 # the unit knows it too; pwsh, shells and systemd give it no meaning
 # What counts as a change. Without `devices`, whose times move whenever an app refreshes its sign-in.
 $tables = 'ciphers', 'folders', 'folders_ciphers', 'attachments', 'sends', 'users', 'twofactor'
 
@@ -226,7 +228,8 @@ function New-Backup([string[]] $Recipients) {
         try { $file.Flush($true) } finally { $file.Dispose() }
         if (-not $IsWindows) { [System.IO.File]::SetUnixFileMode($newFile, 'UserRead, UserWrite') }
         # The hash comes first, so a file with its final name always has one.
-        [System.IO.File]::WriteAllText("$backups/$name.sha256", "$sha256  $name`n")
+        # Both are flushed, because after a power cut a file without its hash counts as damaged.
+        Invoke-Private 'Write-StrongboxPrivateFile' @{ Path = "$backups/$name.sha256"; Bytes = [System.Text.Encoding]::ASCII.GetBytes("$sha256  $name`n") }
         [System.IO.File]::Move($newFile, "$backups/$name", $false)
     } finally {
         [System.IO.File]::Delete($newFile)
@@ -260,7 +263,9 @@ function Send-ToPlace([object] $Place, [string] $Name, [string] $Sha256) {
 }
 
 function Read-State {
-    $read = try { Invoke-Private 'ConvertFrom-StrongboxJson' @{ Text = [System.IO.File]::ReadAllText($stateFile) } } catch { $null }
+    $brokeOff = -not [System.IO.File]::Exists($stateFile) -and [System.IO.File]::Exists($asideFile)
+    $from = $brokeOff ? $asideFile : $stateFile
+    $read = try { Invoke-Private 'ConvertFrom-StrongboxJson' @{ Text = [System.IO.File]::ReadAllText($from) } } catch { $null }
     $state = [ordered]@{ format = 1; file = $null; sha256 = $null; madeAt = $null; lastVerifiedAt = $null; recipientFingerprint = $null; content = $null; error = $null; places = [ordered]@{} }
     # A damaged file counts as none, and then a new backup is made.
     if ($read -isnot [System.Management.Automation.PSCustomObject] -or $read.format -ne 1) { return $state }
@@ -270,8 +275,11 @@ function Read-State {
     if ($read.places -is [System.Management.Automation.PSCustomObject]) {
         foreach ($place in $read.places.PSObject.Properties) {
             $state.places[$place.Name] = [ordered]@{ file = $place.Value.file; lastVerifiedAt = $place.Value.lastVerifiedAt; error = $place.Value.error }
+            # This run saves its state before it reaches the places, and one of them may be why the last run hung.
+            if ($brokeOff) { $state.places[$place.Name].error ??= 'not reached since a run that broke off' }
         }
     }
+    if ($brokeOff) { Write-Host "backup: the last run broke off, so the last backup is known from $([System.IO.Path]::GetFileName($asideFile))" }
     $state
 }
 
@@ -282,18 +290,28 @@ function Save-State {
     try {
         Invoke-Private 'Write-StrongboxPrivateFile' @{ Path = $newFile; Bytes = [System.Text.Encoding]::UTF8.GetBytes($text) }
         [System.IO.File]::Move($newFile, $stateFile, $true)
+        [System.IO.File]::Delete($asideFile)
     } finally {
         [System.IO.File]::Delete($newFile)
     }
 }
 
 function Save-Failure {
+    # Returns whether the state no longer calls the backup good.
     if ($state) {
         $state.error = $reason
-        try { Save-State; return } catch { Write-Host 'backup: the state file cannot be written' }
+        try { $null = Save-State; return $true } catch { Write-Host 'backup: the state file cannot be written' }
     }
-    # The last state calls the backup good. Deleting it needs no space and no module.
-    try { [System.IO.File]::Delete($stateFile) } catch { Write-Host 'backup: the last state cannot be deleted' }
+    # Setting it aside needs no space and no module.
+    try {
+        if ([System.IO.File]::Exists($stateFile)) {
+            try { [System.IO.File]::Move($stateFile, $asideFile, $true) } catch { [System.IO.File]::Delete($stateFile) }
+        }
+        $true
+    } catch {
+        Write-Host 'backup: the last state cannot be set aside'
+        $false
+    }
 }
 
 function Get-Lock {
@@ -359,17 +377,19 @@ function Invoke-Backup {
     }
     # Before the places, which can take long.
     Remove-PlainCopy
+    $places = @($config.places | Where-Object direction -CNE 'fetch')
+    foreach ($id in @($state.places.get_Keys())) { if ($id -cnotin $places.id) { $state.places.Remove($id) } }
+    # A new place is in the state before it is reached, so the check sees it when the run hangs there.
+    foreach ($place in $places) { $state.places[$place.id] ??= [ordered]@{ file = $null; lastVerifiedAt = $null; error = $null } }
     $script:step = 'saving the state'
     $state.lastVerifiedAt = Get-Now
     $state.error = $null
     Save-State
 
     $script:step = 'reaching the places'
-    $places = @($config.places | Where-Object direction -CNE 'fetch')
-    foreach ($id in @($state.places.get_Keys())) { if ($id -cnotin $places.id) { $state.places.Remove($id) } }
     $failed = 0
     foreach ($place in $places) {
-        $entry = $state.places[$place.id] ?? ($state.places[$place.id] = [ordered]@{ file = $null; lastVerifiedAt = $null; error = $null })
+        $entry = $state.places[$place.id]
         $entry.error = try { Send-ToPlace -Place $place -Name $state.file -Sha256 $state.sha256 } catch {
             switch -Wildcard ($_.FullyQualifiedErrorId) {
                 'StrongboxSignInExpired*' { 'sign in to Google Drive again' }
@@ -398,6 +418,7 @@ $work = $null
 $checkKey = $null
 $state = $null
 $stateFile = $null
+$told = $true
 $failed = 1
 try {
     try {
@@ -407,6 +428,7 @@ try {
         $data = "$env:HOME/.local/share/strongbox-lapis/vaultwarden"
         # As in checks/backup. Not from the module, which may be what fails.
         $stateFile = "$($env:STRONGBOX_HOME ?? "$env:HOME/.strongbox")/vaultwarden-backup-state.json"
+        $asideFile = "$stateFile.broke-off"
 
         $step = 'waiting for another backup to end'
         $lock = Get-Lock
@@ -448,8 +470,8 @@ try {
     }
     Write-Host "backup: $reason"
     # The run that holds the lock gives the verdict.
-    if ($stateFile -and -not $overtaken) { Save-Failure }
+    if (-not $overtaken) { $told = $stateFile -and (Save-Failure) }
 } finally {
     if ($lock) { $lock.Dispose() }
 }
-exit ($failed ? 1 : 0)
+exit ($failed ? ($told ? $failedCode : 1) : 0)

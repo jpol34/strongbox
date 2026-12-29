@@ -27,6 +27,10 @@ cp -r "$repo/deploy/lapis/shared" "$repo/deploy/lapis/vaultwarden" "$repo/deploy
 script=$work/checkout/deploy/lapis/vaultwarden/backup.ps1
 check=$work/checkout/deploy/lapis/vaultwarden/checks/backup
 unit=$work/checkout/deploy/lapis/vaultwarden/units/backup-vaultwarden.service
+settings=$work/checkout/deploy/lapis/vaultwarden/powershell.config.json
+start=(pwsh -NoProfile -NonInteractive)
+# On Windows the settings file of pwsh may be what lets it run scripts at all.
+[ -n "$windows" ] || start+=(-SettingsFile "$settings")
 
 # The real age. $work/age-mode changes what it does when it encrypts:
 #   full  the disk is full after some bytes
@@ -61,7 +65,8 @@ case "$(cat "$work/age-mode" 2>/dev/null)" in
     *) exec "$real" "$@" ;;
 esac
 STUB
-# Each remote is a folder. $work/mode-<remote> is `away` or `expired`.
+# Each remote is a folder. $work/mode-<remote> is `away`, `expired` or `hang`, which makes $work/held
+# and waits until that is gone.
 cat >"$work/tools/rclone" <<STUB
 #!/usr/bin/env bash
 work='$work'
@@ -79,6 +84,11 @@ done
 case "$(cat "$work/mode-$remote" 2>/dev/null)" in
     away) echo 'dial tcp: lookup made-up-host: no such host' >&2; exit 1 ;;
     expired) echo 'oauth2: invalid_grant for made-up-host' >&2; exit 1 ;;
+    hang)
+        touch "$work/held"
+        while [ -e "$work/held" ]; do sleep 0.1; done
+        exit 1
+        ;;
 esac
 file=${paths[0]}
 case "$command" in
@@ -200,7 +210,7 @@ fresh() {
     printf 'made-up icon' >"$data/icon_cache/example.com.png"
 }
 run() {
-    pwsh -NoProfile -NonInteractive -File "$script" >"$work/out" 2>&1
+    "${start[@]}" -File "$script" >"$work/out" 2>&1
     code=$?
     cat "$work/out" >>"$work/all-output"
     cat "$state" >>"$work/all-output" 2>/dev/null
@@ -208,7 +218,7 @@ run() {
 }
 fails() {
     run
-    [ "$code" -eq 1 ] || { echo "  it ended with $code"; return 1; }
+    [ "$code" -eq 20 ] || { echo "  it ended with $code"; return 1; }
 }
 count() { find "${1:-$backups}" -maxdepth 1 -name 'vaultwarden-*.tar.age' 2>/dev/null | wc -l; }
 says() { grep -qF -- "$1" "$work/out"; }
@@ -487,7 +497,9 @@ check "no module: it fails" fails
 check "and says so" says 'loading the module failed'
 check "the check is bad" health bad 'broke off'
 mv "$manifest.away" "$manifest"
+files=$(count)
 good_again 'with the module'
+check "it knows the last file, and makes no other" [ "$(count)" -eq "$files" ]
 rm "$lanes/vaultwarden/backup.lock"
 mkdir "$lanes/vaultwarden/backup.lock"
 check "a lock that cannot be opened: it fails at once" fails
@@ -508,17 +520,68 @@ fi
 after_run() {
     EXIT_CODE=$1 EXIT_STATUS=$2 sh -c "$(sed -n "s/^ExecStopPost=-sh -c '\(.*\)'\$/\1/p" "$unit" | sed 's/\$\$/$/g')"
 }
-check "the unit starts this script" grep -q '^ExecStart=.* -File "%Y/\.\./backup\.ps1"$' "$unit"
+check "the unit starts this script with these settings" \
+    grep -q '^ExecStart=.* -SettingsFile "%Y/\.\./powershell\.config\.json" -File "%Y/\.\./backup\.ps1"$' "$unit"
+if [ -z "$windows" ]; then
+    # Only the pwsh of Linux has this log.
+    level=$("${start[@]}" -Command '
+        $config = [psobject].Assembly.GetType("System.Management.Automation.Configuration.PowerShellConfig")
+        $instance = $config.GetField("Instance", [System.Reflection.BindingFlags]"Static, NonPublic").GetValue($null)
+        "$($config.GetMethod("GetLogLevel", [System.Reflection.BindingFlags]"Instance, NonPublic").Invoke($instance, $null))"')
+    check "with them pwsh writes no errors to the journal: $level" [ "$level" = LogAlways ]
+fi
 after_run exited 0
 check "a run that ended well keeps its state" health ok
-after_run exited 1
-check "one that failed too" health ok
+after_run exited 20
+check "one that failed and said so too" health ok
+
+# A script that pwsh cannot read, as after a merge that left its marks.
+files=$(count)
+whole=$script
+script=${script%/*}/unreadable.ps1
+{ echo '<<<<<<< HEAD'; cat "$whole"; } >"$script"
+run
+script=$whole
+check "pwsh ends with a code of its own: $code" [ "$code" -ne 0 -a "$code" -ne 20 ]
+check "until then the check is good" health ok
+after_run exited "$code"
+check "then it is bad" health bad 'broke off'
+good_again 'with the right script'
+check "it says where it knows the last file from" says 'known from vaultwarden-backup-state.json.broke-off'
+check "it makes no other" [ "$(count)" -eq "$files" ]
+check "nothing is set aside any more" [ ! -e "$state.broke-off" ]
+good_again 'once more'
+check "it does not say it again" not says 'broke off'
+
+# Runs that are ended while a place hangs. The state does not know the place yet.
+hung() {
+    "${start[@]}" -File "$script" >"$work/out" 2>&1 &
+    pid=$!
+    running+=("$pid")
+    check "$1: it hangs at the place" eventually [ -e "$work/held" ]
+    check "$1: the check names the place meanwhile" health bad "$2"
+    kill -KILL "$pid"
+    wait "$pid" 2>/dev/null
+    rm "$work/held"
+    after_run killed TERM
+    check "$1: then the check is bad" health bad 'broke off'
+    check "$1: one new file in all" [ "$(count)" -eq $((files + 1)) ]
+    [ -z "$windows" ] || sleep 2
+}
+sql "UPDATE ciphers SET data = 'changed for a slow place' WHERE uuid = 'login-1'"
+edit 'del(.places["rclone-0000000a"])'
+echo hang >"$work/mode-made-up-one"
+hung 'a new place' 'rclone-0000000a was never confirmed'
+hung 'again' 'rclone-0000000a: not reached since a run that broke off'
+rm "$work/mode-made-up-one"
+good_again 'the place answers'
+check "still one new file" [ "$(count)" -eq $((files + 1)) ]
 
 # One that waits for the lock too long, and the kill of the one that holds it.
 sed 's/^\$lockSeconds = 600 /$lockSeconds = 1 /' "$script" >"${script%/*}/impatient.ps1"
 sql "UPDATE ciphers SET data = 'changed again' WHERE uuid = 'login-1'"
 echo hold >"$work/age-mode"
-pwsh -NoProfile -NonInteractive -File "$script" >"$work/out-2" 2>&1 &
+"${start[@]}" -File "$script" >"$work/out-2" 2>&1 &
 holder=$!
 running+=("$holder")
 check "a run holds the lock" eventually [ -e "$work/held" ]
@@ -541,7 +604,7 @@ check "a pwsh that does not start is bad too" health bad 'broke off'
 
 # Two at once.
 fresh
-pwsh -NoProfile -NonInteractive -File "$script" >"$work/out-2" 2>&1 &
+"${start[@]}" -File "$script" >"$work/out-2" 2>&1 &
 second=$!
 running+=("$second")
 check "one of two at once ends well" run
@@ -552,7 +615,7 @@ check "nothing plain is left" nothing_plain
 # A killed run, with the plain copy in memory, and one too large for that.
 killed() {
     echo hold >"$work/age-mode"
-    pwsh -NoProfile -NonInteractive -File "$script" >"$work/out" 2>&1 &
+    "${start[@]}" -File "$script" >"$work/out" 2>&1 &
     pid=$!
     running+=("$pid")
     check "$1: it runs" eventually [ -e "$work/held" ]

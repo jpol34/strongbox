@@ -4,11 +4,14 @@ Description=Back up Vaultwarden, checked and encrypted
 [Service]
 Type=oneshot
 # %Y is the folder of this file in the checkout, also where systemd finds it through a link.
-ExecStart="%h/.local/state/strongbox-lapis/shared/current/bin/pwsh" -NoProfile -NonInteractive -File "%Y/../backup.ps1"
+# The settings file turns off the lines that pwsh itself writes to the journal. They hold the text of
+# each error, with names and addresses.
+ExecStart="%h/.local/state/strongbox-lapis/shared/current/bin/pwsh" -NoProfile -NonInteractive -SettingsFile "%Y/../powershell.config.json" -File "%Y/../backup.ps1"
 # A killed run leaves its plain copies. While another run holds the lock, they are that run's.
 ExecStopPost=-flock --nonblock "%h/.local/state/strongbox-lapis/vaultwarden/backup.lock" rm -rf "%t/strongbox-vaultwarden-backup" "%h/.local/state/strongbox-lapis/vaultwarden/backup-work"
-# A run that did not end by itself cannot take back the last verdict, so it goes with the state file.
-ExecStopPost=-sh -c '[ "$$EXIT_CODE" = exited ] && [ "$$EXIT_STATUS" -le 1 ] || rm -f "$${STRONGBOX_HOME-$$HOME/.strongbox}/vaultwarden-backup-state.json"'
+# Only 0 and 20 are the script's own word. After anything else, also the 1 of pwsh, the last verdict is
+# set aside, where the next run still finds which file was made last.
+ExecStopPost=-sh -c 'case "$$EXIT_CODE:$$EXIT_STATUS" in exited:0|exited:20) exit;; esac; state="$${STRONGBOX_HOME-$$HOME/.strongbox}/vaultwarden-backup-state.json"; [ ! -e "$$state" ] || mv -f "$$state" "$$state.broke-off" || rm -f "$$state"'
 # Less than the hour of the timer. What is not sent by then goes with the next run.
 TimeoutStartSec=45min
 

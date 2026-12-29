@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Says whether the last backup of Vaultwarden went well and is confirmed here and at each place.
-# `backup.ps1` writes the state file that this reads, one field to a line. The file is deleted when a
-# run was killed or could not write it.
+# `backup.ps1` writes the state file that this reads, one field to a line. The file is set aside as
+# <name>.broke-off when a run was killed or could not write it.
 set -uo pipefail
 export LC_ALL=C
 
@@ -10,6 +10,8 @@ state=${STRONGBOX_HOME-$HOME/.strongbox}/vaultwarden-backup-state.json
 
 [ -e "$HOME/.local/state/strongbox-lapis/vaultwarden/current" ] ||
     { echo 'note Vaultwarden is not installed on this device'; exit; }
+[ -e "$state" ] || [ ! -e "$state.broke-off" ] ||
+    { echo 'bad the last run of the backup broke off; see journalctl --user -u backup-vaultwarden'; exit; }
 [ -e "$state" ] ||
     { echo 'bad Vaultwarden was never backed up, or the last run broke off; see journalctl --user -u backup-vaultwarden, or run install.sh vaultwarden'; exit; }
 
