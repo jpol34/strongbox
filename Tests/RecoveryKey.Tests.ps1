@@ -290,20 +290,20 @@ Describe 'The recovery key' {
         $seen.Saves | Should -Be $true
     }
 
-    It 'says after a failed save which sheets to destroy and which to keep' {
+    It 'says after a failed save which key to cross out and which sheets to keep' {
         Mock -ModuleName Strongbox Save-StrongboxRecoveryPublicKey { throw 'the disk is full' }
         $run = Invoke-AtTerminal '', $same, $same { Add-Key }
         $run.Failure.Exception.Message | Should -Match 'the disk is full'
-        $run.Screen | Should -Match 'sheets you just wrote open nothing: destroy them'
+        $run.Screen | Should -Match 'key you just wrote down opens nothing: cross it out'
         $run.Screen | Should -Not -Match 'still counts'
 
         $old = New-TestKey
         Mock -ModuleName Strongbox Get-StrongboxBackupConfig { [pscustomobject]@{ recoveryPublicKey = $old.Public } }
         $run = Invoke-AtTerminal '', $same, $same { Add-Key -Replace }
-        $run.Screen | Should -Match "destroy them.*$(Get-Fingerprint $old.Public) still counts: keep its sheets"
+        $run.Screen | Should -Match "cross it out.*$(Get-Fingerprint $old.Public) still counts: keep its sheets"
     }
 
-    It 'has no sheet destroyed when it is not known whether the key was saved' {
+    It 'has no key crossed out when it is not known whether the key was saved' {
         InModuleScope Strongbox {
             Mock Get-StrongboxBackupConfig { [pscustomobject]@{ recoveryPublicKey = 'age1madeup' } }
             Get-StrongboxSheetAdvice -PublicKey 'age1madeup' | Should -Match 'Keep all sheets'

@@ -234,10 +234,12 @@ function Update-StrongboxBackupConfig {
         $configUpdate.Saved = $true
     } finally {
         try {
-            if ($Undo -and -not $configUpdate.Saved) { $null = & $Undo }
-            [System.IO.File]::Delete($configUpdate.New)
+            if ($Undo -and -not $configUpdate.Saved) {
+                # The first error is the one to report.
+                try { $null = & $Undo } catch { Write-Warning "What was changed beside the backup settings could not be put back: $_" -WarningAction Continue }
+            }
         } finally {
-            $configUpdate.Lock.Dispose()
+            try { [System.IO.File]::Delete($configUpdate.New) } finally { $configUpdate.Lock.Dispose() }
         }
     }
 }

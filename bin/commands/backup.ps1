@@ -36,7 +36,7 @@
             }
             $made = New-StrongboxRecoveryKey -Replace:($more -contains '--replace')
             if (-not $made) {
-                Write-Host 'Stopped. Nothing was saved, and the key you were shown opens nothing. Destroy what you just wrote down.' -ForegroundColor Red
+                Write-Host 'Stopped. Nothing was saved, and the key you were shown opens nothing. Cross out what you just wrote down.' -ForegroundColor Red
                 if ($more -contains '--replace') { Write-Host 'A key from before still counts: keep its sheets.' }
                 exit 1
             }

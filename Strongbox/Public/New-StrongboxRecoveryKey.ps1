@@ -65,7 +65,7 @@ function Get-StrongboxSheetAdvice {
     if (-not $now -or $now.recoveryPublicKey -ceq $PublicKey) {
         return "The new key may have been saved or not. Keep all sheets, old and new, until 'strongbox backup key --check' tells which one is right."
     }
-    'The new key was not saved. The sheets you just wrote open nothing: destroy them.'
+    'The new key was not saved. The key you just wrote down opens nothing: cross it out on every sheet.'
     if ($now.recoveryPublicKey) { "The key with the fingerprint $(Get-StrongboxKeyFingerprint $now.recoveryPublicKey) still counts: keep its sheets." }
 }
 

@@ -479,6 +479,16 @@ Import-Module $ModuleFile -DisableNameChecking
         Update-Config { param($config) $config }
         & stat -c '%a' $file | Should -BeExactly '600'
     }
+
+    It 'reports the first error when the undo fails too, and leaves no lock and no file' {
+        InModuleScope Strongbox {
+            Mock Move-StrongboxManifestFile { throw 'the first error' }
+            { Update-StrongboxBackupConfig -Edit { param($config) $config } -Undo { throw 'the second' } 3>$null } | Should -Throw '*the first error*'
+            Mock Move-StrongboxManifestFile { [System.IO.File]::Move($From, $To, $Overwrite) }
+            Get-StrongboxLocalPath -Item 'backup-config.json.tmp' | Should -Not -Exist
+            { Update-StrongboxBackupConfig -Edit { param($config) $config } } | Should -Not -Throw
+        }
+    }
 }
 
 Describe 'Invoke-StrongboxTool' {
