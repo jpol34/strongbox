@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Says whether the tunnel runs and is connected to Cloudflare, and why not. Also says when
+# Cloudflare gave it a route to something else than the ports of our lanes. Such a route reaches
+# nothing (own-network), but somebody else may have made it. A route without a check of the
+# certificate would trust whatever program takes the port while Vaultwarden is down.
+# Routes of a private network cannot be seen from this device, so this check stays ok with one. They
+# are listed at Cloudflare, and own-network limits them too.
+set -uo pipefail
+export LC_ALL=C
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P) || exit 1
+unit=strongbox-tunnel.service
+state=$HOME/.local/state/strongbox-lapis/tunnel
+
+if [ ! -e "$HOME/.config/systemd/user/$unit" ]; then
+    # start makes the folder, so without it the tunnel never ran here.
+    if [ -e "$state" ]; then echo "bad $unit is not linked; run install.sh tunnel"
+    else echo 'note the tunnel is not installed on this device'; fi
+    exit
+fi
+command -v curl >/dev/null || { echo 'bad curl is missing on this device'; exit; }
+active=$(systemctl --user show -p ActiveState --value "$unit" 2>/dev/null) ||
+    { echo 'bad systemctl --user does not answer'; exit; }
+metrics=http://$(<"$here/metrics-address")
+ready=$(curl -q -s --noproxy '*' --max-time 5 -o /dev/null -w '%{http_code}' "$metrics/ready")
+
+check_routes() {
+    local ours='http_status:[0-9]+' here_only='(localhost|127\.0\.0\.1)' settings routes
+    [ ! -r "$here/../vaultwarden/port" ] || ours+="|https://$here_only:$(<"$here/../vaultwarden/port")"
+    [ ! -r "$here/../strongbox/port" ] || ours+="|https?://$here_only:$(<"$here/../strongbox/port")"
+    settings=$(curl -q -s --noproxy '*' --max-time 5 "$metrics/config" | tr -d '\0')
+    routes=$(grep -o '"service":"[^"]*"' <<<"$settings")
+    if [ -z "$routes" ]; then
+        echo 'note the tunnel is connected to Cloudflare and does not say its routes'
+    elif grep -qvxE "\"service\":\"($ours)\"" <<<"$routes"; then
+        echo 'bad Cloudflare gives the tunnel a route that is not ours; look at its routes and at who can sign in'
+    elif grep -qiE '"noTLSVerify" *: *true' <<<"$settings"; then
+        echo 'bad Cloudflare gives the tunnel a route with certificate checking off; turn it on for that route'
+    else
+        echo 'ok the tunnel is connected to Cloudflare'
+    fi
+}
+
+if [ "$active" = active ] && [ "$ready" = 200 ]; then
+    check_routes
+elif [ -s "$state/reason" ]; then
+    echo "bad $(head -n 1 "$state/reason")"
+elif [ "$active" != active ]; then
+    echo "bad the tunnel does not run; see journalctl --user -u $unit"
+elif [ "$ready" = 503 ]; then
+    echo 'bad the tunnel has no connection to Cloudflare; the network may be away, or its addresses are no longer those in own-network'
+else
+    echo 'bad the tunnel runs and does not say whether it is connected'
+fi

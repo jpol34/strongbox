@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+# own-network --port <number>... [--metrics <address:port>] [--show <path>]... -- <program> [argument]...
+# Runs a program with a network and a file tree of its own, without root. bubblewrap makes both and
+# pasta joins the network from outside. Out of there the program reaches:
+#   - each --port on 127.0.0.1, which is the same port of this device
+#   - the resolvers and the addresses of Cloudflare's edge below, over IPv4
+# Everything else has no route, and a filter refuses it to a program that names the interface
+# instead: the other ports of this device, the home network and the rest of the internet. The
+# program sees /usr, /nix/store, itself and each --show, all of it read-only, so
+# also no socket file of another service. It has no /proc, /dev or /tmp. Of its own ports only
+# --metrics can be reached from this device.
+#
+# It ends with the exit code of the program. TERM, INT and HUP are passed on as TERM. Whatever is
+# missing, the program does not start, and one line that begins with "own-network: " says why. When
+# pasta or this script is killed, the program is killed too.
+set -uo pipefail
+export LC_ALL=C PATH=$PATH:/usr/sbin:/usr/bin:/sbin:/bin
+
+# developers.cloudflare.com, "Tunnel with firewall": region1 and region2, also those of the US.
+edge=198.41.192.0/19
+resolvers=(1.1.1.1 1.0.0.1)
+link=own0
+inner=192.0.2.2/30
+gateway=192.0.2.1
+
+fail() {
+    echo "own-network: $1" >&2
+    exit 1
+}
+
+ports=() metrics=none shown=()
+while [ $# -gt 0 ]; do
+    case $1 in
+        --port)
+            [[ ${2-} =~ ^[1-9][0-9]{0,4}$ && $2 -le 65535 ]] || fail '--port needs a port number'
+            ports+=("$2")
+            ;;
+        --metrics)
+            [[ ${2-} =~ ^127\.0\.0\.1:([1-9][0-9]{0,4})$ ]] || fail '--metrics needs 127.0.0.1 and a port'
+            metrics=127.0.0.1/${BASH_REMATCH[1]}
+            ;;
+        --show)
+            [[ ${2-} == /* && -e $2 ]] || fail "${2:-nothing} is not there to be shown"
+            shown+=("$2")
+            ;;
+        --)
+            shift
+            break
+            ;;
+        *) fail 'usage: own-network --port <number>... [--metrics <address:port>] [--show <path>]... -- <program> [argument]...' ;;
+    esac
+    shift 2
+done
+[ ${#ports[@]} -gt 0 ] || fail 'no port is named'
+[ $# -gt 0 ] || fail 'no program is named'
+program=$(readlink -e "$1") && [ -x "$program" ] || fail "$1 is not a program"
+shift
+for tool in bwrap pasta nsenter ip pkill; do
+    command -v "$tool" >/dev/null || fail "$tool is missing on this device"
+done
+
+# The file tree. Each path has the name that it has on the device.
+tree=(--ro-bind /usr /usr)
+for name in /bin /sbin /lib /lib64; do
+    if [ -L "$name" ]; then tree+=(--symlink "$(readlink "$name")" "$name")
+    elif [ -d "$name" ]; then tree+=(--ro-bind "$name" "$name"); fi
+done
+for name in /nix/store /etc/ssl/certs/ca-certificates.crt; do
+    [ ! -e "$name" ] || tree+=(--ro-bind "$name" "$name")
+done
+[[ $program == /usr/* || $program == /nix/store/* ]] || shown+=("$program")
+for name in ${shown[@]+"${shown[@]}"}; do tree+=(--ro-bind "$name" "$name"); done
+tree+=(--file 3 /etc/hosts --file 4 /etc/resolv.conf --remount-ro /)
+
+sandbox='' pasta='' child='' network='' work=''
+# The number of the sandbox's first process may belong to another one after its end. Its network
+# never does.
+is_ours() { [ -n "$child" ] && [ "$(readlink "/proc/$child/ns/net")" = "net:[$network]" ]; }
+end_sandbox() { ! is_ours || kill -KILL "$child"; } 2>/dev/null
+# Reads until the other end of its stdin is gone, however that ended.
+end_with() {
+    trap '' TERM INT HUP
+    read -r _
+    end_sandbox
+}
+clean_up() {
+    trap '' TERM INT HUP
+    end_sandbox
+    [ -z "$sandbox" ] || { kill -KILL "$sandbox"; wait "$sandbox"; } 2>/dev/null
+    [ -z "$pasta" ] || { kill -TERM "$pasta"; wait "$pasta"; } 2>/dev/null
+    [ -z "$work" ] || rm -rf "${work:?}"
+}
+trap clean_up EXIT
+trap 'exit 143' TERM INT HUP
+
+work=$(mktemp -d "${RUNTIME_DIRECTORY:-${TMPDIR:-/tmp}}/own-network.XXXXXX") &&
+    mkfifo "$work/order" "$work/report" "$work/ready" && exec {order}<>"$work/order" {ready}<>"$work/ready" ||
+    fail 'the run-time folder cannot be written'
+
+# bwrap holds the program back until it reads a byte from --block-fd. The end of that pipe would
+# count as one, so bwrap gets it open in both directions and never sees an end. Without --dev it
+# makes one user namespace only, which pasta can join.
+bwrap --unshare-user --uid 0 --gid 0 --unshare-net --unshare-pid --unshare-ipc --unshare-uts --cap-drop ALL \
+    --die-with-parent --new-session "${tree[@]}" --chdir / --info-fd 5 --block-fd 6 -- "$program" "$@" \
+    </dev/null 3<<<'127.0.0.1 localhost' 4<<<"$(printf 'nameserver %s\n' "${resolvers[@]}")" \
+    5>"$work/report" 6<&"$order" {order}>&- {ready}>&- &
+sandbox=$!
+no_tree() {
+    wait "$sandbox"
+    fail "bwrap cannot make a file tree of its own (code $?); its message is in the log"
+}
+# Ends when bwrap has closed its end, also when it did not get far enough to report.
+report=$(<"$work/report")
+[[ $report =~ \"net-namespace\":\ *([0-9]+) ]] && network=${BASH_REMATCH[1]} &&
+    [[ $report =~ \"child-pid\":\ *([0-9]+) ]] && child=${BASH_REMATCH[1]} || no_tree
+exec {alive}> >(end_with)
+
+# bwrap gives up its last capability when the file tree and lo are complete. Before that nobody may
+# join: lo that is brought up by another program makes bwrap fail.
+until grep -qs '^CapEff:[[:space:]]*0*$' "/proc/$child/status"; do
+    kill -0 "$sandbox" 2>/dev/null || no_tree
+    sleep 0.02
+done
+
+# pasta takes no address, route or resolver from the device, so it starts without a network too and
+# goes on after a change of the network: its sockets are bound to no interface. It writes its number
+# to --pid when the network is there, and it keeps its stdout open until it ends.
+options=(--foreground --quiet --ipv4-only --address "$inner" --gateway "$gateway" --no-map-gw --dns none --search none
+    --no-dhcp --no-icmp --ns-ifname "$link" --host-lo-to-ns-lo
+    --tcp-ports "$metrics" --udp-ports none --udp-ns none)
+tcp_ns=$(IFS=,; echo "${ports[*]}")
+pasta "${options[@]}" --tcp-ns "$tcp_ns" --pid "$work/ready" \
+    --userns "/proc/$child/ns/user" --netns "/proc/$child/ns/net" \
+    </dev/null > >(exec {alive}>&-; end_with; echo ended >&"$ready") {order}>&- {ready}>&- {alive}>&- &
+pasta=$!
+read -r line <&"$ready"
+if ! [[ $line =~ ^[0-9]+$ ]]; then
+    wait "$pasta"
+    fail "pasta cannot make a network of its own (code $?); its message is in the log"
+fi
+
+# There is no default route, so an ordinary attempt at an address that is not named here fails at
+# once. That stops nobody who names the interface (SO_BINDTODEVICE, IP_UNICAST_IF): without a route the
+# kernel takes every address to be on that link. The policies refuse those. The one that blocks holds
+# for every interface but lo, which the kernel leaves out, and disable_xfrm would turn it off. The
+# program has no capability to change them, and may make no user namespace in which it would have one.
+nsenter --target "$child" --user --net --preserve-credentials sh -c '
+    link=$1 inner=$2 gateway=$3
+    shift 3
+    say() { echo "own-network: $1" >&2; exit 3; }
+    policy() { ip xfrm policy add dir out "$@" || say "the filter for addresses cannot be set"; }
+    policy src 0.0.0.0/0 dst 0.0.0.0/0 action block priority 100
+    [ ! -e /proc/net/if_inet6 ] || policy src ::/0 dst ::/0 action block priority 100
+    for range; do policy src 0.0.0.0/0 dst "$range" dev "$link" action allow priority 10; done
+    for name in all "$link"; do
+        echo 0 >"/proc/sys/net/ipv4/conf/$name/disable_xfrm" || say "the filter for addresses cannot be turned on"
+    done
+    case $(ip xfrm policy get dir out src 0.0.0.0/0 dst 0.0.0.0/0) in
+        *"action block"*) ;;
+        *) say "the filter for addresses is not there" ;;
+    esac
+    ip link set "$link" up && ip address add "$inner" dev "$link" || say "the network cannot be set up"
+    for range; do ip route add "$range" via "$gateway" || say "the routes cannot be set"; done
+    echo 0 >/proc/sys/user/max_user_namespaces || say "user namespaces cannot be turned off"
+' sh "$link" "$inner" "$gateway" "$edge" "${resolvers[@]}" {order}>&- {ready}>&- {alive}>&-
+case $? in
+    0) ;;
+    3) exit 1 ;;
+    *) fail 'nsenter cannot join the network of the program' ;;
+esac
+# A number that still belongs to the sandbox now did so at each step above.
+is_ours || fail 'the sandbox ended before its program was started'
+# The held process stays when bwrap ends, and would start the program.
+[[ " $(jobs -rp | tr '\n' ' ')" == *" $sandbox "* ]] || fail 'bwrap ended before the program was started'
+rm -rf "${work:?}"
+work=''
+
+# bwrap itself passes no signal on. A program that is not there yet is not started any more.
+stop() { pkill -TERM --parent "$child" || end_sandbox; }
+trap stop TERM INT HUP
+printf 1 >&"$order"
+
+# A signal ends wait before bwrap has ended.
+while kill -0 "$sandbox" 2>/dev/null; do wait "$sandbox"; done
+wait "$sandbox"
+code=$?
+[ "$code" -ne 137 ] || kill -0 "$pasta" 2>/dev/null ||
+    echo 'own-network: pasta ended by itself, so the program was killed' >&2
+exit "$code"

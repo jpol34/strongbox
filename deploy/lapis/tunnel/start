@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# start
+# Runs cloudflared for strongbox-tunnel.service with the sealed value tunnel-token. The opened
+# token stands only in the run-time folder that systemd gives and removes.
+#
+# Whoever holds the Cloudflare account chooses the routes, so own-network decides what a route can
+# reach: the ports in ../vaultwarden/port and ../strongbox/port. A lane without that file has none.
+#
+# When cloudflared cannot start or its token is the trouble, ~/.local/state/strongbox-lapis/tunnel/reason
+# says so in one line, for checks/service.
+set +ax
+set -uo pipefail
+unset token
+export LC_ALL=C
+umask 077
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P) || exit 1
+root=$HOME/.local/state/strongbox-lapis
+reason=$root/tunnel/reason
+export PATH=$root/shared/current/bin:$PATH
+
+say() { echo "tunnel: $1" >&2; }
+keep_reason() { printf '%s\n' "$1" >"$reason"; }
+fail() {
+    say "$1"
+    keep_reason "$1"
+    exit 1
+}
+
+mkdir -p "$root/tunnel" && rm -f "$reason" || { say "cannot write in $root/tunnel"; exit 1; }
+run=${RUNTIME_DIRECTORY-}
+[[ $run == /* && -d $run ]] || fail 'start is run by strongbox-tunnel.service only'
+trap 'rm -f "$run/token" "$run/error"' EXIT
+
+address=$(<"$here/metrics-address") && [ -n "$address" ] || fail 'the file metrics-address is missing'
+program=$root/shared/current/bin/cloudflared
+[ -x "$program" ] || fail 'cloudflared is missing; run install.sh shared'
+
+ports=()
+for lane in vaultwarden strongbox; do
+    [ -e "$here/../$lane/port" ] || continue
+    port=$(<"$here/../$lane/port")
+    [[ $port =~ ^[1-9][0-9]{0,4}$ && $port -le 65535 && $port != "${address##*:}" ]] ||
+        fail "the file $lane/port does not hold one port of its own"
+    ports+=(--port "$port")
+done
+[ ${#ports[@]} -gt 0 ] || fail 'no lane names a port: there is no file vaultwarden/port or strongbox/port'
+
+# A route names the CA of Vaultwarden's certificate by its path here. The folder holds public
+# certificates only.
+certificates=$HOME/.local/share/strongbox-lapis/tls
+mkdir -p "$certificates" || fail 'the folder for the certificates cannot be made'
+
+token=$("$here/../shared/open-secret" tunnel-token 2>"$run/error") || {
+    text=$(<"$run/error")
+    fail "${text#open-secret: }"
+}
+[[ $token =~ ^[A-Za-z0-9+/_=-]+$ ]] || fail 'tunnel-token is not a token of a tunnel; seal it again'
+printf '%s' "$token" >"$run/token" || fail 'the run-time folder cannot be written'
+
+# Passes the log on and notes what it says about the token. An address in the log ends at its
+# query, because apps put their sign-in tokens there.
+follow_log() {
+    trap '' TERM INT HUP
+    shopt -s extglob
+    local line
+    while IFS= read -r line || [ -n "$line" ]; do
+        [[ $line != *"$token"* ]] || line='(a line with the token was left out)'
+        line=${line//'?'+([![:space:]])/'?...'}
+        printf '%s\n' "$line" >&2
+        case $line in
+            'own-network: '*) keep_reason "${line#own-network: }" ;;
+            *'Register tunnel error from server side'*Unauthorized*) keep_reason 'Cloudflare refuses tunnel-token: the tunnel is deleted or its token was changed' ;;
+            *'Provided Tunnel token is not valid'*) keep_reason 'tunnel-token is not a token of a tunnel; seal it again' ;;
+            *'Registered tunnel connection'*) rm -f "$reason" ;;
+        esac
+    done
+}
+
+child='' stopping=''
+stop() {
+    stopping=1
+    [ -z "$child" ] || kill -TERM "$child" 2>/dev/null
+}
+trap stop TERM INT HUP
+
+exec {log}> >(follow_log)
+reader=$!
+# An empty environment and a home folder of its own: TUNNEL_TOKEN would win over the file, and
+# ~/.cloudflared belongs to another tunnel. Settings are variables where `run` has the same flag as
+# `tunnel`, because it does not see the one before it.
+#
+# The management name is what Cloudflare asks for the log and the name of the device. With a made-up
+# one nobody can ask by the usual way. It is no secret: a route to the metrics port, which only the
+# holder of the account can make and checks/service calls bad, shows it with cloudflared's other
+# settings and a description of the device, but not the token.
+env -i PATH="$PATH" HOME="$run" RUNTIME_DIRECTORY="$run" \
+    TUNNEL_MANAGEMENT_HOSTNAME="$(</proc/sys/kernel/random/uuid).invalid" TUNNEL_MANAGEMENT_DIAGNOSTICS=false \
+    TUNNEL_EDGE_IP_VERSION=4 TUNNEL_NO_PRECHECKS=true \
+    "$here/own-network" "${ports[@]}" --metrics "$address" \
+    --show "$run/token" --show "$here/config.yml" --show "$certificates" -- \
+    "$program" tunnel --config "$here/config.yml" --no-autoupdate --metrics "$address" \
+    run --token-file "$run/token" </dev/null >&"$log" 2>&1 {log}>&- &
+child=$!
+exec {log}>&-
+[ -z "$stopping" ] || stop
+
+# A signal ends wait before the program has ended.
+while :; do
+    wait "$child"
+    code=$?
+    kill -0 "$child" 2>/dev/null || break
+done
+while kill -0 "$reader" 2>/dev/null; do wait "$reader"; done
+
+[ -z "$stopping" ] || exit 0
+say "cloudflared ended with code $code"
+exit $((code == 0 ? 1 : code))
