@@ -1,0 +1,24 @@
+#!/usr/bin/python3
+# Stands in for sqlite3 where it is not installed: [-batch] [-init <file>] <database> <SQL>. The
+# engine is the real one, which Python brings.
+import pathlib, sqlite3, sys
+
+arguments = sys.argv[1:]
+while arguments and arguments[0].startswith("-"):
+    del arguments[: 2 if arguments[0] == "-init" else 1]
+database = sqlite3.connect(arguments[0], isolation_level=None)
+database.create_function("readfile", 1, lambda name: pathlib.Path(name).read_bytes())
+try:
+    statement = ""
+    for piece in arguments[1].split(";"):
+        statement += piece + ";"
+        if not sqlite3.complete_statement(statement):
+            continue
+        for row in database.execute(statement):
+            print("|".join("" if value is None else str(value) for value in row))
+        statement = ""
+except sqlite3.Error as error:
+    print("Error:", error, file=sys.stderr)
+    sys.exit(1)
+finally:
+    database.close()

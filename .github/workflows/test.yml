@@ -873,6 +873,145 @@ jobs:
             fail 'a name, an address or a key is in the journal or the state'
           systemctl --user start backup-vaultwarden.timer
 
+      - name: Restore the backup into a new home folder and sign in with a code
+        run: |
+          XDG_RUNTIME_DIR=/run/user/$(id -u)
+          export XDG_RUNTIME_DIR
+          old_home=$HOME
+          new_home=$RUNNER_TEMP/new-machine
+          unit=backup-vaultwarden.service
+          server=''
+          fail() {
+            echo "NOT OK: $1"
+            tail -n 30 "$RUNNER_TEMP/server-said" "$HOME/.local/state/strongbox-lapis/vaultwarden/vaultwarden.log" || true
+            sudo journalctl --no-pager _UID="$(id -u)" -n 40 || true
+            exit 1
+          }
+          address=https://localhost:$(cat deploy/lapis/vaultwarden/port)
+          token=''
+          # Prints the answer. Any status but the expected one fails, and the log shows it with the answer.
+          expect() {
+            local answer status
+            answer=$(curl -sS -m 20 --cacert "$HOME/.local/share/strongbox-lapis/tls/ca.pem" -w '\n%{http_code}' \
+              -H "Authorization: Bearer $token" "${@:3}" "$address$2") || true
+            status=${answer##*$'\n'}
+            answer=${answer%$'\n'*}
+            if [ "$status" != "$1" ]; then
+              echo "$2 gives $status: ${answer:0:1000}" >&2
+              return 1
+            fi
+            printf '%s\n' "$answer"
+          }
+          json=(-H 'Content-Type: application/json')
+          # <expected status> [option of curl]...
+          sign_in() {
+            expect "$1" /identity/connect/token -H 'Bitwarden-Client-Version: 2026.12.0' \
+              --data-urlencode username=made-up@example.com \
+              --data-urlencode password=bWFkZSB1cA== -d grant_type=password -d client_id=web \
+              -d 'scope=api offline_access' -d device_identifier=00000000-0000-4000-8000-000000000002 \
+              -d device_name=made-up -d device_type=9 "${@:2}"
+          }
+          # <key> <step> Prints the code of an authenticator for a step of 30 seconds.
+          code_of() {
+            python3 - "$@" <<'PY'
+          import base64, hashlib, hmac, sys
+          digest = hmac.new(base64.b32decode(sys.argv[1]), int(sys.argv[2]).to_bytes(8, "big"), hashlib.sha1).digest()
+          start = digest[-1] & 15
+          print("%06d" % ((int.from_bytes(digest[start:start + 4], "big") & 0x7FFFFFFF) % 1000000))
+          PY
+          }
+          type_key() { python3 Tests/deploy/type-at-prompt.py "$RUNNER_TEMP/typed-key" "$@" 2>&1 | tee "$RUNNER_TEMP/said"; }
+
+          # The account of the steps before gets an authenticator.
+          token=$(sign_in 200 | jq -er .access_token) || fail 'no sign-in'
+          expect 200 /api/two-factor/get-authenticator "${json[@]}" -d '{ "masterPasswordHash": "bWFkZSB1cA==" }' >"$RUNNER_TEMP/authenticator" ||
+            fail 'no authenticator is offered'
+          secret=$(jq -er .authenticator.key "$RUNNER_TEMP/authenticator")
+          used=$(($(date +%s) / 30))
+          jq --arg code "$(code_of "$secret" "$used")" '{ key: .authenticator.key, token: $code, userVerificationToken }' \
+            "$RUNNER_TEMP/authenticator" >"$RUNNER_TEMP/activation"
+          expect 200 /api/two-factor/authenticator "${json[@]}" -d @"$RUNNER_TEMP/activation" >/dev/null || fail 'the authenticator is not taken'
+          expect 200 /api/ciphers >"$RUNNER_TEMP/logins" || fail 'the logins are not listed'
+          logins=$(jq -er '.data | length' "$RUNNER_TEMP/logins")
+          login=$(jq -er '[.data[] | select((.attachments // []) | length > 0)][0].id' "$RUNNER_TEMP/logins")
+
+          systemctl --user stop backup-vaultwarden.timer "$unit"
+          systemctl --user reset-failed "$unit" || true
+          systemctl --user start "$unit" || fail 'no backup is made'
+          file=$(find "$RUNNER_TEMP/place" -name 'vaultwarden-*.tar.age' | sort | tail -n 1)
+          [ "$(basename "$file")" = "$(jq -r .file "$HOME/.strongbox/vaultwarden-backup-state.json")" ] || fail 'the newest file is not that of the run'
+
+          # The old machine is gone. The new one has Nix, and a checkout whose own pin of Vaultwarden is an
+          # older one that cannot be fetched. So only the lock file of the backup leads to a set.
+          systemctl --user stop vaultwarden.service
+          copy=$RUNNER_TEMP/new-checkout/deploy/lapis
+          mkdir -p "$new_home" "$RUNNER_TEMP/new-run" "$RUNNER_TEMP/new-checkout/deploy"
+          chmod 700 "$RUNNER_TEMP/new-run"
+          cp -r deploy/lapis "$copy"
+          # The user manager does not know this home folder, so the units stay out.
+          rm -rf "$copy"/*/units
+          jq '.nodes["nixpkgs-vaultwarden"].locked |= (.lastModified = 1 | .rev = "0000000000000000000000000000000000000000")' \
+            deploy/lapis/flake.lock >"$copy/flake.lock"
+          grep '^AGE-SECRET-KEY-' "$RUNNER_TEMP/paper-key" | tr 'A-Z' 'a-z' | fold -w 4 | paste -sd ' ' - >"$RUNNER_TEMP/typed-key"
+          echo yes >>"$RUNNER_TEMP/typed-key"
+          export HOME=$new_home
+          service=$HOME/.local/share/strongbox-lapis/vaultwarden
+
+          began=$(date +%s)
+          type_key bash "$copy/vaultwarden/restore" "$file" "$service" || fail 'the restore failed'
+          restored=$(date +%s)
+          grep -qF 'Fetching age and sqlite3 with Nix' "$RUNNER_TEMP/said" || fail 'the programs were not fetched with Nix'
+          grep -qF " $logins logins" "$RUNNER_TEMP/said" || fail 'it counts other logins'
+          grep -qF ' ma***@e***.com' "$RUNNER_TEMP/said" || fail 'it does not show the account'
+          grep -qE 'newest change: +[0-9-]{10} [0-9:]{5} UTC' "$RUNNER_TEMP/said" || fail 'it does not show the newest change'
+          # The commands that it printed, as they stand there.
+          sed -n "s/^ *\(bash '.*install\.sh' .*\)/\1/p" "$RUNNER_TEMP/said" >"$RUNNER_TEMP/commands"
+          [ "$(wc -l <"$RUNNER_TEMP/commands")" -eq 2 ] || fail 'it does not print two commands'
+          bash -ex "$RUNNER_TEMP/commands" </dev/null || fail 'a printed command failed'
+          set_of() { readlink -e "$1/.local/state/strongbox-lapis/vaultwarden/current"; }
+          [ "$(set_of "$HOME")" = "$(set_of "$old_home")" ] || fail 'the set is not that of the backup'
+
+          XDG_RUNTIME_DIR=$RUNNER_TEMP/new-run "$copy/vaultwarden/start" --allow-plain-file >"$RUNNER_TEMP/server-said" 2>&1 &
+          server=$!
+          for _ in $(seq 120); do
+            if expect 200 /alive >/dev/null 2>&1; then break; fi
+            sleep 0.5
+          done
+          sign_in 400 | jq -e '.TwoFactorProviders == ["0"]' || fail 'it does not ask for a code'
+          # A code counts once, and one of the next step is taken too.
+          step=$(($(date +%s) / 30))
+          [ "$step" -gt "$used" ] || step=$((used + 1))
+          token=$(sign_in 200 -d two_factor_provider=0 -d "two_factor_token=$(code_of "$secret" "$step")" | jq -er .access_token) ||
+            fail 'no sign-in with a code'
+          signed_in=$(date +%s)
+
+          [ "$(expect 200 /api/ciphers | jq '.data | length')" = "$logins" ] || fail 'it has other logins'
+          expect 200 "/api/ciphers/$login" >"$RUNNER_TEMP/login" || fail 'the login is not there'
+          jq -e '.login.password == "2.bWFkZQ==|dXA=|dXA="' "$RUNNER_TEMP/login" || fail 'the login has another password'
+          url=$(expect 200 "/api/ciphers/$login/attachment/$(jq -er '.attachments[0].id' "$RUNNER_TEMP/login")" | jq -er .url) ||
+            fail 'the attachment is not offered'
+          # As the browser does: at the address that the server gives, unchanged.
+          echo "the attachment is at ${url%%\?*}"
+          curl -sS -m 20 --cacert "$HOME/.local/share/strongbox-lapis/tls/ca.pem" -o "$RUNNER_TEMP/downloaded" "$url" ||
+            fail 'the address of the attachment leads nowhere'
+          cmp "$RUNNER_TEMP/downloaded" "$RUNNER_TEMP/attachment" || fail 'the attachment is another one'
+
+          # A second restore stops at the server that runs, which systemd knows nothing about.
+          if type_key bash "$copy/vaultwarden/restore" --replace-stopped "$file" "$service"; then fail 'it replaces the data of a running server'; fi
+          grep -qF 'a running program uses' "$RUNNER_TEMP/said" || fail 'it does not say why'
+          kill "$server"
+          wait "$server" || true
+          type_key bash "$copy/vaultwarden/restore" --replace-stopped "$file" "$service" || fail 'the second restore failed'
+          ls -d "$service".before-restore-* || fail 'the old data is gone'
+
+          ! grep -riF -e "$(sed -n 's/^AGE-SECRET-KEY-//p' "$RUNNER_TEMP/paper-key")" "$HOME" "$RUNNER_TEMP/said" "$RUNNER_TEMP/new-checkout" ||
+            fail 'the key is in a file'
+          echo "From the file to the end of the restore: $((restored - began)) seconds. To the sign-in: $((signed_in - began)) seconds, with the programs of the set already in the Nix store." |
+            tee -a "$GITHUB_STEP_SUMMARY"
+
+          export HOME=$old_home
+          systemctl --user start vaultwarden.service backup-vaultwarden.timer
+
       - name: Keep the tunnel in a network of its own with the real bubblewrap and pasta
         run: |
           # Ubuntu's AppArmor lets a program make a user namespace without any right in it.
