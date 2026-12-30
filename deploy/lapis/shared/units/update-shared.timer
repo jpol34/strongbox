@@ -1,0 +1,12 @@
+[Unit]
+Description=Update the programs that all lanes share every week
+
+[Timer]
+# After the longest night of update-vaultwarden, which began at 04:25, and with its own longest run before
+# the backup at 06:17. A run that was missed is not made up for by day, because it restarts the services
+# that use these programs.
+OnCalendar=Sun *-*-* 05:25:00 America/Chicago
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
