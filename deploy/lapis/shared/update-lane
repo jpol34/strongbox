@@ -19,7 +19,8 @@
 #   data               the data from before the run, copied after the service was stopped
 #   key, left          a random key, and with it a hash of each row, and each file of attachments and
 #                      sends, as the new programs had them when they began, before an app signed in
-#   stamps             the same of what changes with everything that a person changes
+#   stamps             the same of what tells a change by a person: the time that Vaultwarden sets with
+#                      it, and the rows of each table where that is not known
 #   columns, left-out  a hash of each column, to say where the data differs, and the columns into which
 #                      the new version writes the time or a new ID by itself
 #   after              the data that was moved away when that from before the run was put in its place
@@ -37,8 +38,10 @@
 #
 # --back undoes the run that last changed Vaultwarden's own version. Where the old programs can read
 # the data as it is, only the programs change. Where they cannot, the data from before comes back, and
-# only if nobody changed anything since: `stamps` must still be true of the data, or else `left`. Data
-# that cannot be read at all gives way too. A version that fails as the service is undone the same way.
+# only if nobody changed anything since: `stamps` must still be true of the data and no file be new, or
+# else `left` must be. Ruined data gives way too, but not data that only cannot be read at the moment. A
+# version that fails as the service is undone the same way, and there the data from before also comes
+# back where the version itself removed or changed something.
 #
 # At each moment, a start of the service finds programs and data that fit each other.
 #
@@ -59,8 +62,9 @@ get_well=120    # seconds until a started service must be well
 tables='ciphers folders folders_ciphers attachments sends users twofactor'
 # Tables that a sign-in alone writes to, or a visitor of a send with a code.
 sign_ins="'devices', 'twofactor_incomplete', 'twofactor_duo_ctx', 'sso_auth', 'auth_requests', 'sends_otp'"
-# Tables that Vaultwarden 1.38.0 can write to for a person without a new time in users.updated_at.
-unstamped='twofactor webauthn_credentials org_policies groups groups_users collections_groups invitations organization_api_key sso_users'
+# Tables whose writes for a person also set users.updated_at in Vaultwarden 1.38.0. The rows of all others
+# count, also of one that a later version adds.
+stamped='archives attachments ciphers ciphers_collections collections emergency_access favorites folders folders_ciphers organizations sends user_signature_key_pairs users users_collections users_organizations'
 
 fail() {
     echo "update-lane: $1" >&2
@@ -368,7 +372,8 @@ gets_well() {
 
 # The data.
 
-sql() { env -i "$old/bin/sqlite3" -batch -init /dev/null "$1/db.sqlite3" "$2" 2>/dev/null; }
+# <data folder> <SQL> Waits up to 10 seconds for a locked database. Ends with the code of SQLite's error.
+sql() { env -i "$old/bin/sqlite3" -batch -init /dev/null -cmd '.timeout 10000' "$1/db.sqlite3" "$2" 2>/dev/null; }
 # <data folder> Prints each table with its number of rows. An app that signs in adds a device.
 counts() {
     local name names query=''
@@ -420,12 +425,14 @@ files() {
 # none, and the stored hash of the master password, which gets more rounds. A new master password or a
 # new key also changes akey. The ID of a second step and the date of a policy are made anew when a version
 # moves them. Of a column in the file left-out beside $key, only whether it has a value is read.
+# A database without tables, as an empty file is one, ends with 26 like a file that is none.
 values() {
     local list table column value left_out
     left_out=$(cat "${key%/*}/left-out" 2>/dev/null)
     list=$(sql "$1" "SELECT m.name || ' ' || c.name FROM sqlite_master AS m JOIN pragma_table_info(m.name) AS c
         WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite%'
-            AND m.name NOT IN ('__diesel_schema_migrations', $sign_ins) ORDER BY m.name, c.cid") && [ -n "$list" ] || return
+            AND m.name NOT IN ('__diesel_schema_migrations', $sign_ins) ORDER BY m.name, c.cid") || return
+    [ -n "$list" ] || return 26
     while read -r table column; do
         [[ $table$column =~ ^[A-Za-z0-9_]+$ ]] || return
         value="\"$column\""
@@ -468,7 +475,8 @@ rows() {
 # <data folder> Prints a hash for each user with the time in updated_at, and the rows that have no part in
 # it. Vaultwarden sets that time with each change of a login, a folder, a send, a collection or the user.
 stamps() {
-    local file=${key//\'/\'\'}
+    local file=${key//\'/\'\'} unstamped
+    unstamped=$(values "$1" | cut -d ' ' -f 1 | sort -u | grep -vxFf <(tr ' ' '\n' <<<"$stamped")) || return
     # shellcheck disable=SC2086
     { sql "$1" "SELECT 'users ' || lower(hex(sha3(readfile('$file') || uuid || ' ' || quote(updated_at)))) FROM users" &&
         rows "$1" $unstamped; } | sort
@@ -484,6 +492,12 @@ columns() {
 }
 # <data folder> Whether every row of the database can be read.
 can_read() { columns "$1" >/dev/null; }
+# <data folder> Whether the database is damaged (SQLite's codes 11 and 26). Any other failure may pass, and
+# then the data can hold what somebody saved.
+is_ruined() {
+    columns "$1" >/dev/null
+    case $? in 11 | 26) ;; *) return 1 ;; esac
+}
 # <columns> <columns> Prints the names of those that differ.
 other_columns() { comm -3 <(echo "$1") <(echo "$2") | awk 'NF { print $1 }' | sort -u; }
 say_other_columns() {
@@ -507,19 +521,26 @@ tables_gone() {
 }
 # <folder of a run> Whether nobody changed the data since the new programs of that run began with it. Where
 # the stamps are the same, all else that differs is the work of the version itself. Where they are not, an
-# app may only have signed in, so the rows decide. Data without readable stamps and rows holds nothing that
-# the service could show.
+# app may only have signed in, so the rows decide. A new file counts too, because Vaultwarden 1.38.0 writes
+# that of an attachment after the stamp. Ruined data holds nothing that the service could show.
 nobody_changed_it() {
     local then now key=$1/key
     if now=$(stamps "$data"); then
-        [ ! -s "$1/stamps" ] || [ "$now" != "$(<"$1/stamps")" ] || return 0
-    elif ! can_read "$data" && can_read "$1/data"; then
+        # Without the date of a send, which the version may have written.
+        [ ! -s "$1/stamps" ] || [ "$now" != "$(<"$1/stamps")" ] ||
+            [ -n "$(comm -13 <(grep '^files-of-' "$1/left" | cut -d ' ' -f 1,2 | sort) <(files "$data" | cut -d ' ' -f 1,2 | sort))" ] || return 0
+    elif is_ruined "$data" && can_read "$1/data"; then
         return 0
     fi
     [ -s "$1/left" ] && then=$(<"$1/left") && now=$(rows "$data") && [ -n "$now" ] || return
     [ -n "$(gone "$then" "$now")" ] || [ -n "$(comm -13 <(echo "$then") <(echo "$now"))" ] || return 0
     say_other_columns "$(cat "$1/columns")" "$(columns "$data")"
     return 1
+}
+# <folder of a run> Whether rows or files are gone or changed since the new programs of that run began.
+lost_rows() {
+    local then now key=$1/key
+    [ -s "$1/left" ] && then=$(<"$1/left") && now=$(rows "$data") && [ -n "$now" ] && [ -n "$(gone "$then" "$now")" ]
 }
 # <from> <to> Copies a folder that nothing writes to. The copy gets its name when it is whole.
 copy_whole() {
@@ -743,8 +764,9 @@ stop_and_keep() {
     stopped || undo 'the service does not stop' x
     copy_whole "$data" "$run/data" || undo 'the data cannot be copied' x
 }
-# Brings back the programs from before the run, and the data where they cannot read what is there. Ends
-# with 2 when that would lose what somebody saved.
+# Brings back the programs from before the run, and the data where they cannot read what is there or
+# something is gone from it that nobody removed. Where somebody saved something, the data stays, and this
+# ends with 2 if the programs from before cannot read it.
 go_back() {
     local unchanged='' same=''
     key=$run/key
@@ -754,7 +776,7 @@ go_back() {
         systemctl --user stop "$service"
         stopped || return 1
         if same_form "$run"; then same=1; fi
-        if [ -z "$same" ] || ! can_read "$data"; then
+        if [ -z "$same" ] || is_ruined "$data" || lost_rows "$run"; then
             if nobody_changed_it "$run" && can_read "$run/data"; then unchanged=1; fi
             # The newer programs run while the data changes places, because they read both.
             [ -n "$unchanged$way$same" ] || return 2
@@ -889,7 +911,7 @@ if [ "$task" = back ]; then
         stop_and_keep
         from=$run/data
         key=$run/key
-        if ! same_form "$way" || ! can_read "$data"; then
+        if ! same_form "$way" || is_ruined "$data"; then
             nobody_changed_it "$way" || undo 'logins were changed since the update, and the old programs cannot read the data'
             from=$way/data
         fi

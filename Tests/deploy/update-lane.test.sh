@@ -43,7 +43,7 @@ chmod +x "$lane" "$lapis/shared/"*-secret "$lapis/vaultwarden/start" "$lapis/vau
 port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 echo "$port" >"$lapis/vaultwarden/port"
 # Shorter waits.
-sed -i 's/^get_well=.*/get_well=4/; s/sleep 0.2$/sleep 0.05/; s/sleep 2$/sleep 0.1/' "$lane"
+sed -i 's/^get_well=.*/get_well=4/; s/sleep 0.2$/sleep 0.05/; s/sleep 2$/sleep 0.1/; s/\.timeout 10000/.timeout 3000/' "$lane"
 sed -i 's/^patience=10 /patience=0 /' "$lapis/vaultwarden/checks/service"
 sed -i 's/^ends_within=15 /ends_within=3 /' "$lapis/vaultwarden/start"
 
@@ -102,6 +102,10 @@ if "stamps" in does and knows - there:
         database.execute("UPDATE ciphers SET folder_uuid = ?", (str(uuid4()),))
     if "noise" in does:
         database.execute("UPDATE users SET password_hint = 'made-up ' || hex(randomblob(4))")
+    if "dates" in does:
+        database.execute("UPDATE sends SET deletion_date = datetime('now', (99999 + abs(random() % 99999)) || ' seconds') WHERE uuid = 'send-2'")
+if "new-table" in does and knows - there:
+    database.execute("CREATE TABLE new_things (uuid TEXT)")
 if "rewrites" in does and knows - there:
     # As Vaultwarden 1.38.0 moves a security key: another form, and a new ID each time.
     database.execute("UPDATE twofactor SET uuid = hex(randomblob(8)), data = '[' || data || ']' WHERE atype = 4")
@@ -160,6 +164,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 database.execute("UPDATE ciphers SET password = 'made-up-word-new' WHERE uuid = 'id-1'")
             if "signs-in" in does and is_service:
                 sign_in()
+            if "new-table" in does and is_service:
+                database.execute("INSERT INTO new_things VALUES ('of a person')")
+                does.remove("new-table")
+            if "late-file" in does and is_service:
+                pathlib.Path(data, "attachments/id-1/file-late").write_text("made-up attachment")
         elif self.path == "/logins":
             # As bw 2026.11.2 does with each sign-in where there is none.
             database.execute("UPDATE users SET key_id = 'made-up ID', updated_at = datetime('now') WHERE key_id IS NULL")
@@ -297,6 +306,21 @@ end() {
     ! runs || { kill "$(cat "$file")"; while runs; do sleep 0.02; done; }
     rm -f "$file"
 }
+# Holds the database for as many seconds as $WORK/holds says, from the stop of the new version until the
+# next start.
+hold() {
+    setsid bash -c 'for fd in /proc/$$/fd/*; do fd=${fd##*/}; [ "$fd" -le 2 ] || eval "exec $fd>&-"; done; exec "$@"' x \
+        python3 - "$HOME/.local/share/strongbox-lapis/vaultwarden/db.sqlite3" "$(cat "$WORK/holds")" "$WORK/holder" >/dev/null 2>&1 <<'PY' &
+import os, sqlite3, sys, time
+database = sqlite3.connect(sys.argv[1], isolation_level=None)
+database.execute("PRAGMA locking_mode = EXCLUSIVE")
+database.execute("BEGIN EXCLUSIVE")
+open(sys.argv[3] + ".new", "w").write(str(os.getpid()))
+os.rename(sys.argv[3] + ".new", sys.argv[3])
+time.sleep(float(sys.argv[2]))
+PY
+    for _ in $(seq 500); do [ ! -s "$WORK/holder" ] || break; sleep 0.01; done
+}
 unit=${!#}
 case "$2 $unit" in
     'show '*)
@@ -314,8 +338,10 @@ case "$2 $unit" in
     'stop vaultwarden.service')
         [ ! -e "$WORK/does-not-stop" ] || exit 1
         end
+        [ ! -e "$WORK/holds" ] || [ -e "$WORK/holder" ] || ! grep -q '^1.39.0 service' "$WORK/starts" || hold
         ;;
     'start vaultwarden.service')
+        [ ! -s "$WORK/holder" ] || kill "$(cat "$WORK/holder")" 2>/dev/null
         if ! runs; then
             # The service holds no lock of the lane.
             setsid bash -c 'for fd in /proc/$$/fd/*; do fd=${fd##*/}; [ "$fd" -le 2 ] || eval "exec $fd>&-"; done
@@ -404,7 +430,7 @@ end_service() {
 }
 fresh() {
     end_service
-    rm -f "$work/"{wrong,starts,steps,offline,not-built,build-fails,no-systemctl,rebuilt,kill-before,made-up-down,other-bad,does-not-stop,bw-is-broken,logins-code,logins-calls,nix.log,systemctl.log,restarts,behaviour/*}
+    rm -f "$work/"{wrong,starts,steps,offline,not-built,build-fails,no-systemctl,rebuilt,kill-before,made-up-down,other-bad,does-not-stop,bw-is-broken,holds,holder,logins-code,logins-calls,nix.log,systemctl.log,restarts,behaviour/*}
     : >"$work/starts"
     echo 0 >"$work/count"
     echo 0 >"$work/backup-code"
@@ -679,6 +705,7 @@ check "and the refusal is forgotten" [ ! -e "$state/update-refused" ]
 for behaviour in 'migrates dead-service' 'dead-service' 'migrates no-page-service' 'migrates rewrites no-page-service signs-in' \
     'migrates touches no-page-service' 'migrates eats no-page-service' 'migrates removes-files-service then-ends' \
     'migrates stamps points no-page-service' 'migrates stamps noise no-page-service' \
+    'migrates stamps dates no-page-service' dead-eats 'removes-files-service then-ends' 'moves-files-service then-ends' \
     'migrates stamps no-page-service' 'migrates stamps rewrites then-ends'; do
     fresh
     newest 1.39.0
@@ -711,6 +738,41 @@ for behaviour in 'migrates stamps no-page-service edits' 'migrates eats no-page-
     check "$behaviour: with the columns" grep -q 'other values in \(ciphers.*\|users.password_hint\)$' "$work/out"
 done
 check "$behaviour: it is said before" grep -qF 'writes another value each time into users.password_hint' "$work/out"
+
+# So is an entry of a kind that only the new version knows, and a file that comes without a new stamp.
+for behaviour in 'migrates new-table no-page-service' 'migrates late-file no-page-service'; do
+    fresh
+    newest 1.39.0
+    does 1.39.0 $behaviour
+    run vaultwarden
+    check "$behaviour: the new programs stay" version_is 1.39.0
+    check "$behaviour: that is told" result bad 'logins were changed since the update'
+    check "$behaviour: nothing is told as lost" no_loss
+    case $behaviour in
+        *new-table*) check "$behaviour: the entry is there" value_is "$data" 'SELECT uuid FROM new_things' 'of a person' ;;
+        *) check "$behaviour: the file is there" [ -e "$data/attachments/id-1/file-late" ] ;;
+    esac
+done
+
+# A database that somebody holds is not ruined. For a moment it is waited for, and after that the data stays.
+fresh
+newest 1.39.0
+does 1.39.0 migrates no-page-service
+echo 1 >"$work/holds"
+run vaultwarden
+check "a database that is locked for a moment: it was" [ -s "$work/holder" ]
+stays_at 1.38.0 'a database that is locked for a moment'
+fresh
+newest 1.39.0
+does 1.39.0 migrates no-page-service saves
+echo 60 >"$work/holds"
+run vaultwarden
+saved+=' phone'
+check "a database that stays locked: it was" [ -s "$work/holder" ]
+check "a database that stays locked: the new programs stay" version_is 1.39.0
+check "a database that stays locked: with the login saved since" all_there
+check "a database that stays locked: nothing is told as lost" no_loss
+check "a database that stays locked: nothing is left" tidy
 
 # Data that cannot be read any more is moved away, and told. The logins from before come back.
 nobody_can_read() { [ -s "$1/db.sqlite3" ] && not value "$1" 'SELECT group_concat(name) FROM ciphers' 2>/dev/null; }
@@ -843,13 +905,27 @@ while read -r behaviour lost now stays; do
     run vaultwarden
     check "$behaviour: which is 7 days" [ ! -e "$kept" ]
 done <<'CASES'
-dead-eats ciphers 0:id-1 1.38.0
+eats,no-page-service,saves ciphers 0:id-1 1.38.0
+eats,no-page-service,signs-in ciphers 0:id-1 1.38.0
 migrates,eats ciphers 0:id-1 1.39.0
 removes-files-service files-of-attachments 1: 1.39.0
 migrates,removes-files-service files-of-attachments 1: 1.39.0
-removes-files-service,then-ends files-of-attachments 1: 1.38.0
-moves-files-service,then-ends files-of-attachments 1: 1.38.0
 CASES
+# A way back that brings the data although the old programs can read what is there, killed.
+for step in 'mv -T *put-back */vaultwarden' 'ln */current'; do
+    fresh
+    save before
+    newest 1.39.0
+    does 1.39.0 dead-eats
+    [[ $step == mv* ]] || step="ln *$(readlink "$state/current") */current"
+    echo "$step" >"$work/kill-before"
+    run vaultwarden
+    check "killed before ${step%% *} on the way back from a loss" [ "$code" -eq 137 ]
+    boot
+    run --settle vaultwarden
+    stays_at 1.38.0 "killed before ${step%% *} on the way back from a loss" 0
+    check "killed before ${step%% *} on the way back from a loss: nothing is told as lost" no_loss
+done
 fresh
 newest 1.39.0
 does 1.39.0 migrates eats
@@ -1007,6 +1083,16 @@ for behaviour in '' dead-service; do
     check "back from ruined data '$behaviour': and told" tells_loss "$(folder_of $word)" tables-that-cannot-be-read
 done
 
+fresh
+newest 1.39.0
+run vaultwarden
+systemctl --user stop vaultwarden.service
+: >"$data/db.sqlite3"
+rm -f "$data/db.sqlite3-"*
+check "back from an empty file" run --back vaultwarden
+check "back from an empty file: with every login" all_there
+check "back from an empty file: and told" tells_loss "$(folder_of taken)" tables-that-cannot-be-read
+
 # Older programs that do not get well when --back brings them.
 for behaviour in '' migrates; do
     fresh
@@ -1028,6 +1114,17 @@ for behaviour in '' migrates; do
     check "back '$behaviour' to a broken version: the way is still there" run --back vaultwarden
     check "back '$behaviour' to a broken version: and leads to it" version_is 1.38.0
 done
+
+fresh
+newest 1.39.0
+run vaultwarden
+save after
+does 1.38.0 dead-eats
+check "back to a version that removes a login and ends" not run --back vaultwarden
+check "back to a version that removes a login and ends: the new one runs again" version_is 1.39.0
+check "back to a version that removes a login and ends: with every login" all_there
+check "back to a version that removes a login and ends: no loss" no_loss
+check "back to a version that removes a login and ends: nothing is left" tidy
 
 # The nights after a change of Vaultwarden's version.
 fresh
