@@ -388,6 +388,27 @@ jobs:
           bash deploy/lapis/install.sh shared | tee "$RUNNER_TEMP/out"
           grep -qxF 'shared: nothing to change' "$RUNNER_TEMP/out" || fail 'shared is not settled'
 
+      - name: Look at the weekly updates with the real systemd
+        run: |
+          fail() { echo "NOT OK: $1"; exit 1; }
+          XDG_RUNTIME_DIR=/run/user/$(id -u)
+          export XDG_RUNTIME_DIR
+          links=$HOME/.config/systemd/user
+          # <lane> <text>
+          says() {
+            "deploy/lapis/$1/checks/version" | tee "$RUNNER_TEMP/said"
+            grep -q "^note .*$2" "$RUNNER_TEMP/said" || fail "the check of $1 does not say '$2'"
+          }
+          says strongbox 'no unit of strongbox'
+          bash deploy/lapis/install.sh strongbox
+          for lane in shared strongbox; do
+            systemctl --user is-enabled "update-$lane.timer"
+            systemctl --user is-active "update-$lane.timer"
+            systemctl --user list-timers "update-$lane.timer"
+            systemd-analyze --user --man=no verify "$links/update-$lane.service" "$links/update-$lane.timer"
+            says "$lane" 'not updated yet'
+          done
+
       - name: Run Vaultwarden from the set, with made-up accounts
         run: HOME=$RUNNER_TEMP/home bash Tests/deploy/vaultwarden-real.test.sh
 
@@ -566,6 +587,33 @@ jobs:
           says service 'ok '
           says certificate 'ok '
           says sign-ins 'ok 0 failed'
+
+          # The set's own SQLite reads the list, and the server says its version. GitHub's limit may be used
+          # up for the address of this machine, so the lists are made up.
+          lists=$RUNNER_TEMP/lists
+          mkdir "$lists"
+          cat >"$lists/curl" <<'STUB'
+          #!/bin/bash
+          case "${!#}" in
+            https://api.github.com/*)
+              cat <<LIST
+          [{"tag_name":"99.0.0","draft":false,"prerelease":true,"published_at":"2026-01-01T00:00:00Z","body":""},
+          {"tag_name":"$RELEASE","draft":false,"prerelease":false,"published_at":"2026-01-01T00:00:00Z","body":"it's; \"made-up\"\r\ntext"}]
+          LIST
+              ;;
+            https://raw.githubusercontent.com/*) echo '  version = "98.0.0";' ;;
+            *) exec /usr/bin/curl "$@" ;;
+          esac
+          STUB
+          chmod +x "$lists/curl"
+          version=$(sed -n 's/^vaultwarden //p' "$HOME/.local/state/strongbox-lapis/vaultwarden/current/share/strongbox-lapis/versions")
+          served=$(curl -s -m 20 --cacert "$HOME/.local/share/strongbox-lapis/tls/ca.pem" \
+            "https://localhost:$(cat deploy/lapis/vaultwarden/port)/api/version")
+          [ "$served" = "\"$version\"" ] || fail "the server says that it is $served, and the set $version"
+          export RELEASE=$version
+          PATH=$lists:$PATH says version "ok Vaultwarden $version runs"
+          RELEASE=98.0.0
+          PATH=$lists:$PATH says version "bad Vaultwarden is behind: $version runs, 98.0.0 "
 
           # Wrong sign-ins with a name that exists and one that does not, from made-up addresses.
           sign_in() {

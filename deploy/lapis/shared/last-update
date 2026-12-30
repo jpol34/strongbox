@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# last-update <shared|strongbox>
+# The check of a lane that updates once a week: says how its last run of update-lane ended, and whether
+# runs still come. A lane without any unit on this device has nothing that could stay behind.
+set -uo pipefail
+export LC_ALL=C
+
+most=14 # days without a run, or without one that found or took the newest programs
+case "$#:${1-}" in
+    1:shared) programs='the shared programs' ;;
+    1:strongbox) programs="the programs of Strongbox's server" ;;
+    *) echo 'last-update: usage: last-update <shared|strongbox>' >&2; exit 2 ;;
+esac
+lane=$1
+root=$HOME/.local/state/strongbox-lapis
+links=$HOME/.config/systemd/user
+timer=update-$lane.timer
+
+linked=''
+for link in "$links"/*; do
+    [[ ! -L $link || $(readlink "$link") != */deploy/lapis/$lane/units/${link##*/} ]] || linked=1
+done
+[ -n "$linked" ] || { echo "note no unit of $lane is installed on this device, so $programs are not updated"; exit; }
+[ -e "$links/$timer" ] || { echo "bad $timer is not linked; run install.sh $lane"; exit; }
+linked=$(stat -c %Y "$links/$timer") || { echo "bad the time of $timer cannot be read"; exit; }
+
+ended=$linked good=$linked level='' text=''
+if [ -e "$root/$lane/update" ]; then
+    { read -r level ended good && IFS= read -r text; } <"$root/$lane/update" 2>/dev/null &&
+        [[ $level =~ ^(ok|note|bad)$ && $ended =~ ^[1-9][0-9]{0,11}$ && $good =~ ^(0|[1-9][0-9]{0,11})$ && $text == [a-zA-Z]* ]] ||
+        { echo "bad the result of the last update of $programs is damaged"; exit; }
+    [ "$good" -gt 0 ] || good=$linked
+fi
+now=$EPOCHSECONDS
+[ "$ended" -le $((now + 3600)) ] && [ "$good" -le $((now + 3600)) ] ||
+    { echo "bad the last update of $programs has a time in the future, so the clock was or is wrong"; exit; }
+
+# update-lane holds this lock while it runs, and has less than two hours.
+at_work() { [ $((now - ended)) -lt 7200 ] && exec {root_lock}<"$root" && ! flock -ns "$root_lock"; }
+if [ $((now - ended)) -gt $((most * 86400)) ]; then
+    echo "bad no update of $programs ran for $(((now - ended) / 86400)) days; see systemctl --user status $timer"
+elif [ -z "$level" ]; then
+    echo "note $programs were not updated yet; the first run comes on Sunday"
+elif [ "$text" = 'the last run broke off' ] && at_work; then
+    echo "note an update of $programs is being looked for"
+elif [ "$level" = bad ]; then
+    echo "bad $text; see journalctl --user -u update-$lane, then run systemctl --user start update-$lane"
+elif [ $((now - good)) -gt $((most * 86400)) ]; then
+    echo "bad no newer programs for $(((now - good) / 86400)) days: $text"
+else
+    echo "$level $text"
+fi

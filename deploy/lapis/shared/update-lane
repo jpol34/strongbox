@@ -332,12 +332,13 @@ services() {
         ! is "${unit##*/}" active || echo "${unit##*/} $folder"
     done
 }
-# Prints the checks of these services that are bad.
+# Prints the checks of these services that are bad. `version` tells how the updates go, and is bad for a run
+# that broke off, also while --settle brings it to its end.
 bad_checks() {
     local folder check
     while read -r _ folder; do
         for check in "$folder"/checks/*; do
-            [ -x "$check" ] || continue
+            [ -x "$check" ] && [ "${check##*/}" != version ] || continue
             [[ $(timeout -k 2 30 "$check" 2>/dev/null) != 'bad '* ]] || echo "${check#"$lapis/"}"
         done
     done <<<"$used" | sort -u

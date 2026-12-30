@@ -1,0 +1,12 @@
+[Unit]
+Description=Update the programs of Strongbox's server every week
+
+[Timer]
+# After update-shared, which begins at 05:25 and has 40 minutes and 10 more to stop, and after the backup at
+# 06:17. Where the --settle of that run needs more, the lock of update-lane keeps the two apart. A run that
+# was missed is not made up for by day, because it restarts the services of this lane.
+OnCalendar=Sun *-*-* 06:25:00 America/Chicago
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
