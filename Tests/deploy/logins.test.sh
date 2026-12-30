@@ -517,6 +517,14 @@ check "and nothing of it for the first" ends 1 'does not answer' get mail
 cp "$work/copy.json" "$work/server.json"
 server 's["logins"] = []; changed(); s["allowed"] = 5'
 check "a server with an empty vault has no such login" ends 3 'no login has this name' get --fresh mail
+mkdir -p "$work/other-set/bin"
+cp -P "$work/set/bin/sqlite3" "$work/other-set/bin/"
+printf '#!/bin/bash\ntouch %q\nexec %q "$@"\n' "$work/other-bw" "$work/set/bin/bw" >"$work/other-set/bin/bw"
+chmod +x "$work/other-set/bin/bw"
+LOGINS_PROGRAMS=$work/other-set check "with the programs of another set" ends 3 'no login has this name' get --fresh mail
+check "it runs those" [ -e "$work/other-bw" ]
+LOGINS_PROGRAMS=$work/none check "a set that is not there" ends 1 'programs are not here' get mail
+LOGINS_SERVER='' LOGINS_PROGRAMS=$work/other-set check "another set only for another server" ends 64 LOGINS_SERVER get mail
 LOGINS_SERVER=https://example.com check "no server outside of this device" ends 64 LOGINS_SERVER get mail
 unset LOGINS_SERVER LOGINS_SESSION
 cp "$work/kept.json" "$work/server.json"
