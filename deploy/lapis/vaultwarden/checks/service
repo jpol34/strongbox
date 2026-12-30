@@ -10,9 +10,11 @@ unit=vaultwarden.service
 opening=vaultwarden-open-signups.service
 ca=$HOME/.local/share/strongbox-lapis/tls/ca.pem
 health=$HOME/.local/state/strongbox-lapis/health.json
+mark=$HOME/.local/state/strongbox-lapis/vaultwarden/update-mark
 patience=10              # seconds for a restart to end; three requests of 4 seconds come on top
 longest_start=60         # seconds from the start of the unit to the first answer
 longest_open=$((16 * 60)) # seconds; systemd ends the server for the first account after 15 minutes
+longest_update=$((16 * 60)) # seconds; update-lane sets its end 15 minutes ahead
 
 is_there() { [ -e "$1" ] || [ -L "$1" ]; }
 if [ ! -e "$HOME/.config/systemd/user/$unit" ]; then
@@ -95,6 +97,14 @@ has_just_started() {
         ! grep -qsE '"vaultwarden/service", "level": ("bad"|.*just started)' "$health"
 }
 
+# update-lane stops the service until the time in this file at the latest. One that is killed leaves it.
+until=''
+if [ -e "$mark" ]; then
+    read -r until 2>/dev/null <"$mark"
+    [[ $until =~ ^[0-9]{1,12}$ && $until -gt $EPOCHSECONDS && $until -le $((EPOCHSECONDS + longest_update)) ]] ||
+        { echo 'bad an update of Vaultwarden did not come to its end; run update-lane --settle vaultwarden'; exit; }
+fi
+
 while true; do
     ! is_opening || exit 0
     ! look || { reached=1; break; }
@@ -113,7 +123,9 @@ if [ -n "$reached" ]; then
 fi
 
 active=$(property "$unit" ActiveState)
-if [[ $active =~ ^(activating|deactivating)$ && $(property "$unit" Result) == timeout ]]; then
+if [ -n "$until" ]; then
+    echo "note Vaultwarden is being updated, for $(((until - EPOCHSECONDS) / 60 + 1)) more minutes at most"
+elif [[ $active =~ ^(activating|deactivating)$ && $(property "$unit" Result) == timeout ]]; then
     # systemd ends the service once a month, and waits up to a minute before it starts it again.
     echo 'note Vaultwarden is in its monthly restart'
 elif [ "$active" != active ]; then

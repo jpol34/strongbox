@@ -1,0 +1,27 @@
+[Unit]
+Description=Update Vaultwarden and bw, with a way back
+After=vaultwarden.service
+
+[Service]
+Type=oneshot
+# %Y is the folder of this file in the checkout, also where systemd finds it through a link.
+ExecStart="%Y/../../shared/update-lane" vaultwarden
+# A run that was killed may have stopped the service, and leaves a copy of the data.
+ExecStopPost=-"%Y/../../shared/update-lane" --settle vaultwarden
+# Ends before the backup of the next hour.
+TimeoutStartSec=40min
+TimeoutStopSec=10min
+
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+# Other services share the 8 GB of the device.
+MemoryMax=3G
+OOMPolicy=continue
+
+# Nix makes namespaces and changes personality where it builds without its daemon.
+NoNewPrivileges=yes
+UMask=0077
+LimitCORE=0
+# The programs of the system stop when they find Nix's libraries.
+UnsetEnvironment=LD_LIBRARY_PATH LD_PRELOAD BASH_ENV

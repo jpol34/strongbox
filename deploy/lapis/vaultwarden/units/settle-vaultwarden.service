@@ -1,0 +1,22 @@
+[Unit]
+Description=Bring an update of Vaultwarden to its end that a power cut broke off
+After=vaultwarden.service
+# update-lane keeps the mark from before it stops the service until the run has ended.
+ConditionPathExistsGlob=|%h/.local/state/strongbox-lapis/vaultwarden/update-mark*
+ConditionPathExists=|%h/.local/share/strongbox-lapis/vaultwarden.update-check
+ConditionPathExistsGlob=|%h/.local/share/strongbox-lapis/vaultwarden.updates/*/data.new
+
+[Service]
+Type=oneshot
+# %Y is the folder of this file in the checkout, also where systemd finds it through a link.
+ExecStart="%Y/../../shared/update-lane" --settle vaultwarden
+TimeoutStartSec=10min
+
+NoNewPrivileges=yes
+UMask=0077
+LimitCORE=0
+# The programs of the system stop when they find Nix's libraries.
+UnsetEnvironment=LD_LIBRARY_PATH LD_PRELOAD BASH_ENV
+
+[Install]
+WantedBy=default.target

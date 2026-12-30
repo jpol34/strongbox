@@ -200,7 +200,18 @@ check "a server with the certificate of another CA is bad" says service bad 'doe
 serve
 check "and good again" says service ok
 
+mark=$state/update-mark
+echo $((EPOCHSECONDS + 890)) >"$mark"
+check "a service that answers during an update is good" says service ok
 shut
+unit vaultwarden ActiveState=inactive Result=success
+check "an update may stop it for a while" says service note 'is being updated, for 15 more minutes at most'
+for wrong in $((EPOCHSECONDS - 1)) $((EPOCHSECONDS + 1000)) made-up '' 99999999999999999999; do
+    echo "$wrong" >"$mark"
+    check "an update until '$wrong' is bad" says service bad 'run update-lane --settle vaultwarden'
+done
+rm "$mark"
+unit vaultwarden ActiveState=active Result=success
 check "a server that runs without an answer is bad" says service bad 'gives no answer'
 unit vaultwarden ActiveState=inactive Result=success
 check "a stopped service is bad" says service bad 'does not run'
@@ -438,7 +449,7 @@ run_at $((last + 26 * 3600))
 check "the next run makes it good" eval 'NOW=$((last + 26 * 3600)) says backup ok'
 
 # As a whole.
-for name in backup certificate service sign-ins; do
+for name in backup certificate service sign-ins update; do
     check "$name can be started" [ -x "$source/vaultwarden/checks/$name" ]
 done
 check "every check has said something" [ "$(wc -l <"$work/all-answers")" -gt 100 ]

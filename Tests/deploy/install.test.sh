@@ -369,6 +369,10 @@ install vaultwarden
 refused_untouched "an older device lock" 'vaultwarden 1.9.0 is older than the running 1.11.0'
 install --dry-run vaultwarden
 refused_untouched "an older device lock, dry run" 'vaultwarden 1.9.0 is older than the running 1.11.0'
+lock "$state/vaultwarden/flake.lock" 1.11.0-rc1
+before=$(tree)
+install vaultwarden
+refused_untouched "the pre-release of what runs" 'vaultwarden 1.11.0-rc1 is older than the running 1.11.0'
 rm "$state/vaultwarden/flake.lock"
 before=$(tree)
 install vaultwarden
@@ -413,6 +417,28 @@ check "a newer lock in the checkout is taken" has_version shared 'age 1.5.0'
 fresh
 install shared
 forget
+before=$(tree)
+run=$HOME/.local/share/strongbox-lapis/vaultwarden.updates/1000000000
+mkdir -p "$state/vaultwarden" "$run"
+echo 'open 2000000000' >"$run/state"
+before=$(tree)
+install vaultwarden
+refused_untouched "an update that has not ended" 'update-lane --settle vaultwarden'
+echo 'taken 2000000000' >"$run/state"
+# One that began, and was killed, while install.sh waited for its turn.
+flock "$state" sleep 60 &
+holder=$!
+(
+    sleep 4
+    echo 'open 2000000000' >"$run/state"
+    pkill -P "$holder"
+) &
+install vaultwarden
+check "an update that began meanwhile stops it" exits 1
+check "and is named" says 'update-lane --settle vaultwarden'
+check "and nothing is installed" [ ! -e "$state/vaultwarden/current" ]
+wait "$holder" 2>/dev/null
+rm "$run/state"
 before=$(tree)
 FREE=3000000000 install vaultwarden
 refused_untouched "too little space" 'free'

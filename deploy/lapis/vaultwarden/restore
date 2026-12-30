@@ -372,7 +372,7 @@ older_programs() {
     while read -r name version; do
         other=$(awk -v name="$name" '$1 == name { print $2 }' <<<"$2")
         [ -n "$other" ] || continue
-        [ "$(printf '%s\n' "$version" "$other" | sort -V | tail -n 1)" = "$other" ] ||
+        [ "$(printf '%s\n' "$version" "$other" | tr - '~' | sort -V | tail -n 1)" = "$(tr - '~' <<<"$other")" ] ||
             printf '%s %s instead of %s\n' "$name" "$other" "$version"
     done <<<"$1"
 }
@@ -558,6 +558,20 @@ fi
 if ! mv -T "$new" "$target"; then
     undo
     fail "$target cannot be written. No login was restored"
+fi
+if [ "$target" = "$service" ]; then
+    # What a cut-off update left to be done belongs to the data that was here.
+    for run in "$service.updates/"*/state; do
+        [ ! -e "$run" ] || sed -i 's/^open /undone /' "$run"
+    done
+    rm -f "$lanes/vaultwarden/update-mark"
+    # The copy that `logins` keeps can be newer than this data, and bw would not notice. The lock file
+    # stays, because a call may wait for it.
+    session=${XDG_RUNTIME_DIR:-/run/user/$UID}/strongbox-logins
+    if [ -d "$session" ] && ! { exec {kept}>"$session/lock" && flock -w 60 "$kept" &&
+        find "$session" -mindepth 1 -maxdepth 1 ! -name lock -exec rm -rf {} +; }; then
+        echo "The logins that were read before may still be given. Remove their copy: rm -r '$session'"
+    fi
 fi
 made=()
 sync -f "$target" || echo 'The disk did not confirm that everything is saved. Do not switch this machine off yet.'

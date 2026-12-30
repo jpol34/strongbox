@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # start [--allow-plain-file]
 # start --open-signups
+# start --check <set> <data folder>
 # Runs Vaultwarden over TLS on this device alone, closed to sign-ups. Its port is in the file
 # `port` beside this one. --allow-plain-file keeps the server key unsealed where this device
 # cannot seal.
@@ -9,6 +10,10 @@
 # account exists, for 14 minutes at most. The service comes back by itself. The open server listens
 # at a random port that only this command prints, because another tunnel of this device could lead
 # to the fixed one.
+#
+# --check runs the programs of any set on a copy of the data, for update-lane, until it is ended. It
+# listens at a random port too, which it writes to strongbox-vaultwarden-check/open-port in the
+# run-time folder. Its log lies there as well.
 #
 # Every setting comes from here. The environment, .env and Rocket.toml are not read, and a
 # config.json stops the start, because its settings would win.
@@ -21,19 +26,24 @@ umask 077
 open_minutes=14               # the unit ends the run at 15
 renew_before=$((90 * 86400))  # seconds
 log_size=$((5 * 1024 * 1024)) # bytes, for each of the two log files
+ends_within=15                # seconds for a server of --check
 
 fail() {
     echo "start: $1" >&2
     exit "${2:-1}"
 }
-usage() { fail 'usage: start [--allow-plain-file | --open-signups]' 2; }
+usage() { fail 'usage: start [--allow-plain-file | --open-signups | --check <set> <data folder>]' 2; }
 
-plain=() open=''
-[ $# -le 1 ] || usage
+plain=() open='' check=''
+[ $# -le 1 ] || [ "$#:$1" = 3:--check ] || usage
 case "${1-}" in
     '') ;;
     --allow-plain-file) plain=(--allow-plain-file) ;;
     --open-signups) open=1 ;;
+    --check)
+        [ $# -eq 3 ] || usage
+        check=1
+        ;;
     *) usage ;;
 esac
 
@@ -50,7 +60,18 @@ tunnel=strongbox-tunnel.service
 opening=vaultwarden-open-signups.service
 
 # One path for the whole run, so that the server and its web page stay a pair.
-programs=$(readlink -e "$state/current") || fail 'the programs are not here. Run install.sh vaultwarden first'
+if [ -n "$check" ]; then
+    programs=$(readlink -e "$2") || fail 'the set to check is not here'
+    [ -d "$3" ] && [ ! "$3" -ef "$data" ] || fail 'the data to check must be a copy'
+    data=$(readlink -e "$3") || exit 1
+    runtime=$XDG_RUNTIME_DIR/strongbox-vaultwarden-check
+    log=$runtime/log
+else
+    # update-lane was cut off between two renames. Vaultwarden would make a new and empty vault.
+    [ -e "$data" ] || [ ! -d "$data.put-back" ] || mv -T "$data.put-back" "$data" ||
+        fail "the data cannot be moved from $data.put-back to its place"
+    programs=$(readlink -e "$state/current") || fail 'the programs are not here. Run install.sh vaultwarden first'
+fi
 openssl() { env -i "$programs/bin/openssl" "$@"; }
 
 # Somebody who was only invited counts too.
@@ -131,8 +152,8 @@ if [ -n "$open" ]; then
         done
         exit
     fi
-    port=$(random_port) || fail 'no free port was found'
 fi
+[ -z "$open$check" ] || port=$(random_port) || fail 'no free port was found'
 
 [ -f "$config" ] || fail "$config is missing"
 domain=$(sed -n 's/^DOMAIN=//p' "$config" | tail -n 1)
@@ -141,6 +162,7 @@ if [[ $domain =~ ^\"(.*)\"$ || $domain =~ ^\'(.*)\'$ ]]; then domain=${BASH_REMA
 [ -n "$domain" ] || fail "$config does not set DOMAIN"
 [[ $domain =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$ ]] ||
     fail "DOMAIN in $config must be https:// and a host name, without a path"
+[ -z "$check" ] || domain=https://localhost:$port
 
 mkdir -p "$data" "$tls" || fail 'the folders for the data cannot be made'
 if [ -e "$data/config.json" ] || [ -L "$data/config.json" ]; then
@@ -185,7 +207,9 @@ authorityKeyIdentifier=keyid' -CA <(printf '%s\n' "$ca") -CAkey <(printf '%s\n' 
 }
 
 key=$("$shared/open-secret" vaultwarden-tls-key 2>/dev/null) || key=''
-if ! certificate_lasts "$renew_before"; then
+if [ -n "$check" ]; then
+    certificate_lasts 0 || fail 'the certificate of this device does not fit or has ended'
+elif ! certificate_lasts "$renew_before"; then
     if make_certificate; then
         echo 'start: made a new certificate' >&2
         # The tunnel reads the CA only when it starts.
@@ -239,10 +263,16 @@ write_log() {
     done
 }
 
-server=''
+server='' killer=''
 stop() {
     [ -n "$server" ] || exit 143
     kill "$server" 2>/dev/null
+    # systemd ends the service in the end. Nothing else ends a server of --check, and update-lane waits
+    # for it while the service is stopped.
+    if [ -n "$check" ] && [ -z "$killer" ]; then
+        { sleep "$ends_within"; kill -KILL -- "-$server"; } >/dev/null 2>&1 &
+        killer=$!
+    fi
 }
 trap 'rm -f "$runtime/tls.key" "$runtime/open-port"' EXIT
 trap stop HUP INT TERM
@@ -251,10 +281,8 @@ mkdir -p "$runtime" && chmod 700 "$runtime" && printf '%s\n' "$key" >"$runtime/t
 unset key
 
 signups=false
-if [ -n "$open" ]; then
-    signups=true
-    echo "$port" >"$runtime/open-port" || fail 'the port cannot be told'
-fi
+[ -z "$open" ] || signups=true
+[ -z "$open$check" ] || echo "$port" >"$runtime/open-port" || fail 'the port cannot be told'
 settings=(
     ENV_FILE=/dev/null
     ROCKET_CONFIG=/dev/null
@@ -279,9 +307,14 @@ settings=(
     # address.
     LOG_LEVEL=error,start=info
 )
+# Its jobs delete what is past its time, and update-lane counts what is there.
+[ -z "$check" ] || settings+=(JOB_POLL_INTERVAL_MS=0)
 exec {output}> >(write_log)
 writer=$!
-env -i "${settings[@]}" "$programs/bin/vaultwarden" >&"$output" {output}>&- &
+# With a process group of its own, so that what it started ends with it.
+own_group=()
+[ -z "$check" ] || own_group=(setsid)
+"${own_group[@]}" env -i "${settings[@]}" "$programs/bin/vaultwarden" >&"$output" {output}>&- &
 server=$!
 exec {output}>&-
 
@@ -297,5 +330,6 @@ while [ -n "$open" ] && kill -0 "$server" 2>/dev/null; do
 done
 # A signal ends a wait, but not yet the server.
 while wait "$server"; code=$?; kill -0 "$server" 2>/dev/null; do :; done
+[ -z "$killer" ] || kill "$killer" 2>/dev/null
 wait "$writer"
 exit "$code"

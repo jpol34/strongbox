@@ -14,13 +14,14 @@
 #
 # LOGINS_SERVER=https://localhost:<port> reads another Vaultwarden of this device. It needs
 # LOGINS_SESSION, a folder of its own in the run-time folder, which the caller makes and removes.
+# LOGINS_PROGRAMS=<set> takes bw and sqlite3 from that set, and needs LOGINS_SERVER.
 #
 # The kept copy of bw holds the API key in plain text, so everything lies in the run-time folder,
 # which must be in memory. The copy is read only while the sealed client ID is that of its account.
 # Secrets are in variables that are not exported, in pipes, and in the environment of bw alone.
 set +ax
 set -uo pipefail
-server=${LOGINS_SERVER-} session=${LOGINS_SESSION-} runtime=${XDG_RUNTIME_DIR:-/run/user/$UID}
+server=${LOGINS_SERVER-} session=${LOGINS_SESSION-} programs=${LOGINS_PROGRAMS-} runtime=${XDG_RUNTIME_DIR:-/run/user/$UID}
 # Settings of bw, Node and proxies around the caller would change what bw does.
 while read -r name; do export -n "${name?}"; done < <(compgen -e)
 unset BASH_ENV
@@ -80,7 +81,9 @@ esac
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P) || exit 1
 sealed=$HOME/.config/strongbox-lapis/sealed
 ca=$HOME/.local/share/strongbox-lapis/tls/ca.pem
-programs=$(readlink -e "$HOME/.local/state/strongbox-lapis/vaultwarden/current") ||
+# The kept copy of the service is left to its own bw.
+[ -z "$programs" ] || [ -n "$server" ] || fail 64 'LOGINS_PROGRAMS needs LOGINS_SERVER'
+programs=$(readlink -e "${programs:-$HOME/.local/state/strongbox-lapis/vaultwarden/current}") ||
     fail 1 'the programs are not here. Run install.sh vaultwarden first'
 [ -r "$ca" ] || fail 1 "$ca is missing. Vaultwarden makes it at its first start"
 runtime=$(readlink -e "$runtime") && [ -d "$runtime" ] && [ -O "$runtime" ] ||
