@@ -926,6 +926,26 @@ for step in 'mv -T *put-back */vaultwarden' 'ln */current'; do
     stays_at 1.38.0 "killed before ${step%% *} on the way back from a loss" 0
     check "killed before ${step%% *} on the way back from a loss: nothing is told as lost" no_loss
 done
+# A disk that is full by the time the data should come back.
+sed -i '2i if [ -e "$WORK/full" ] \&\& [[ "$*" == *put-back.new* ]]; then echo "cp: No space left on device" >\&2; exit 1; fi' "$work/tools/cp"
+fresh
+newest 1.39.0
+does 1.39.0 dead-eats
+: >"$work/full"
+run vaultwarden
+check 'a full disk on the way back from a loss: the old version runs' version_is 1.38.0
+check 'a full disk on the way back from a loss: it is told' tells_loss "$(folder_of undone)" ciphers
+check 'a full disk on the way back from a loss: nothing is left' tidy
+fresh
+newest 1.39.0
+does 1.39.0 migrates eats then-ends
+: >"$work/full"
+run vaultwarden
+check 'a full disk after a migration: the way back waits for room' [ -n "$(folder_of open)" ]
+rm "$work/full"
+run vaultwarden
+check 'a full disk after a migration: with room, the old version runs' version_is 1.38.0
+check 'a full disk after a migration: with every login' all_there
 fresh
 newest 1.39.0
 does 1.39.0 migrates eats

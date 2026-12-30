@@ -780,7 +780,9 @@ go_back() {
             if nobody_changed_it "$run" && can_read "$run/data"; then unchanged=1; fi
             # The newer programs run while the data changes places, because they read both.
             [ -n "$unchanged$way$same" ] || return 2
-            [ -z "$unchanged" ] || [ -n "$way" ] || swap_in "$run/data" || return 1
+            # Without room for the copy, the old programs take the data as it is, if they can. That is told.
+            [ -z "$unchanged" ] || [ -n "$way" ] || swap_in "$run/data" ||
+                { [ -n "$same" ] && [ -d "$data" ] && can_read "$data"; } || return 1
         fi
     fi
     switch_to old || return 1
