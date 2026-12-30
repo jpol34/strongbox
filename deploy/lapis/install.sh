@@ -69,6 +69,9 @@ if [ "$lane" != tunnel ]; then
     [ -f "$lock" ] || fail "$lock is missing. Nothing was changed"
 fi
 
+[ ! -e "$state/updating" ] ||
+    fail "an update of $lane runs or broke off. Wait for its end, or run $here/shared/update-lane --settle $lane. Nothing was changed"
+
 places=("$HOME")
 [ ! -d /nix/store ] || places+=(/nix/store)
 free=$(df --output=avail -B1 "${places[@]}" | tail -n +2 | sort -n | head -n 1)

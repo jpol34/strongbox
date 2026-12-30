@@ -414,6 +414,13 @@ fresh
 install shared
 forget
 before=$(tree)
+mkdir -p "$state/vaultwarden"
+touch "$state/vaultwarden/updating"
+before=$(tree)
+install vaultwarden
+refused_untouched "an update that has not ended" 'update-lane --settle vaultwarden'
+rm "$state/vaultwarden/updating"
+before=$(tree)
 FREE=3000000000 install vaultwarden
 refused_untouched "too little space" 'free'
 FAKE_SYSTEMCTL=absent install vaultwarden
