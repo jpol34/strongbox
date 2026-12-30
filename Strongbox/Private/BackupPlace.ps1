@@ -81,6 +81,22 @@ function Get-StrongboxPlaceList {
     $names
 }
 
+function Get-StrongboxPlaceFileSize {
+    # Returns how many bytes a backup at the place has by the word of the place, or nothing when it cannot tell.
+    param([Parameter(Mandatory)] [object] $Place, [Parameter(Mandatory)] [string] $Name)
+    $ErrorActionPreference = 'Stop'
+    Assert-StrongboxBackupPlace -Place $Place
+    if ($Name -cnotmatch "\A$script:StrongboxPlaceFile\z") {
+        throw (New-StrongboxError -Id 'StrongboxFileRefused' -Category InvalidArgument -Message "'$Name' is not the name of a backup.")
+    }
+    $output = if ($Place.kind -ceq 'ssh') {
+        Invoke-StrongboxPlaceScript -Place $Place -Script size -Name $Name
+    } else {
+        (Invoke-StrongboxRclone -Place $Place -Arguments 'lsf', '--format', 's', (Get-StrongboxRclonePath $Place $Name)).Output
+    }
+    if ([System.Text.Encoding]::Latin1.GetString([byte[]]$output) -cmatch '(?:\A|\n)(?:strongbox-size )?(\d{1,18})\r?\n\z') { [long]$Matches[1] }
+}
+
 function Get-StrongboxPlaceLabel {
     param([Parameter(Mandatory)] [object] $Place)
     "the $($Place.kind) place '$($Place.target):$($Place.folder)'"
@@ -166,6 +182,10 @@ for file in "$folder"/strongbox-*.age "$folder"/vaultwarden-*.tar.age "$folder"/
   [ ! -f "$file" ] || echo "${file##*/}";
 done
 '@
+        size = @'
+size=$(wc -c < "$folder/$name") || fail "The backup cannot be read.";
+echo "strongbox-size $((size))"
+'@
         get  = @'
 sum=$(sha256sum < "$folder/$name") || fail "The backup cannot be read.";
 echo "strongbox-file ${sum%% *}";
@@ -185,14 +205,19 @@ function Invoke-StrongboxPlaceScript {
     # Returns what the script printed on the host, as bytes, or throws.
     param(
         [Parameter(Mandatory)] [object] $Place,
-        [Parameter(Mandatory)] [ValidateSet('put', 'list', 'get')] [string] $Script,
+        [Parameter(Mandatory)] [ValidateSet('put', 'list', 'size', 'get')] [string] $Script,
         [string] $Name,
         [string] $Hash,
         [byte[]] $InputBytes
     )
     $values = @($Place.folder, $Name, $Hash | ForEach-Object { "'$($_.Replace("'", "'\''"))'" }) -join ' '
+    # These win over the user's ssh settings, which could accept an unknown host key.
     # ServerAliveInterval ends a call whose connection died; without it the call would wait on.
-    $arguments = '-T', '-o', 'ServerAliveInterval=15', $Place.target, "sh -c '$($script:StrongboxPlaceScripts[$Script])' strongbox $values"
+    $arguments = @(
+        '-T', '-o', 'StrictHostKeyChecking=yes', '-o', 'UpdateHostKeys=no', '-o', 'ServerAliveInterval=15'
+        '-o', 'ClearAllForwardings=yes', '-o', 'ForwardAgent=no', $Place.target
+        "sh -c '$($script:StrongboxPlaceScripts[$Script])' strongbox $values"
+    )
     $result = Invoke-StrongboxTool -Tool ssh -Arguments $arguments -InputBytes $InputBytes -InputIsEncrypted -Environment @{ LD_LIBRARY_PATH = $null }
     if ($result.ExitCode -ne 0) {
         throw (New-StrongboxError -Id 'StrongboxPlaceFailed' -Category ConnectionError -Message "$(Get-StrongboxPlaceLabel $Place) did not do what was asked: ssh ended with exit code $($result.ExitCode). $($result.ErrorText)".Trim())

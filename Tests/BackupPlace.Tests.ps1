@@ -62,7 +62,7 @@ static class Stub {
         var at = 0;
         while (args[at].StartsWith("-")) { at += args[at] == "-o" ? 2 : 1; }
         var command = string.Join(" ", args, at + 1, args.Length - at - 1);
-        var kind = command.Contains("mktemp") ? "put" : command.Contains("sha256sum") ? "get" : "list";
+        var kind = command.Contains("mktemp") ? "put" : command.Contains("sha256sum") ? "get" : command.Contains("wc -c") ? "size" : "list";
         File.AppendAllText(Path.Combine(log, "calls"), kind + "\n");
         if (mode == "offline") {
             Console.Error.Write("ssh: connect to host example-host port 22: Connection timed out\n");
@@ -150,7 +150,7 @@ change() {
         $ssh = @'
 while [ "${1#-}" != "$1" ]; do [ "$1" = -o ] && shift; shift; done
 shift
-case "$*" in *mktemp*) kind=put ;; *sha256sum*) kind=get ;; *) kind=list ;; esac
+case "$*" in *mktemp*) kind=put ;; *sha256sum*) kind=get ;; *"wc -c"*) kind=size ;; *) kind=list ;; esac
 echo $kind >>"$STUB_LOG/calls"
 cat >"$STUB_LOG/input"
 if [ "$mode" = offline ]; then echo 'ssh: connect to host example-host port 22: Connection timed out' >&2; exit 255; fi
@@ -362,6 +362,17 @@ Describe 'A backup place of kind <Kind>' -ForEach @{ Kind = 'ssh' }, @{ Kind = '
         Get-AtHost | Should -BeExactly '.strongbox-2.age.other', 'strongbox-1.age', 'strongbox-1.age.sha256'
     }
 
+    It 'tells the size of a backup' {
+        $file = New-Backup 'strongbox-1.age'
+        Copy-ToPlace $place $file
+        if ($Kind -eq 'ssh') { Set-Mode 'noise' }
+        $size = Invoke-Private Get-StrongboxPlaceFileSize @{ Place = $place; Name = 'strongbox-1.age' }
+        $size | Should -BeOfType [long]
+        $size | Should -Be ([System.IO.FileInfo]::new($file).Length)
+        { Invoke-Private Get-StrongboxPlaceFileSize @{ Place = $place; Name = 'strongbox-2.age' } } | Should -Throw
+        (Get-Failure { Invoke-Private Get-StrongboxPlaceFileSize @{ Place = $place; Name = 'notes.txt' } }).Id | Should -BeExactly 'StrongboxFileRefused'
+    }
+
     It 'says that a backup is not there' {
         Copy-ToPlace $place (New-Backup 'strongbox-1.age')
         (Get-Failure { Read-FromPlace $place 'strongbox-2.age' }).Id | Should -BeExactly 'StrongboxPlaceFailed'
@@ -405,6 +416,20 @@ Describe 'A place' {
         Copy-ToPlace (New-Place ssh) $file
         Get-List (New-Place ssh) | Should -BeExactly 'strongbox-1.age'
         Get-SumOf (Read-FromPlace (New-Place ssh) 'strongbox-1.age') | Should -BeExactly (Get-Sum $file)
+    }
+
+    It 'over ssh takes a known host key only, in every call' {
+        Copy-ToPlace (New-Place ssh) (New-Backup 'strongbox-1.age')
+        $null = Get-List (New-Place ssh)
+        $null = Read-FromPlace (New-Place ssh) 'strongbox-1.age'
+        $null = Invoke-Private Get-StrongboxPlaceFileSize @{ Place = New-Place ssh; Name = 'strongbox-1.age' }
+        $calls = @(Get-Log 'calls')
+        $calls | Should -BeExactly 'put', 'list', 'get', 'size'
+        $seen = @(Get-Log 'seen')
+        foreach ($option in 'BatchMode=yes', 'StrictHostKeyChecking=yes', 'UpdateHostKeys=no', 'ClearAllForwardings=yes', 'ForwardAgent=no') {
+            @($seen -ceq $option) | Should -HaveCount $calls.Count -Because $option
+        }
+        @($seen -like 'StrictHostKeyChecking=*') | Should -HaveCount $calls.Count
     }
 
     It 'gives only files with the name of a backup, not <_>' -ForEach '../strongbox-1.age', 'strongbox-1.age/../x', 'notes.txt', "strongbox-1.age`n", 'strongbox-$(x).age' {
