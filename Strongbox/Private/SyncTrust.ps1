@@ -51,15 +51,17 @@ function Test-StrongboxSignature {
     .SYNOPSIS
         Returns whether the signature over the fields was made with the private half of the key.
     .DESCRIPTION
-        False also for a key, a signature or fields that do not have their one form.
+        False also for a key, a signature or fields that do not have their one form. The parameters take
+        any type, because a field out of an answer can hold anything and a failed binding is another error.
     #>
     param(
         [Parameter(Mandatory)][ValidateSet('envelope', 'list', IgnoreCase = $false)][string] $Kind,
-        [Parameter(Mandatory)][AllowNull()][AllowEmptyCollection()][AllowEmptyString()][string[]] $Field,
-        [Parameter(Mandatory)][AllowNull()][AllowEmptyString()][string] $PublicKey,
-        [Parameter(Mandatory)][AllowNull()][AllowEmptyString()][string] $Signature
+        [Parameter(Mandatory)][AllowNull()][AllowEmptyCollection()][AllowEmptyString()][object] $Field,
+        [Parameter(Mandatory)][AllowNull()][AllowEmptyCollection()][AllowEmptyString()][object] $PublicKey,
+        [Parameter(Mandatory)][AllowNull()][AllowEmptyCollection()][AllowEmptyString()][object] $Signature
     )
     $ErrorActionPreference = 'Stop'
+    foreach ($text in $Field) { if ($text -isnot [string]) { return $false } }
     $key = ConvertFrom-StrongboxBase64 -Text $PublicKey -Length 91
     $given = ConvertFrom-StrongboxBase64 -Text $Signature -Length 64
     if ($null -eq $key -or $null -eq $given) { return $false }
@@ -90,13 +92,17 @@ function Get-StrongboxSignedText {
 }
 
 function ConvertFrom-StrongboxBase64 {
-    # Returns the bytes, or null when the text is not standard base64 with padding or has another length.
-    param([AllowNull()][object] $Text, [int] $Length = -1)
+    # Returns the bytes, or null when the text is not standard base64 with padding, has another length or
+    # more bytes than MaxLength.
+    param([AllowNull()][object] $Text, [int] $Length = -1, [int] $MaxLength = [int]::MaxValue)
     if ($Text -isnot [string]) { return }
+    # A text of the wrong size is not decoded.
+    if ($Length -ge 0 -and $Text.Length -ne 4 * [Math]::Ceiling($Length / 3)) { return }
+    if ($Text.Length -gt 4 * [Math]::Ceiling($MaxLength / 3)) { return }
     try { $bytes = [Convert]::FromBase64String($Text) } catch { return }
     # .NET also reads blanks and unused bits, which would give one content several texts.
     if (-not [string]::Equals([Convert]::ToBase64String($bytes), $Text, [System.StringComparison]::Ordinal)) { return }
-    if ($Length -ge 0 -and $bytes.Length -ne $Length) { return }
+    if ($bytes.Length -gt $MaxLength -or ($Length -ge 0 -and $bytes.Length -ne $Length)) { return }
     , $bytes
 }
 

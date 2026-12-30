@@ -119,6 +119,11 @@ BeforeAll {
         $bytes[$At] = $bytes[$At] -bxor 1
         [Convert]::ToBase64String($bytes)
     }
+    function Add-Padding {
+        # Adds a field that no reader knows, until the JSON has this many bytes.
+        param([string] $Json, [int] $Bytes)
+        $Json.TrimEnd('}') + ',"pad":"' + 'x' * ($Bytes - $Json.Length - 9) + '"}'
+    }
     function Assert-Fails {
         # The one message with the item ID and nothing else, under the given ID.
         param([scriptblock] $Do, [string] $ErrorId = 'StrongboxDoesNotOpen', [string] $Id = $itemId)
@@ -204,6 +209,20 @@ Describe 'Splitting an internal name' {
         [string]::Equals($split.Project, $Project, 'Ordinal') | Should -BeTrue
     }
 
+    It 'gives the same ID and base under a culture whose small I has no dot' {
+        $payload = New-Payload { $p.name = 'DEMO.API_KEYI'; $p.project = 'SHOPI' }
+        $saved = [cultureinfo]::CurrentCulture
+        try {
+            $given = foreach ($culture in 'en-US', 'tr-TR') {
+                [cultureinfo]::CurrentCulture = $culture
+                "$(Get-Id 'DEMO.API_KEYI::SHOPI') $(Get-Base $payload)"
+            }
+        } finally {
+            [cultureinfo]::CurrentCulture = $saved
+        }
+        $given[1] | Should -BeExactly $given[0]
+    }
+
     It 'gives one ID for two spellings, and another for an invisible character' {
         Get-Id 'DEMO.api_KEY::Shop' | Should -BeExactly $itemId
         Get-Id "demo.api_key$([char]0x200D)::shop" | Should -Not -BeExactly $itemId
@@ -264,6 +283,7 @@ Describe 'The form of a payload' {
             @{ Case = 'another kind'; Edit = { $p.kind = 'Item' } }
             @{ Case = 'an item ID in capitals'; Edit = { $p.itemId = $p.itemId.ToUpperInvariant() } }
             @{ Case = 'an item without recordId'; Edit = { $p.recordId = $null } }
+            @{ Case = 'a recordId that is none'; Edit = { $p.recordId = 'abc' } }
             @{ Case = 'no name'; Edit = { $p.name = $null; $p.project = $null } }
             @{ Case = 'an empty name'; Edit = { $p.name = ''; $p.project = $null } }
             @{ Case = 'a project that is a number'; Edit = { $p.project = 5 } }
@@ -297,6 +317,8 @@ Describe 'The form of a payload' {
             @{ Case = 'a changedBy that is no device ID'; Edit = { $p.changedBy = 'device-one' } }
             @{ Case = 'missing settles'; Edit = { $p.Remove('settles') } }
             @{ Case = 'settles with something else than a base'; Edit = { $p.settles = @('abc') } }
+            @{ Case = 'settles with a base in capitals behind a good one'; Edit = { $p.settles = @(('ab' * 32), ('AB' * 32)) } }
+            @{ Case = 'settles with the right number of characters in two wrong entries'; Edit = { $p.settles = @(('ab' * 31), ('ab' * 33)) } }
             @{ Case = 'a name with psht:'; Edit = { $p.name = 'psht:a' } }
             @{ Case = 'a name like a date'; Edit = { $p.name = '2030-01-05T' } }
             @{ Case = 'a name like no real date'; Edit = { $p.name = '9999-99-99Tx' } }
@@ -376,6 +398,7 @@ Describe 'The form of a payload' {
         @{ Case = '101 choices'; Edit = { $c.choices = @($c.choices[0]) + @($c.choices[1]) * 100 } }
         @{ Case = 'a name with psht:'; Edit = { $c.name = 'psht:a' } }
         @{ Case = 'no foundAt'; Edit = { $c.foundAt = $null } }
+        @{ Case = 'a foundAt that is a number'; Edit = { $c.foundAt = 5 } }
     ) {
         $payload = New-Conflict $Edit
         Get-Fault $payload | Should -Not -BeNullOrEmpty
@@ -551,6 +574,46 @@ Describe 'An envelope' {
         Assert-Fails { Unprotect-Item (Copy-Envelope $envelope $With) }
     }
 
+    It 'gives no other error for a <Field> of any other type' -ForEach @(
+        'itemId', 'revision', 'keyEpoch', 'keyHash', 'nonce', 'tag', 'ciphertext', 'signature', 'deviceId' | ForEach-Object { @{ Field = $_ } }
+    ) {
+        $plain = 'this item was changed or does not belong here'
+        foreach ($json in 'null', 'true', '1.5', '99999999999999999999', '""', '"x"', '[]', '[null]', '[[]]', '["x"]', '["x","y"]', '{}', '{"a":1}', 'itself') {
+            $value = $json -ceq 'itself' ? @(, $envelope.$Field) : (Invoke-Private ConvertFrom-StrongboxJson @{ Text = "{`"it`":$json}" }).it
+            $changed = Copy-Envelope $envelope @{ $Field = $value }
+            $calls = @({ Unprotect-Item $changed })
+            # The hash does not cover the signature, and there is one for a ciphertext without a byte.
+            if ($Field -cne 'signature' -and "$Field$json" -cne 'ciphertext""') { $calls += { Get-Hash $changed } }
+            foreach ($call in $calls) {
+                $failure = $null
+                try { & $call | Out-Null } catch { $failure = $_ }
+                "$json $($failure.FullyQualifiedErrorId)" | Should -BeExactly "$json StrongboxDoesNotOpen"
+                $failure.Exception.Message | Should -BeExactly ($Field -ceq 'itemId' ? $plain : "${plain}: $itemId")
+            }
+        }
+    }
+
+    It 'gives no other error for <Case> in place of an envelope' -ForEach @(
+        @{ Case = 'null'; Thing = $null }, @{ Case = 'an empty text'; Thing = '' }, @{ Case = 'a text'; Thing = 'x' }, @{ Case = 'a number'; Thing = 5 }
+        @{ Case = 'an empty list'; Thing = @() }, @{ Case = 'a list'; Thing = @(1, $null) }, @{ Case = 'an empty object'; Thing = [pscustomobject]@{} }
+    ) {
+        foreach ($call in { Unprotect-Item $Thing }, { Get-Hash $Thing }) {
+            $failure = $null
+            try { & $call | Out-Null } catch { $failure = $_ }
+            $failure.FullyQualifiedErrorId | Should -BeExactly 'StrongboxDoesNotOpen'
+            $failure.Exception.Message | Should -BeExactly 'this item was changed or does not belong here'
+        }
+    }
+
+    It 'is not sealed with <Case>' -ForEach @(
+        @{ Case = 'a key of 16 bytes'; With = @{ Key = [byte[]](1..16) }; Message = 'A vault key has 32 bytes.' }
+        @{ Case = 'a vault ID that is none'; With = @{ VaultId = 'vault' }; Message = 'The vault ID has not the form of one.' }
+        @{ Case = 'a device ID that is none'; With = @{ DeviceId = 'device-one' }; Message = 'The device ID has not the form of one.' }
+        @{ Case = 'the epoch 0'; With = @{ KeyEpoch = 0L }; Message = 'A key epoch is a number from 1 up.' }
+    ) {
+        { Protect-Item -With $With } | Should -Throw $Message
+    }
+
     It 'repeats no item ID that has not the form of one' {
         $failure = $null
         try { Unprotect-Item (Copy-Envelope $envelope @{ itemId = 'made-up-name' }) } catch { $failure = $_ }
@@ -619,7 +682,10 @@ Describe 'What stands inside an envelope' {
     It 'must have the name and the ID in each choice of a conflict' {
         $good = ConvertTo-Json (New-Conflict) -Depth 9 -Compress
         (Unprotect-Item (Protect-Raw $good -Kind conflict -Revision 0) -Kind conflict).Kind | Should -BeExactly 'conflict'
-        foreach ($edit in { $c.choices[1].payload.name = 'demo.Other' }, { $c.choices[1].payload.itemId = 'ab' * 32 }) {
+        foreach ($edit in @(
+                { $c.name = 'demo.Other' }, { $c.itemId = 'ab' * 32 }
+                { $c.choices[0].payload.name = 'demo.Other' }, { $c.choices[0].payload.itemId = 'ab' * 32 }
+                { $c.choices[1].payload.name = 'demo.Other' }, { $c.choices[1].payload.itemId = 'ab' * 32 })) {
             $json = ConvertTo-Json (New-Conflict $edit) -Depth 9 -Compress
             Assert-Fails { Unprotect-Item (Protect-Raw $json -Kind conflict -Revision 0) -Kind conflict }
         }
@@ -662,6 +728,26 @@ Describe 'What stands inside an envelope' {
         foreach ($json in 'made-up-01', '[]', '"text"', 'null', '', '{}', "$([char]0xFEFF)$docPayloadText") { Assert-Fails { Unprotect-Item (Protect-Raw $json) } }
     }
 
+    It 'does not open with a list or an object where <Field> has none' -ForEach @(
+        'format', 'kind', 'itemId', 'recordId', 'name', 'project', 'value', 'deleted', 'notes', 'lastRotated', 'changedAt', 'changedBy', 'settles',
+        'purpose', 'usedBy', 'owner', 'rotationDays', 'status', 'oldName' | ForEach-Object { @{ Field = $_ } }
+    ) {
+        foreach ($thing in @(5), @(, @()), @(@{}), @($null), @{ a = 1 }, @()) {
+            # These two may be such a thing.
+            if (($Field -ceq 'notes' -and $thing -is [hashtable]) -or ($Field -in 'usedBy', 'settles' -and $thing -is [array] -and -not $thing.Count)) { continue }
+            $payload = New-Payload { if ($p.Contains($Field)) { $p[$Field] = $thing } else { $p.notes[$Field] = $thing } }
+            Assert-Fails { Unprotect-Item (Protect-Raw (ConvertTo-Json $payload -Depth 5 -Compress)) -Kind item, kept }
+        }
+    }
+
+    It 'comes back unchanged with lists of quotes, line ends and other scripts' {
+        $user = '"', '\', "`n", "a`r`n", "$([char]0xE9)", [char]::ConvertFromUtf32(0x10000), "$([char]0xFFFF)", '","'
+        $opened = Unprotect-Item (Protect-Item (New-Payload { $p.notes.usedBy = $user; $p.settles = @(('ab' * 32), ('cd' * 32)) }))
+        [string]::Join('|', $opened.Payload.notes.usedBy) | Should -BeExactly ([string]::Join('|', $user))
+        $opened.Payload.notes.usedBy.Count | Should -Be $user.Count
+        $opened.Payload.settles -join ' ' | Should -BeExactly "$('ab' * 32) $('cd' * 32)"
+    }
+
     It 'comes back unchanged with every control character, quotes and other scripts' {
         $value = -join (0..0x7F | ForEach-Object { [char]$_ }) + "$([char]0x2028)$([char]0xE9)$([char]0x200D)$([char]0xFEFF)" + [char]::ConvertFromUtf32(0x1F600)
         $payload = New-Payload { $p.value = $value }
@@ -671,6 +757,71 @@ Describe 'What stands inside an envelope' {
         $text.Contains([string][char]0x7F, 'Ordinal') | Should -BeTrue
         [regex]::Matches($text, '\\u').Count | Should -Be 32
         [string]::Equals((Unprotect-Item (Protect-Item $payload)).Payload.value, $value, 'Ordinal') | Should -BeTrue
+    }
+}
+
+Describe 'The size of an envelope' {
+    BeforeAll {
+        $keptText = ConvertTo-Json (New-Payload -Kind kept) -Depth 5 -Compress
+        $conflictText = ConvertTo-Json (New-Conflict) -Depth 9 -Compress
+        $head = $conflictText.Substring(0, $conflictText.IndexOf('"choices":')) + '"choices":'
+        # Seconds for the slowest machine that runs this. One call of PowerShell for each entry takes minutes.
+        $bound = 30
+        function Measure-Seconds { param([scriptblock] $Do) (Measure-Command $Do).TotalSeconds }
+    }
+
+    It 'is <Limit> bytes of ciphertext at most for <Kind>' -ForEach @(
+        @{ Kind = 'item'; Limit = 72000; Revision = 1 }, @{ Kind = 'kept'; Limit = 72000; Revision = 0 }, @{ Kind = 'conflict'; Limit = 750000; Revision = 0 }
+    ) {
+        $text = @{ item = $docPayloadText; kept = $keptText; conflict = $conflictText }[$Kind]
+        $fits = Protect-Raw (Add-Padding $text $Limit) -Kind $Kind -Revision $Revision
+        [Convert]::FromBase64String($fits.ciphertext).Length | Should -Be $Limit
+        $asked = $Revision ? 'item' : ('kept', 'conflict')
+        (Unprotect-Item $fits -Kind $asked).Kind | Should -BeExactly $Kind
+        $above = Protect-Raw (Add-Padding $text ($Limit + 1)) -Kind $Kind -Revision $Revision
+        Assert-Fails { Unprotect-Item $above -Kind $asked }
+        Assert-Fails { Unprotect-Item $above -Kind $Kind }
+    }
+
+    It 'is looked at before the key' {
+        $above = Protect-Raw (Add-Padding $docPayloadText 72001)
+        Assert-Fails { Unprotect-Item $above -Keys @() }
+        Assert-Fails { Get-Hash $above }
+    }
+
+    It 'gives a hash for any size that a conflict can have, whatever kind is asked for' {
+        $large = Protect-Raw (Add-Padding $conflictText 72001) -Kind conflict -Revision 0
+        Get-Hash $large kept | Should -Match '\A[0-9a-f]{64}\z'
+    }
+
+    It 'holds nobody up with <Case>' -ForEach @(
+        @{ Case = 'choices of 370,000 zeros'; Tail = { '[' + '0,' * 369999 + '0]}' } }
+        @{ Case = 'a name of 370,000 zeros'; Tail = { '[],"name":[' + '0,' * 369999 + '0]}' } }
+        @{ Case = 'choices of 37,000 empty objects'; Tail = { '[' + '{"payload":{}},' * 36999 + '{"payload":{}}]}' } }
+        @{ Case = 'a usedBy of 180,000 empty texts'; Tail = { '[{"origin":"server","payload":' + $docPayloadText.Replace('["web","worker"]', '[' + '"",' * 179999 + '""]') + '}]}' } }
+        @{ Case = '100 conflicts of 100 choices'; Tail = {
+                $inner = '[' + (, '{"payload":{"kind":"conflict"}}' * 100 -join ',') + ']'
+                '[' + (, ('{"payload":{"kind":"conflict","choices":' + $inner + '}}') * 100 -join ',') + ']}'
+            }
+        }
+    ) {
+        $envelope = Protect-Raw ($head + (& $Tail)) -Kind conflict -Revision 0
+        Measure-Seconds { Assert-Fails { Unprotect-Item $envelope -Kind conflict } } | Should -BeLessThan $bound
+    }
+
+    It 'holds nobody up with the most entries that open, <Case>' -ForEach @(
+        @{ Case = 'a letter each'; User = 'a' }, @{ Case = 'an accented letter each'; User = "$([char]0xE9)" }, @{ Case = 'a quote each'; User = '"' }
+    ) {
+        $payload = New-Conflict {
+            $c.choices[1].payload.notes.usedBy = @($User) * 4900
+            $c.choices = @($c.choices[0]) + @($c.choices[1]) * 24
+        }
+        $script:sealed = $null
+        $script:opened = $null
+        Measure-Seconds { $script:sealed = Protect-Item $payload -Revision 0 } | Should -BeLessThan $bound
+        Measure-Seconds { $script:opened = Unprotect-Item $sealed -Kind conflict } | Should -BeLessThan $bound
+        $opened.Payload.choices[24].payload.notes.usedBy.Count | Should -Be 4900
+        Measure-Seconds { foreach ($choice in $opened.Payload.choices) { Get-Base $choice.payload } } | Should -BeLessThan $bound
     }
 }
 

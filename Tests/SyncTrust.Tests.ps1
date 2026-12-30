@@ -120,6 +120,14 @@ Describe 'The owner key' {
     }
 }
 
+Describe 'Bytes in base64' {
+    It 'are read up to MaxLength and with exactly Length: <Bytes> bytes' -ForEach @(@{ Bytes = 3 }, @{ Bytes = 4 }, @{ Bytes = 5 }, @{ Bytes = 6 }, @{ Bytes = 7 }) {
+        $text = [Convert]::ToBase64String([byte[]]::new($Bytes))
+        $null -ne (ConvertFrom-StrongboxBase64 -Text $text -MaxLength 5) | Should -Be ($Bytes -le 5)
+        $null -ne (ConvertFrom-StrongboxBase64 -Text $text -Length 5) | Should -Be ($Bytes -eq 5)
+    }
+}
+
 Describe 'A signature' {
     BeforeAll {
         $pair = New-StrongboxSigningKey
@@ -189,6 +197,28 @@ Describe 'A signature' {
         @{ Case = 'with one byte changed'; Edit = { Edit-Bytes $args[0] 40 } }
     ) {
         Test-StrongboxSignature -Kind envelope -Field $fields -PublicKey $pair.PublicKey -Signature (& $Edit $signature) | Should -BeFalse
+    }
+
+    It 'answers false for a signature, a key or a field that is <Case>' -ForEach @(
+        @{ Case = 'null'; Thing = $null }, @{ Case = 'an empty list'; Thing = @() }, @{ Case = 'a list with null'; Thing = @(, $null) }
+        @{ Case = 'a list in a list'; Thing = @(, @()) }, @{ Case = 'a list of texts'; Thing = @('x', 'y') }, @{ Case = 'a number'; Thing = 5 }
+        @{ Case = 'false'; Thing = $false }, @{ Case = 'an object'; Thing = [pscustomobject]@{ a = 1 } }
+    ) {
+        $with = @{ Kind = 'envelope'; Field = $fields; PublicKey = $pair.PublicKey; Signature = $signature }
+        foreach ($name in 'Signature', 'PublicKey', 'Field') {
+            $other = $with.Clone()
+            $other[$name] = $Thing
+            Test-StrongboxSignature @other | Should -BeFalse
+        }
+        $other = $with.Clone()
+        $other.Field = $fields[0..6] + , $Thing
+        Test-StrongboxSignature @other | Should -BeFalse
+        # A list that holds the right text is not that text.
+        foreach ($name in 'Signature', 'PublicKey') {
+            $other = $with.Clone()
+            $other[$name] = @(, $with[$name])
+            Test-StrongboxSignature @other | Should -BeFalse
+        }
     }
 
     It 'answers false for the key <Case>' -ForEach @(

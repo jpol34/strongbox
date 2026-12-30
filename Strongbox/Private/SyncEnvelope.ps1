@@ -1,5 +1,7 @@
 # "Item ID", "Payloads", "Normal form and `base`" and "Envelope" of docs/SYNC-API.md. Nothing here reads
 # or writes a file. Texts are compared by .NET or with a regex, because -ceq overlooks invisible characters.
+# Whoever holds a vault key fills an envelope as they like, and one call of a function or method takes
+# PowerShell up to 0.1 ms. So nothing here makes a call for each entry of a list that has no small bound.
 
 $script:StrongboxSizeLimit = 64000
 $script:StrongboxPayloadFields = @{
@@ -36,6 +38,8 @@ function Get-StrongboxItemBase {
         Returns the base of a content, or with -ValueOnly its valueBase.
     .DESCRIPTION
         The content need not have the form of a payload: a text as rotationDays or usedBy counts too.
+        Throws an EncoderFallbackException, which repeats no text, when a text holds half of a surrogate pair.
+        The form refuses such a content, so a caller that takes others has to catch it for the one item.
     #>
     param([Parameter(Mandatory)][object] $Payload, [Parameter(Mandatory)][byte[]] $Key, [switch] $ValueOnly)
     $ErrorActionPreference = 'Stop'
@@ -64,34 +68,36 @@ function Get-StrongboxNormalForm {
     # Returns the bytes of the normal form.
     param([Parameter(Mandatory)][object] $Payload, [switch] $ValueOnly)
     $ErrorActionPreference = 'Stop'
-    $utf8 = [System.Text.UTF8Encoding]::new($false, $true)
-    $lines = [System.Text.StringBuilder]::new()
-    foreach ($entry in Get-StrongboxContentField -Payload $Payload) {
-        if ($ValueOnly -and $entry.Field -notin 'value', 'deleted') { continue }
-        $text = $entry.Field -in 'name', 'project' ? $entry.Text.ToLowerInvariant() : $entry.Text
-        $lines.Append($entry.Field).Append(':').Append($utf8.GetByteCount($text)).Append(':').Append($text).Append("`n") | Out-Null
-    }
-    , $utf8.GetBytes($lines.ToString())
+    $lines = Get-StrongboxContentLine -Payload $Payload -ValueOnly:$ValueOnly
+    , [System.Text.UTF8Encoding]::new($false, $true).GetBytes([string]::Join('', [string[]]@($lines)))
 }
 
-function Get-StrongboxContentField {
-    # Returns Field and Text of each line of the normal form, with name and project as spelled.
-    param([Parameter(Mandatory)][object] $Payload)
+function Get-StrongboxContentLine {
+    # Returns the lines of the normal form. AsSpelled leaves the capitals in name and project.
+    param([Parameter(Mandatory)][object] $Payload, [switch] $ValueOnly, [switch] $AsSpelled)
     $ErrorActionPreference = 'Stop'
-    $line = { param($Field, $Text) if ("$Text".Length) { [pscustomobject]@{ Field = $Field; Text = "$Text" } } }
+    $utf8 = [System.Text.UTF8Encoding]::new($false, $true)
+    $line = { param($Field, $Text) if ("$Text".Length) { "${Field}:$($utf8.GetByteCount("$Text")):$Text`n" } }
 
-    & $line name $Payload.name
-    & $line project $Payload.project
+    if (-not $ValueOnly) {
+        foreach ($field in 'name', 'project') {
+            $text = "$($Payload.$field)"
+            & $line $field ($AsSpelled ? $text : $text.ToLowerInvariant())
+        }
+    }
     if ($Payload.deleted -is [bool] -and $Payload.deleted) { return & $line deleted 'true' }
     if ($null -eq $Payload.value) { throw 'This content has neither a value nor a removal.' }
-    [pscustomobject]@{ Field = 'value'; Text = "$($Payload.value)" }
+    "value:$($utf8.GetByteCount("$($Payload.value)")):$($Payload.value)`n"
+    if ($ValueOnly) { return }
 
     $notes = $Payload.notes
     & $line purpose $notes.purpose
-    foreach ($user in $notes.usedBy) { & $line usedBy $user }
+    $users = [string[]]@(foreach ($user in $notes.usedBy) { if ("$user".Length) { "$user" } })
+    $sizes = [Array]::ConvertAll($users, [System.Converter[string, int]]$utf8.GetByteCount)
+    for ($i = 0; $i -lt $users.Length; $i++) { "usedBy:$($sizes[$i]):$($users[$i])`n" }
     & $line owner $notes.owner
     $days = "$($notes.rotationDays)"
-    if ($days -cmatch '\A0+[0-9]+\z') { $days = $days.TrimStart('0').PadLeft(1, '0') }
+    if ($days -cmatch '\A0[0-9]+\z') { $days = $days.TrimStart('0').PadLeft(1, '0') }
     & $line rotationDays $days
     if (-not (Test-StrongboxSameValue $notes.status 'keep')) { & $line status $notes.status }
     & $line oldName $notes.oldName
@@ -101,14 +107,16 @@ function Get-StrongboxContentSize {
     # The size by "Transport and sign-in": quotes, backslashes and control characters as their JSON escapes.
     param([Parameter(Mandatory)][object] $Payload)
     $ErrorActionPreference = 'Stop'
-    $utf8 = [System.Text.UTF8Encoding]::new($false, $true)
-    $size = 80
-    foreach ($entry in Get-StrongboxContentField -Payload $Payload) {
-        $bytes = $utf8.GetByteCount($entry.Text)
-        $size += "$($entry.Field):${bytes}:`n".Length + $bytes
-        $size += [regex]::Count($entry.Text, '["\\]') + 5 * [regex]::Count($entry.Text, '[\x00-\x1F]')
-    }
-    $size
+    $lines = [string[]]@(Get-StrongboxContentLine -Payload $Payload -AsSpelled)
+    $text = [string]::Join('', $lines)
+    # The line feed at the end of each line is no part of a text.
+    $controls = [regex]::Count($text, '[\x00-\x1F]') - $lines.Length
+    80 + [System.Text.UTF8Encoding]::new($false, $true).GetByteCount($text) + [regex]::Count($text, '["\\]') + 5 * $controls
+}
+
+function Get-StrongboxCipherLimit([string] $Kind) {
+    # The most bytes of ciphertext, by "Transport and sign-in". They are as many as those of the plaintext.
+    (Test-StrongboxSameValue $Kind 'conflict') ? 750000 : 72000
 }
 
 function Get-StrongboxFormFault {
@@ -169,9 +177,9 @@ function Get-StrongboxContentFault {
     }
     if (-not (Test-StrongboxTextLike $Payload.changedBy '\A[0-9a-f]{32}\z')) { return 'its changedBy is no device ID' }
     if ($Payload.settles -isnot [System.Collections.IList]) { return 'its settles is no list' }
-    foreach ($base in $Payload.settles) {
-        if (-not (Test-StrongboxTextLike $base '\A[0-9a-f]{64}\z')) { return 'its settles holds something else than a base' }
-    }
+    $settles = 'its settles holds something else than a base'
+    foreach ($base in $Payload.settles) { if ($base -isnot [string] -or $base.Length -ne 64) { return $settles } }
+    if ([regex]::IsMatch([string]::Join('', [string[]]$Payload.settles), '[^0-9a-f]')) { return $settles }
     if ($Payload.settles.Count -and (Test-StrongboxSameValue $Payload.kind 'kept')) { return 'it is a kept content that settles something' }
     if ((Get-StrongboxContentSize -Payload $Payload) -gt $script:StrongboxSizeLimit) { return 'it is too large' }
 }
@@ -191,10 +199,11 @@ function Get-StrongboxNotesFault {
     if ($Notes.usedBy -isnot [System.Collections.IList]) { return 'its usedBy is no list' }
     foreach ($user in $Notes.usedBy) {
         if ($null -eq $user) { return 'its usedBy has an empty entry' }
-        $fault = Get-StrongboxTextFault -Field usedBy -Text $user
-        if ($fault) { return $fault }
+        if ($user -isnot [string]) { return 'its usedBy is no text' }
         if (-not $user.Length) { return 'its usedBy has an empty entry' }
     }
+    # With a line feed between them two halves do not become a pair.
+    Get-StrongboxTextFault -Field usedBy -Text ([string]::Join("`n", [string[]]$Notes.usedBy))
 }
 
 function Get-StrongboxConflictFault {
@@ -299,8 +308,10 @@ function ConvertTo-StrongboxNotesJson {
 }
 
 function ConvertTo-StrongboxListJson($List) {
-    $texts = foreach ($text in $List) { ConvertTo-StrongboxTextJson $text }
-    '[' + [string]::Join(',', [string[]]@($texts)) + ']'
+    if (-not $List.Count) { return '[]' }
+    # The entries are escaped as one text. No text with the form holds the first halves of two pairs side by side.
+    $between = [string]::new([char]0xD800, 2)
+    '[' + (ConvertTo-StrongboxTextJson ([string]::Join($between, [string[]]$List))).Replace($between, '","') + ']'
 }
 
 function ConvertTo-StrongboxTextJson($Text) {
@@ -314,35 +325,41 @@ function ConvertTo-StrongboxTextJson($Text) {
 
 function ConvertFrom-StrongboxPayloadElement {
     # Returns the fields this protocol knows, null where one is missing. Names are compared exactly, so
-    # a field like "Value" beside "value" changes nothing.
-    param([Parameter(Mandatory)][System.Text.Json.JsonElement] $Element, [string] $Part)
-    switch ("$($Element.ValueKind)") {
-        'Object' {
-            if (-not $Part) {
-                $kind = [System.Text.Json.JsonElement]::new()
-                $isConflict = $Element.TryGetProperty('kind', [ref]$kind) -and "$($kind.ValueKind)" -eq 'String' -and
-                    (Test-StrongboxSameValue $kind.GetString() 'conflict')
-                $Part = $isConflict ? 'conflict' : 'item'
+    # a field like "Value" beside "value" changes nothing. Throws a JsonException for a list or an object
+    # where the form has none, so that nothing is read which cannot count.
+    param(
+        [Parameter(Mandatory)][System.Text.Json.JsonElement] $Element,
+        [Parameter(Mandatory)][ValidateSet('item', 'conflict', 'notes', 'choice')][string] $Part
+    )
+    $unfit = [System.Text.Json.JsonException]::new('This is not where the form has it.')
+    if ($Element.ValueKind -ne 'Object') { throw $unfit }
+    $fields = [ordered]@{}
+    foreach ($name in $script:StrongboxPayloadFields[$Part]) {
+        $child = [System.Text.Json.JsonElement]::new()
+        $fields[$name] = $null
+        if (-not $Element.TryGetProperty($name, [ref]$child) -or $child.ValueKind -eq 'Null') { continue }
+        $fields[$name] = switch ($name) {
+            'notes' { ConvertFrom-StrongboxPayloadElement -Element $child -Part notes }
+            # A conflict in a choice is read as an item too, and its kind gives it away.
+            'payload' { ConvertFrom-StrongboxPayloadElement -Element $child -Part item }
+            { $_ -in 'usedBy', 'settles' } { , [System.Text.Json.JsonSerializer]::Deserialize($child, [string[]], [System.Text.Json.JsonSerializerOptions]::Default) }
+            'choices' {
+                if ($child.ValueKind -ne 'Array' -or $child.GetArrayLength() -gt 100) { throw $unfit }
+                , @(foreach ($choice in $child.EnumerateArray()) { ConvertFrom-StrongboxPayloadElement -Element $choice -Part choice })
             }
-            $fields = [ordered]@{}
-            foreach ($name in $script:StrongboxPayloadFields[$Part]) {
-                $child = [System.Text.Json.JsonElement]::new()
-                $fields[$name] = if ($Element.TryGetProperty($name, [ref]$child)) {
-                    ConvertFrom-StrongboxPayloadElement -Element $child -Part @{ notes = 'notes'; choices = 'choice' }[$name]
+            default {
+                $whole = 0L
+                switch ("$($child.ValueKind)") {
+                    'String' { $child.GetString() }
+                    'Number' { $child.TryGetInt64([ref]$whole) ? $whole : $child.GetDouble() }
+                    'True' { $true }
+                    'False' { $false }
+                    default { throw $unfit }
                 }
             }
-            [pscustomobject]$fields
         }
-        'Array' { , @(foreach ($entry in $Element.EnumerateArray()) { ConvertFrom-StrongboxPayloadElement -Element $entry -Part $Part }) }
-        'String' { $Element.GetString() }
-        'Number' {
-            $whole = 0L
-            if ($Element.TryGetInt64([ref]$whole)) { $whole } else { $Element.GetDouble() }
-        }
-        'True' { $true }
-        'False' { $false }
-        'Null' { $null }
     }
+    [pscustomobject]$fields
 }
 
 function Get-StrongboxKeyHash {
@@ -387,7 +404,7 @@ function Protect-StrongboxItem {
     $plain = [System.Text.UTF8Encoding]::new($false, $true).GetBytes($text)
     $aes = $null
     try {
-        if ($plain.Length -gt ((Test-StrongboxSameValue $Payload.kind 'conflict') ? 750000 : 72000)) {
+        if ($plain.Length -gt (Get-StrongboxCipherLimit $Payload.kind)) {
             throw (New-StrongboxError -Id 'StrongboxTooLarge' -Category LimitsExceeded -Message "This item cannot be synced: its envelope is too large for the server: $($Payload.itemId).")
         }
         $nonce = New-StrongboxNonce
@@ -433,7 +450,7 @@ function Unprotect-StrongboxItem {
         The kinds the caller asks for.
     #>
     param(
-        [Parameter(Mandatory)][object] $Envelope,
+        [Parameter(Mandatory)][AllowNull()][AllowEmptyString()][AllowEmptyCollection()][object] $Envelope,
         [Parameter(Mandatory)][AllowEmptyCollection()][object[]] $KeyList,
         [Parameter(Mandatory)][string] $VaultId,
         [Parameter(Mandatory)][AllowEmptyCollection()][object[]] $Signer,
@@ -442,7 +459,7 @@ function Unprotect-StrongboxItem {
     )
     $ErrorActionPreference = 'Stop'
     if ($BaseKey.Length -ne 32) { throw 'A base key has 32 bytes.' }
-    $read = Read-StrongboxEnvelope -Envelope $Envelope
+    $read = Read-StrongboxEnvelope -Envelope $Envelope -Kind $Kind
     if (-not $read) { throw (New-StrongboxOpenError -Id 'StrongboxDoesNotOpen' -ItemId $Envelope.itemId) }
     $key = Find-StrongboxVaultKey -Envelope $read -KeyList $KeyList -VaultId $VaultId
     if ($null -eq $key) { throw (New-StrongboxOpenError -Id 'StrongboxUnknownKey' -ItemId $read.itemId) }
@@ -451,12 +468,11 @@ function Unprotect-StrongboxItem {
         foreach ($device in $Signer) { if (Test-StrongboxSameValue $device.deviceId $read.deviceId) { $maker = $device; break } }
         if ($null -eq $maker) { throw (New-StrongboxOpenError -Id 'StrongboxUnknownDevice' -ItemId $read.itemId) }
 
-        $payload = Read-StrongboxSealedPayload -Envelope $read -Key $key -VaultId $VaultId
+        $payload = Read-StrongboxSealedPayload -Envelope $read -Key $key -VaultId $VaultId -Kind $Kind
     } finally {
         [System.Security.Cryptography.CryptographicOperations]::ZeroMemory($key)
     }
-    $opens = $null -ne $payload -and [Array]::IndexOf($Kind, $payload.kind) -ge 0 -and
-        (Test-StrongboxRevisionFits -Kind $payload.kind -Revision $read.revision)
+    $opens = $null -ne $payload
     if ($opens) {
         $fields = Get-StrongboxSignedField -Envelope $read -Kind $payload.kind -VaultId $VaultId
         $opens = (Test-StrongboxSignature -Kind envelope -Field $fields -PublicKey $maker.signingKey -Signature $Envelope.signature) -and
@@ -476,10 +492,11 @@ function Get-StrongboxEnvelopeHash {
         Returns the envelopeHash, also of an envelope that does not open here.
     .DESCRIPTION
         Kind is the one the caller asks for. Throws StrongboxDoesNotOpen for fields that no envelope can
-        have, such as a nonce of another length: their hash could be that of another envelope.
+        have, such as a nonce of another length: their hash could be that of another envelope. A ciphertext
+        above the limit for its revision is refused too.
     #>
     param(
-        [Parameter(Mandatory)][object] $Envelope,
+        [Parameter(Mandatory)][AllowNull()][AllowEmptyString()][AllowEmptyCollection()][object] $Envelope,
         [Parameter(Mandatory)][ValidateSet('item', 'kept', 'conflict', IgnoreCase = $false)][string] $Kind,
         [Parameter(Mandatory)][string] $VaultId
     )
@@ -498,7 +515,11 @@ function New-StrongboxOpenError {
 
 function Read-StrongboxEnvelope {
     # Returns the fields that are signed, with their bytes, or nothing when one of them has not its form.
-    param([Parameter(Mandatory)][object] $Envelope)
+    # Kind names what the envelope may hold. The kind inside shows only after decrypting.
+    param(
+        [Parameter(Mandatory)][AllowNull()][AllowEmptyString()][AllowEmptyCollection()][object] $Envelope,
+        [string[]] $Kind = 'conflict'
+    )
     $isGood = (Test-StrongboxFieldObject $Envelope) -and
         (Test-StrongboxTextLike $Envelope.itemId '\A[0-9a-f]{64}\z') -and
         (Test-StrongboxTextLike $Envelope.keyHash '\A[0-9a-f]{64}\z') -and
@@ -508,7 +529,8 @@ function Read-StrongboxEnvelope {
     if (-not $isGood) { return }
     $nonce = ConvertFrom-StrongboxBase64 -Text $Envelope.nonce -Length 12
     $tag = ConvertFrom-StrongboxBase64 -Text $Envelope.tag -Length 16
-    $cipher = ConvertFrom-StrongboxBase64 -Text $Envelope.ciphertext
+    $largest = $Envelope.revision -eq 0 -and [Array]::IndexOf($Kind, 'conflict') -ge 0 ? 'conflict' : 'item'
+    $cipher = ConvertFrom-StrongboxBase64 -Text $Envelope.ciphertext -MaxLength (Get-StrongboxCipherLimit $largest)
     if ($null -eq $nonce -or $null -eq $tag -or $null -eq $cipher) { return }
     @{
         itemId = $Envelope.itemId; keyHash = $Envelope.keyHash; deviceId = $Envelope.deviceId
@@ -547,8 +569,14 @@ function Find-StrongboxVaultKey {
 }
 
 function Read-StrongboxSealedPayload {
-    # Returns the payload, or nothing when the envelope does not decrypt or holds no JSON object.
-    param([Parameter(Mandatory)][hashtable] $Envelope, [Parameter(Mandatory)][byte[]] $Key, [Parameter(Mandatory)][string] $VaultId)
+    # Returns the payload, or nothing when the envelope does not decrypt, holds no JSON object of one of
+    # these kinds, or is no envelope for its kind by revision or size.
+    param(
+        [Parameter(Mandatory)][hashtable] $Envelope,
+        [Parameter(Mandatory)][byte[]] $Key,
+        [Parameter(Mandatory)][string] $VaultId,
+        [Parameter(Mandatory)][string[]] $Kind
+    )
     $ErrorActionPreference = 'Stop'
     $plain = [byte[]]::new($Envelope.ciphertext.Length)
     $aes = [System.Security.Cryptography.AesGcm]::new($Key, 16)
@@ -557,7 +585,12 @@ function Read-StrongboxSealedPayload {
         $data = Get-StrongboxAssociatedData -VaultId $VaultId -ItemId $Envelope.itemId -Revision $Envelope.revision -KeyEpoch $Envelope.keyEpoch
         $aes.Decrypt($Envelope.nonce, $Envelope.ciphertext, $Envelope.tag, $plain, $data)
         $json = [System.Text.Json.JsonDocument]::Parse([System.ReadOnlyMemory[byte]]$plain)
-        if ("$($json.RootElement.ValueKind)" -eq 'Object') { ConvertFrom-StrongboxPayloadElement -Element $json.RootElement }
+        $child = [System.Text.Json.JsonElement]::new()
+        if ($json.RootElement.ValueKind -ne 'Object' -or -not $json.RootElement.TryGetProperty('kind', [ref]$child) -or $child.ValueKind -ne 'String') { return }
+        $inside = $child.GetString()
+        if ([Array]::IndexOf($Kind, $inside) -lt 0 -or -not (Test-StrongboxRevisionFits -Kind $inside -Revision $Envelope.revision)) { return }
+        if ($Envelope.ciphertext.Length -gt (Get-StrongboxCipherLimit $inside)) { return }
+        ConvertFrom-StrongboxPayloadElement -Element $json.RootElement -Part ((Test-StrongboxSameValue $inside 'conflict') ? 'conflict' : 'item')
     } catch [System.Security.Cryptography.CryptographicException], [System.Text.Json.JsonException], [System.InvalidOperationException] {
         return
     } finally {
