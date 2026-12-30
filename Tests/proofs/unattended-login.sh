@@ -196,8 +196,10 @@ def code_of(secret, step):
     return "%06d" % ((int.from_bytes(digest[start:start + 4], "big") & 0x7FFFFFFF) % 1000000)
 
 
-def api(path, body=None, token=None, form=None, method=None, port=PORT):
-    headers = {"CF-Connecting-IP": "198.51.100.9", "Bitwarden-Client-Version": "2026.12.0"}
+def api(path, body=None, token=None, form=None, method=None, port=PORT, address="198.51.100.9"):
+    headers = {"Bitwarden-Client-Version": "2026.12.0"}
+    if address:
+        headers["CF-Connecting-IP"] = address
     data = None
     if body is not None:
         data, headers["Content-Type"] = json.dumps(body).encode(), "application/json"
@@ -336,13 +338,31 @@ def right(kind, text, number=TARGET):
     return text == entry[kind]
 
 
+def other(kind, text):
+    """What kind of text came in place of the value, never the text."""
+    text = text.strip()
+    old = logins[TARGET].get("old", []) if kind == "password" else []
+    if not text:
+        return "nothing"
+    if old and text == old[-1]:
+        return "stale, the value before the last change"
+    if text in old:
+        return "stale, an older value"
+    if "master password" in text.lower():
+        return "the prompt for the master password"
+    if text in values["session key"]:
+        return "a session key"
+    return "something else, %d characters in %d lines" % (len(text), len(text.splitlines()))
+
+
 def read(part_number, label, kind="password", env=None):
     answer = bw("get", kind, NAME, "--raw", env=env or bw_env(key=session["key"]))
     good = answer.ok() and right(kind, answer.out)
     if good:
         mark(part_number, label, "yes, the right value (%s)" % answer.took())
     elif answer.ok():
-        mark(part_number, label, "no, another value than the one saved first (%s)" % answer.took())
+        mark(part_number, label, "no, exit 0 and %s; stderr asks for the master password: %s (%s)" % (
+            other(kind, answer.out), yes("master password" in answer.err.lower()), answer.took()))
     else:
         mark(part_number, label, "no (%s): %s" % (answer.took(), answer.said()))
     return good, answer
@@ -450,7 +470,8 @@ class Unix(http.client.HTTPConnection):
 class Serve:
     def __init__(self, label, args, connect, host, key=None):
         self.label, self.connect, self.host = label, connect, host
-        self.said = open(WORK + "/serve-%d" % len(serves), "w+b")
+        self.path = WORK + "/serve-%d" % len(serves)
+        self.said = open(self.path, "wb")
         began = time.monotonic()
         self.process = subprocess.Popen([BW, "serve", *args], env=bw_env(key=key), stdin=subprocess.DEVNULL,
                                         stdout=self.said, stderr=self.said, start_new_session=True)
@@ -464,8 +485,7 @@ class Serve:
                 if self.process.poll() is not None:
                     break
                 time.sleep(0.05)
-        self.said.seek(0)
-        raise RuntimeError("bw serve does not answer: " + scrub(self.said.read().decode(errors="replace")))
+        raise RuntimeError("bw serve does not answer: " + self.state(0))
 
     def ask(self, method, path, body=None):
         connection = self.connect()
@@ -479,30 +499,51 @@ class Serve:
         connection.close()
         return response.status, text, (time.monotonic() - began) * 1000
 
+    def state(self, wait=1):
+        """Whether the process is there, and if not how it ended."""
+        try:
+            code = self.process.wait(wait)
+        except subprocess.TimeoutExpired:
+            return "running"
+        with open(self.path, errors="replace") as file:
+            lines = [line[:300] for line in file.read().splitlines() if line.strip()]
+        return "ended with exit %s, it wrote [%s]" % (code, scrub("\n".join(lines[-40:])))
+
+    def call(self, method, path, body=None):
+        began = time.monotonic()
+        try:
+            return self.ask(method, path, body)
+        except (OSError, http.client.HTTPException) as error:
+            return None, "no answer, " + type(error).__name__, (time.monotonic() - began) * 1000
+
+    def row(self, part_number, label, answer, status, ms):
+        # A read that was answered is looked at without a wait.
+        state = self.state(0 if status is not None and label.find("get") >= 0 else 1)
+        mark(part_number, "%s %s" % (self.label, label), "%s (%d ms); serve is %s" % (answer, ms, state))
+
     def read(self, part_number, label, kind="password"):
-        status, text, ms = self.ask("GET", "/object/%s/%s" % (kind, NAME))
+        status, text, ms = self.call("GET", "/object/%s/%s" % (kind, NAME))
         value = json.loads(text)["data"]["data"] if status == 200 else None
         if value is not None and right(kind, value):
-            mark(part_number, "%s %s" % (self.label, label), "yes, the right value (%d ms)" % ms)
+            answer = "yes, the right value"
         elif value is not None:
-            mark(part_number, "%s %s" % (self.label, label), "no, another value than the one saved first (%d ms)" % ms)
+            answer = "no, " + other(kind, value)
         else:
-            mark(part_number, "%s %s" % (self.label, label), "no (%d ms): %s %s" % (ms, status, scrub(text)))
+            answer = "no: %s %s" % (status, scrub(text))
+        self.row(part_number, label if "get" in label else "get, " + label, answer, status, ms)
         return value
 
     def unlock(self, part_number, label):
-        status, text, ms = self.ask("POST", "/unlock", {"password": MASTER})
+        status, text, ms = self.call("POST", "/unlock", {"password": MASTER})
         if status == 200:
             key = json.loads(text)["data"].get("raw")
             if key:
                 values["session key"].append(key)
-        mark(part_number, "%s %s" % (self.label, label), "%s (%d ms)%s" % (
-            yes(status == 200), ms, "" if status == 200 else " %s %s" % (status, scrub(text))))
+        self.row(part_number, label, "yes" if status == 200 else "no: %s %s" % (status, scrub(text)), status, ms)
 
     def sync(self, part_number, label):
-        status, text, ms = self.ask("POST", "/sync")
-        mark(part_number, "%s %s" % (self.label, label), "%s (%d ms)%s" % (
-            yes(status == 200), ms, "" if status == 200 else " %s %s" % (status, scrub(text))))
+        status, text, ms = self.call("POST", "/sync")
+        self.row(part_number, label, "yes" if status == 200 else "no: %s %s" % (status, scrub(text)), None, ms)
 
     def memory(self, part_number):
         with open("/proc/%d/status" % self.process.pid) as file:
@@ -564,7 +605,38 @@ def serve():
         mark(4, "serve with BW_SESSION broke-off", traceback.format_exc())
 
 
+def cli_sync(part_number, label):
+    synced = bw("sync")
+    mark(part_number, label, "%s (%s)%s" % (yes(synced.ok()), synced.took(), "" if synced.ok() else " " + synced.said()))
+
+
+def restart_server():
+    """A new server process has counted no sign-ins."""
+    global server
+    stop_server(server)
+    server = start_server()[0]
+
+
+def live_serve(part_number):
+    """The bw serve of the run, or a new and unlocked one when that one has ended."""
+    served = kept.get("serve")
+    if served and served.process.poll() is None:
+        return served
+    path = WORK + "/bw-%d.sock" % len(serves)
+    try:
+        served = Serve("unix", ["--hostname", "unix://" + path], lambda: Unix(path), "localhost:8087")
+    except Exception:
+        mark(part_number, "a new bw serve does not start", traceback.format_exc())
+        return None
+    mark(part_number, "bw serve had ended, a new one was started", "yes")
+    served.unlock(part_number, "unlock of the new one")
+    unlock()
+    kept["serve"] = served
+    return served
+
+
 def change_password():
+    logins[TARGET].setdefault("old", []).append(logins[TARGET]["password"])
     logins[TARGET]["password"] = "made-up-changed-%s" % secrets.token_hex(10)
     values["login password"].append(logins[TARGET]["password"])
     api("/api/ciphers/" + logins[TARGET]["id"], login_body(TARGET), account["token"], method="PUT")
@@ -572,7 +644,8 @@ def change_password():
 
 @part(6, "a login changed on the server")
 def changed():
-    served = kept.get("serve")
+    restart_server()
+    served = live_serve(6)
     change_password()
     mark(6, "below, yes means the new value", "without and with a sync")
     read(6, "cli-sees-it-without-sync")
@@ -581,38 +654,88 @@ def changed():
         served.sync(6, "sync")
         served.read(6, "sees-it-after-its-own-sync")
         read(6, "cli-sees-it-after-the-sync-of-serve")
-    synced = bw("sync")
-    mark(6, "bw-sync", "%s (%s)%s" % (yes(synced.ok()), synced.took(), "" if synced.ok() else " " + synced.said()))
+    cli_sync(6, "bw-sync")
     read(6, "cli-sees-it-after-bw-sync")
     change_password()
-    synced = bw("sync")
-    mark(6, "changed again, bw-sync", yes(synced.ok()))
+    cli_sync(6, "changed again, bw-sync")
     read(6, "cli-sees-the-second-change")
+    served = live_serve(6)
     if served:
         served.read(6, "sees-the-second-change-after-the-sync-of-the-cli")
         served.sync(6, "sync after that")
         served.read(6, "sees-the-second-change-after-its-own-sync")
 
 
+def sign_ins_until_refused():
+    """Sign-ins by API key from this device's own address, as bw makes one for a sync."""
+    form = {"grant_type": "client_credentials", "client_id": account["client id"],
+            "client_secret": account["client secret"], "scope": "api",
+            "device_identifier": "00000000-0000-4000-8000-000000000002", "device_name": "made-up", "device_type": "9"}
+    for count in range(100):
+        try:
+            api("/identity/connect/token", form=form, address=None)
+        except RuntimeError as error:
+            return "%d, then: %s" % (count, error)
+    return "100 and no refusal"
+
+
+@part("6b", "the limit of sign-ins is reached")
+def limited():
+    restart_server()
+    served = live_serve("6b")
+    if served:
+        served.sync("6b", "sync before the limit")
+    mark("6b", "sign-ins allowed at once after a server start", sign_ins_until_refused())
+    time.sleep(61)
+    mark("6b", "sign-ins allowed 61 s later", sign_ins_until_refused())
+    if served:
+        served.sync("6b", "limit reached, sync with nothing new")
+    cli_sync("6b", "limit reached, bw-sync with nothing new")
+    change_password()
+    if served:
+        served.sync("6b", "limit reached, refused-sync with a change")
+        served.read("6b", "get-password after the refused sync")
+        served.read("6b", "get-username after the refused sync", "username")
+        served = live_serve("6b")
+    if served:
+        served.sync("6b", "limit reached, a second sync")
+        served.read("6b", "get-password after the second sync")
+    cli_sync("6b", "limit reached, bw-sync with a change")
+    read("6b", "cli-get-password after the refused bw-sync")
+    read("6b", "cli-get-username after the refused bw-sync", "username")
+    restart_server()
+    cli_sync("6b", "limit gone, bw-sync")
+    read("6b", "limit gone, cli-get-password")
+
+
+def serve_rows(when):
+    served = live_serve(5)
+    if served:
+        for kind in ("password", "username", "totp"):
+            served.read(5, when + ", get-" + kind, kind)
+        served.unlock(5, when + ", unlock")
+        served.read(5, when + ", get-after-the-unlock")
+        served.sync(5, when + ", sync")
+        served.read(5, when + ", get-after-the-sync")
+
+
 @part(5, "the server stopped, and back")
 def server_stopped():
     global server
-    served = kept.get("serve")
+    served = live_serve(5)
+    if served:
+        served.sync(5, "before the stop, sync")
+    cli_sync(5, "before the stop, bw-sync")
+    unlock()
     stop_server(server)
     mark(5, "the-server-is-stopped", yes(not alive(PORT)))
+    # Those of bw serve come first: a lock or unlock of the command line could change them.
+    serve_rows("stopped")
+    unlock()
     for kind in ("password", "username", "totp"):
         read(5, "stopped, kept-session get-" + kind, kind)
-    synced = bw("sync")
-    mark(5, "stopped, bw-sync", "%s (%s)%s" % (yes(synced.ok()), synced.took(),
-                                               "" if synced.ok() else " " + synced.said()))
+    cli_sync(5, "stopped, bw-sync")
     read(5, "stopped, get-after-the-failed-sync")
-    # Those of bw serve come first: a lock or unlock of the command line could change them.
-    if served:
-        served.read(5, "stopped, get-password")
-        served.sync(5, "stopped, sync")
-        served.read(5, "stopped, get-after-the-failed-sync")
-        served.unlock(5, "stopped, unlock")
-        served.read(5, "stopped, get-after-the-unlock")
     locked = bw("lock")
     mark(5, "stopped, bw-lock", "%s (%s)%s" % (yes(locked.ok()), locked.took(),
                                                "" if locked.ok() else " " + locked.said()))
@@ -628,15 +751,23 @@ def server_stopped():
     mark(5, "the-server-is-back", yes(alive(PORT)))
     read(5, "back, get-with-the-session-from-before (nointeraction)",
          env=bw_env(key=session["key"], BW_NOINTERACTION="true"))
-    if served:
-        served.read(5, "back, get-password")
-        served.sync(5, "back, sync")
-    synced = bw("sync")
-    mark(5, "back, bw-sync", "%s (%s)%s" % (yes(synced.ok()), synced.took(),
-                                            "" if synced.ok() else " " + synced.said()))
+    serve_rows("back")
+    cli_sync(5, "back, bw-sync")
     opened = unlock()
     mark(5, "back, a-new-unlock", "%s (%s)" % (yes(opened.ok()), opened.took()))
     read(5, "back, get-after-them")
+
+    # No client asks the server between its stop and the change.
+    restart_server()
+    change_password()
+    served = live_serve(5)
+    read(5, "changed while away, cli-get before a sync")
+    if served:
+        served.read(5, "changed while away, get before a sync")
+        served.sync(5, "changed while away, sync")
+        served.read(5, "changed while away, get after its sync")
+    cli_sync(5, "changed while away, bw-sync")
+    read(5, "changed while away, cli-get after it")
 
 
 def scan(label):
