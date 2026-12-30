@@ -14,7 +14,8 @@ longest_wait=$((176 * 8640))
 releases='https://api.github.com/repos/dani-garcia/vaultwarden/releases?per_page=30'
 # The branch that flake.nix takes the programs from.
 package=https://raw.githubusercontent.com/NixOS/nixpkgs/nixos-unstable/pkgs/by-name/va/vaultwarden/package.nix
-current=$HOME/.local/state/strongbox-lapis/vaultwarden/current
+root=$HOME/.local/state/strongbox-lapis
+current=$root/vaultwarden/current
 
 is_there() { [ -e "$1" ] || [ -L "$1" ]; }
 is_there "$current" || is_there "$HOME/.config/systemd/user/vaultwarden.service" ||
@@ -57,22 +58,22 @@ stable() {
             WHERE json_extract(value, '\$.draft') = 0 AND json_extract(value, '\$.prerelease') = 0" 2>/dev/null
 }
 unread() { echo "bad it cannot be told whether Vaultwarden $running is behind: $1"; exit; }
+unfetched() { unread "$1 cannot be fetched. The network may be away, or GitHub's limit for this address is used up"; }
 
-answer=$(fetch "$releases" | tr -d '\0'; exit "${PIPESTATUS[0]}") ||
-    unread 'the list of its releases cannot be fetched. The network may be away'
+answer=$(fetch "$releases" | tr -d '\0'; exit "${PIPESTATUS[0]}") || unfetched 'the list of its releases'
 list=$(stable <<<"$answer") || unread 'the list of its releases cannot be read'
-answer=$(fetch "$package" | tr -d '\0'; exit "${PIPESTATUS[0]}") ||
-    unread 'its package in nixpkgs cannot be fetched. The network may be away'
+answer=$(fetch "$package" | tr -d '\0'; exit "${PIPESTATUS[0]}") || unfetched 'its package in nixpkgs'
 packaged=$(sed -nE 's/^ *version = "([^"]*)";.*$/\1/p' <<<"$answer")
 is_version "$packaged" || unread 'its package in nixpkgs cannot be read'
 
 now=$EPOCHSECONDS
 newest=$running      # of all stable releases
 ready='' ready_at='' # the newest that is old enough and can be had
+ready_since=$now     # when the oldest of these came out
 late='' late_at=''   # the one that nixpkgs has been missing for the longest time
 while read -r tag at; do
     # Some projects mark a pre-release only by its name, as 1.2.0-rc1.
-    [[ ! $tag =~ ^v?[0-9.]+- ]] || continue
+    [[ ! $tag =~ ^v?[0-9.]+-(alpha|beta|rc|pre|dev) ]] || continue
     tag=${tag#v}
     is_version "$tag" && [[ $at =~ ^[0-9]{1,12}$ ]] || unread 'the list of its releases cannot be read'
     [ "$at" -le $((now + 3600)) ] || unread 'a release has a time in the future, so the clock is wrong'
@@ -81,18 +82,48 @@ while read -r tag at; do
     [ $((now - at)) -gt "$least_age" ] || continue
     if ! newer "$tag" "$packaged" || ! newer "$tag" "$installed"; then
         if [ -z "$ready" ] || newer "$tag" "$ready"; then ready=$tag ready_at=$at; fi
+        [ "$at" -ge "$ready_since" ] || ready_since=$at
     elif [ -z "$late" ] || [ "$at" -lt "$late_at" ]; then
         late=$tag late_at=$at
     fi
 done <<<"$list"
 
+# Whether the nightly update still has time to take $ready. Its last run found or took the newest programs,
+# waits for nixpkgs to build them, or is at work, and ended less than 26 hours ago: the longest night has 25,
+# and a run 50 minutes. Before the first run, the time of the timer's link counts. An update that looks in
+# the wrong place finds nothing newer every night, so none of this holds for longer than $longest_wait. Nor
+# does it where an older version runs than the installed one, which the update does not look at.
+has_time() {
+    local level='' ended='' good='' text='' age lock
+    local result=$root/vaultwarden/update timer=$HOME/.config/systemd/user/update-vaultwarden.timer
+    [ $((now - ready_since)) -le "$longest_wait" ] && ! newer "$installed" "$running" || return 1
+    if [ -e "$result" ]; then
+        { read -r level ended good && IFS= read -r text; } 2>/dev/null <"$result" || return 1
+    else
+        [ -e "$timer" ] && ended=$(stat -c %Y "$timer") && good=0 level=none || return 1
+    fi
+    [[ $ended =~ ^[1-9][0-9]{0,11}$ && $good =~ ^[0-9]{1,12}$ ]] || return 1
+    # The file may be younger than $now.
+    age=$((EPOCHSECONDS - ended))
+    [ "$age" -ge 0 ] && [ "$age" -lt $((26 * 3600)) ] || return 1
+    case "$level $text" in
+        'none ' | 'ok the programs are the newest' | 'note not updated: waiting until nixpkgs has built '*) ;;
+        'ok updated: '* | 'note updated: '*) ;;
+        # Written when a run begins. update-lane holds this lock while it runs, and has less than two hours.
+        'bad the last run broke off') [ "$age" -lt 7200 ] && exec {lock}<"$root" && ! flock -ns "$lock" ;;
+        *) return 1 ;;
+    esac
+}
+
 days() { echo $(((now - $1) / 86400)); }
 if [ -n "$ready" ] && ! newer "$ready" "$installed"; then
     echo "bad Vaultwarden $running runs, although $ready is installed; run systemctl --user restart vaultwarden.service"
-elif [ -n "$ready" ]; then
+elif [ -n "$ready" ] && ! has_time; then
     echo "bad Vaultwarden is behind: $running runs, $ready came out $(days "$ready_at") days ago and nixpkgs has it; see journalctl --user -u update-vaultwarden"
 elif [ -n "$late" ] && [ $((now - late_at)) -gt "$longest_wait" ]; then
     echo "bad Vaultwarden is behind: $running runs, $late came out $(days "$late_at") days ago and nixpkgs still has no package of it"
+elif [ -n "$ready" ]; then
+    echo "note waiting for the nightly update: Vaultwarden $running runs, and nixpkgs has $ready, which came out $(days "$ready_at") days ago"
 elif [ -n "$late" ]; then
     echo "note waiting for nixpkgs: Vaultwarden $running runs, and $late came out $(days "$late_at") days ago"
 elif [ "$newest" != "$running" ]; then

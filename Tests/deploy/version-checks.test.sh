@@ -71,7 +71,9 @@ case "$2" in
     show) [[ $* != *NeedDaemonReload* ]] || echo no ;;
     enable) echo "$*" >"$WORK/enabled-$unit" ;;
     is-enabled) [ ! -e "$WORK/enabled-$unit" ] || echo enabled ;;
-    is-active) echo inactive; exit 3 ;;
+    is-active) [ ! -e "$WORK/active-$unit" ] || { echo active; exit; }; echo inactive; exit 3 ;;
+    # A power cut at this moment.
+    restart) [ ! -e "$WORK/power-cut" ] || { rm "${WORK:?}/power-cut"; kill -KILL "$PPID"; } ;;
 esac
 STUB
 chmod +x "$work/tools/"*
@@ -121,7 +123,8 @@ for lane in shared strongbox vaultwarden; do
 done
 # <timer> Prints the minute of the day at which it starts.
 starts() { sed -nE 's/^OnCalendar=.* ([0-9]{2}):([0-9]{2}):00 America\/Chicago$/\1 \2/p' "$links/$1" | awk '{ print $1 * 60 + $2 }'; }
-# An update has 40 minutes, 10 more for its end, and begins up to one minute late.
+# An update begins up to one minute late and has 40 minutes, and 10 more to stop. One that needs them all has
+# 10 more for its --settle. The lock of update-lane keeps the next one apart from it, which then falls out.
 free_from=$((3 * 60 + 45)) longest=51
 for lane in vaultwarden shared strongbox; do
     began=$(starts update-$lane.timer)
@@ -160,7 +163,8 @@ for lane in shared strongbox; do
     result $lane ok $((14 * day + 60)) $((14 * day + 60)) 'made up'
     check "$lane: an older one is bad" says $lane bad 'ran for 14 days'
     result $lane bad 60 60 'not updated: made up'
-    check "$lane: a failed one is bad" says $lane bad "not updated: made up; see journalctl --user -u update-$lane"
+    check "$lane: a failed one is bad" says $lane bad \
+        "not updated: made up; see journalctl --user -u update-$lane, then run systemctl --user start update-$lane"
     result $lane note 60 $((8 * day)) 'made up'
     check "$lane: a note is a note" says $lane note 'made up'
     result $lane note 60 $((15 * day)) 'made up'
@@ -191,6 +195,25 @@ ln -s "$lapis/strongbox/units/made-up-server.service" "$links/"
 check "strongbox: once its service comes, a missing timer is one" says strongbox bad 'run install.sh strongbox'
 rm "${links:?}/made-up-server.service"
 
+# An update that a power cut broke off, brought to its end a week later. Until then the check of the updates is
+# bad, which says nothing about the new programs.
+lane=$lapis/shared/update-lane
+sed -i 's/^get_well=.*/get_well=3/; s/sleep 2$/sleep 0.1/' "$lane"
+printf '[Service]\nRestart=always\n' >"$lapis/strongbox/units/made-up-server.service"
+printf '#!/bin/sh\necho ok made up\n' >"$lapis/strongbox/checks/service"
+chmod +x "$lapis/strongbox/checks/service"
+ln -s "$lapis/strongbox/units/"{made-up-server.service,update-strongbox.timer} "$links/"
+touch "$work/active-made-up-server.service" "$work/power-cut"
+echo 'another 2.0' >>"$work/versions-strongbox"
+"$lane" strongbox >"$work/said" 2>&1
+check "strongbox: a power cut ends the update" [ $? -eq 137 ]
+result strongbox bad $((7 * day)) $((7 * day)) 'the last run broke off'
+check "strongbox: a week later its check is bad" says strongbox bad 'the last run broke off'
+check "strongbox: --settle takes the update all the same" ends_well "$lane" --settle strongbox
+check "strongbox: and says so" says strongbox ok 'updated: another 2.0'
+check "strongbox: the new programs are there" grep -qx 'another 2.0' "$root/strongbox/current/share/strongbox-lapis/versions"
+check "strongbox: and are not refused" [ ! -e "$root/strongbox/update-refused" ]
+
 # The releases of Vaultwarden.
 rm "${root:?}/vaultwarden/current"
 mkdir -p "$work/set/bin" "$work/set/share/strongbox-lapis"
@@ -213,11 +236,15 @@ releases() {
     printf '200\n[%s]\n' "$text" >"$work/web/releases"
 }
 nixpkgs() { printf '200\n{ lib }:\nrustPlatform.buildRustPackage (finalAttrs: {\n  pname = "vaultwarden";\n  version = "%s";\n  env.VW_VERSION = finalAttrs.version;\n})\n' "$1" >"$work/web/package"; }
+# <seconds> As if the timer had been linked so long ago.
+timer_linked() { touch -h -d "@$((EPOCHSECONDS - $1))" "$links/update-vaultwarden.timer"; }
+# Without a result of an update, and past the day in which the first one comes.
 start_over() {
     installed 1.9.0
     nixpkgs 1.9.0
     releases '1.9.0 1000' '1.8.0 2000'
-    rm -f "${work:?}/web/running"
+    rm -f "${work:?}/web/running" "${root:?}/vaultwarden/update"
+    timer_linked $((2 * day))
 }
 start_over
 check "the newest release is good" says vaultwarden ok 'no stable release is newer'
@@ -246,6 +273,12 @@ releases '1.10.2 10' '1.10.0 430'
 check "a young release does not hide an older one" says vaultwarden bad '1.10.0 came out 17 days ago'
 releases '2.0.0 500 prerelease' '2.0.0 500 draft' '1.10.0-rc1 500' '1.9.0 1000'
 check "pre-releases and drafts do not count" says vaultwarden ok 'no stable release is newer'
+for mark in alpha beta.2 rc1 pre dev; do
+    releases "1.10.0-$mark 500" '1.9.0 1000'
+    check "nor does one that only its name marks ($mark)" says vaultwarden ok 'no stable release is newer'
+done
+releases '1.10.0-1 500' '1.9.0 1000'
+check "another name with a dash is not passed over" says vaultwarden bad 'list of its releases cannot be read'
 releases '1.8.9 72' '1.9.0 1000'
 check "nor does a later release of an older line" says vaultwarden ok 'no stable release is newer'
 releases 'v1.9 1000'
@@ -259,9 +292,115 @@ check "until it is" says vaultwarden ok 'Vaultwarden 1.10.0 runs'
 printf '500\n' >"$work/web/running"
 check "one that does not answer is for another check" says vaultwarden ok 'Vaultwarden 1.10.0 runs'
 
+# A release that nixpkgs has, before the nightly update has come round.
+there() {
+    start_over
+    nixpkgs 1.10.0
+    releases '1.10.0 60' '1.9.0 1000'
+}
+waits() { says vaultwarden note 'waiting for the nightly update: Vaultwarden 1.9.0 runs, and nixpkgs has 1.10.0, which came out 2 days ago'; }
+is_behind() { says vaultwarden bad 'Vaultwarden is behind: 1.9.0 runs, 1.10.0 came out 2 days ago and nixpkgs has it'; }
+# <level> <seconds since> <text>
+night() { result vaultwarden "$1" "$2" "$2" "$3"; }
+hour=3600
+there
+while IFS='|' read -r level text; do
+    night "$level" $((26 * hour - 60)) "$text"
+    check "for 26 hours after '$level $text' it is a note" waits
+    night "$level" $((26 * hour + 60)) "$text"
+    check "and then bad" is_behind
+done <<'CASES'
+ok|the programs are the newest
+note|not updated: waiting until nixpkgs has built vaultwarden-1.10.0
+ok|updated: openssl 3.6.1
+note|updated: openssl 3.6.1; no login was read, because bw-client-id is not sealed
+CASES
+while IFS='|' read -r level text; do
+    night "$level" $hour "$text"
+    check "after '$level $text' it is bad" is_behind
+done <<'CASES'
+bad|not updated: these versions failed in the service or were taken back, and are not tried again
+bad|not updated: the newest programs cannot be looked up. The network may be away
+bad|not updated: less than 4 GB of disk space is free
+bad|not updated: the new version does not start
+bad|the new programs stay although it does not get well as the service
+note|not updated: the newest bitwarden-cli 2026.9.0 is older than the running 2026.11.2
+note|not updated: sign-ups for the first account were open
+note|went back on request to: vaultwarden 1.9.0
+ok|made up
+bad|the programs are the newest
+note|the programs are the newest
+bad|updated: made up
+bad|not updated: waiting until nixpkgs has built made-up
+CASES
+night ok -60 'the programs are the newest'
+check "after a run in the future it is bad" is_behind
+timer_linked 60
+for damaged in '' 'ok' "ok $EPOCHSECONDS" $'ok x 1\nthe programs are the newest' $'ok 08 1\nthe programs are the newest' \
+    "ok $EPOCHSECONDS x"$'\nthe programs are the newest'; do
+    echo "$damaged" >"$root/vaultwarden/update"
+    check "a damaged result is no reason to wait, nor is a new timer beside it ('$damaged')" is_behind
+done
+
+# While the update runs.
+night bad 60 'the last run broke off'
+check "after a run that broke off it is bad" is_behind
+exec {held}<"$root" && flock -s "$held"
+check "also beside another check that looks at the lock" is_behind
+flock "$held"
+check "while the run is at work it is a note" waits
+night bad 7300 'the last run broke off'
+check "for two hours" is_behind
+night bad 60 'not updated: made up'
+check "beside another lane that is at work it is bad" is_behind
+exec {held}<&-
+
+# The first day.
+there
+timer_linked $((26 * hour - 60))
+check "before the first night it is a note" waits
+timer_linked $((26 * hour + 60))
+check "and then bad" is_behind
+timer_linked -60
+check "a timer from the future is no reason to wait" is_behind
+rm "${links:?}/update-vaultwarden.timer"
+check "nor is none" is_behind
+ln -s "$work/away/update-vaultwarden.timer" "$links/"
+check "nor one that leads nowhere" is_behind
+rm "${links:?}/update-vaultwarden.timer"
+ln -s "$lapis/vaultwarden/units/update-vaultwarden.timer" "$links/"
+
+# What the nightly update does not mend.
+newest_every_night() { night ok 60 'the programs are the newest'; }
+there
+newest_every_night
+installed 1.10.0
+printf '200\n"1.9.0"' >"$work/web/running"
+check "an older version that runs is bad on any day" says vaultwarden bad 'although 1.10.0 is installed'
+nixpkgs 1.11.0
+releases '1.11.0 60' '1.10.0 100' '1.9.0 1000'
+check "also when there is one that is newer than both" says vaultwarden bad '1.9.0 runs, 1.11.0 came out 2 days ago and nixpkgs has it'
+there
+newest_every_night
+releases '1.11.0 422' '1.10.0 60' '1.9.0 1000'
+check "beside a release without a package it is a note" waits
+releases '1.11.0 423' '1.10.0 60' '1.9.0 1000'
+check "for 17.6 days" says vaultwarden bad '1.11.0 came out 17 days ago and nixpkgs still has no package'
+releases '1.10.0 422' '1.9.0 1000'
+check "a run that finds nothing every night is believed" says vaultwarden note '1.10.0, which came out 17 days ago'
+releases '1.10.0 423' '1.9.0 1000'
+check "for 17.6 days too" says vaultwarden bad '1.10.0 came out 17 days ago and nixpkgs has it'
+nixpkgs 1.10.1
+for order in '1.10.1 60,1.10.0 423' '1.10.0 423,1.10.1 60'; do
+    releases "${order%,*}" "${order#*,}" '1.9.0 1000'
+    check "a later release does not begin that anew ($order)" says vaultwarden bad '1.10.1 came out 2 days ago and nixpkgs has it'
+done
+
 # Lists that cannot be read.
 start_over
 for name in releases package; do
+    echo 403 >"$work/web/$name"
+    check "$name: GitHub's limit is named" says vaultwarden bad "or GitHub's limit for this address is used up"
     for wrong in 404 403 200 $'200\n{"message":"made up"}' $'200\n[]' $'200\n[{"tag_name":' $'200\n<html>'; do
         printf '%s\n' "$wrong" >"$work/web/$name"
         check "$name: '$wrong' is bad" says vaultwarden bad 'it cannot be told whether Vaultwarden 1.9.0 is behind'

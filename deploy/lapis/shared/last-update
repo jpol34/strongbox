@@ -44,7 +44,7 @@ elif [ -z "$level" ]; then
 elif [ "$text" = 'the last run broke off' ] && at_work; then
     echo "note an update of $programs is being looked for"
 elif [ "$level" = bad ]; then
-    echo "bad $text; see journalctl --user -u update-$lane"
+    echo "bad $text; see journalctl --user -u update-$lane, then run systemctl --user start update-$lane"
 elif [ $((now - good)) -gt $((most * 86400)) ]; then
     echo "bad no newer programs for $(((now - good) / 86400)) days: $text"
 else
