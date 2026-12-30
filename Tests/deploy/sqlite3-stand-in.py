@@ -1,6 +1,7 @@
 #!/usr/bin/python3
-# Stands in for sqlite3 where it is not installed: [-batch] [-init <file>] <database> <SQL>. The
-# engine is the real one, which Python brings.
+# Stands in for sqlite3 where it is not installed: [-batch] [-init <file>] <database> <SQL>... The
+# engine is the real one, which Python brings. An argument in place of SQL can be
+# `.import --ascii /dev/stdin <table>`, for a table with one column.
 import pathlib, sqlite3, sys
 
 arguments = sys.argv[1:]
@@ -9,14 +10,19 @@ while arguments and arguments[0].startswith("-"):
 database = sqlite3.connect(arguments[0], isolation_level=None)
 database.create_function("readfile", 1, lambda name: pathlib.Path(name).read_bytes())
 try:
-    statement = ""
-    for piece in arguments[1].split(";"):
-        statement += piece + ";"
-        if not sqlite3.complete_statement(statement):
+    for argument in arguments[1:]:
+        if argument.startswith(".import --ascii /dev/stdin "):
+            rows = sys.stdin.buffer.read().decode().split("\x1e")
+            database.executemany(f"INSERT INTO {argument.split()[3]} VALUES (?)", [(row,) for row in rows if row])
             continue
-        for row in database.execute(statement):
-            print("|".join("" if value is None else str(value) for value in row))
         statement = ""
+        for piece in argument.split(";"):
+            statement += piece + ";"
+            if not sqlite3.complete_statement(statement):
+                continue
+            for row in database.execute(statement):
+                print("|".join("" if value is None else str(value) for value in row))
+            statement = ""
 except sqlite3.Error as error:
     print("Error:", error, file=sys.stderr)
     sys.exit(1)

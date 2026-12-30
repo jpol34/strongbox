@@ -391,6 +391,9 @@ jobs:
       - name: Run Vaultwarden from the set, with made-up accounts
         run: HOME=$RUNNER_TEMP/home bash Tests/deploy/vaultwarden-real.test.sh
 
+      - name: Read logins with the real bw, server and 200 made-up logins
+        run: HOME=$RUNNER_TEMP/home bash Tests/deploy/logins-real.test.sh
+
       - name: Run Vaultwarden with the real systemd
         run: |
           fail() {
