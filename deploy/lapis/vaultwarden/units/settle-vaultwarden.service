@@ -1,9 +1,10 @@
 [Unit]
 Description=Bring an update of Vaultwarden to its end that a power cut broke off
 After=vaultwarden.service
-ConditionPathExists=|%h/.local/state/strongbox-lapis/vaultwarden/updating
-ConditionPathExists=|%h/.local/state/strongbox-lapis/vaultwarden/update-mark
+# update-lane keeps the mark from before it stops the service until the run has ended.
+ConditionPathExistsGlob=|%h/.local/state/strongbox-lapis/vaultwarden/update-mark*
 ConditionPathExists=|%h/.local/share/strongbox-lapis/vaultwarden.update-check
+ConditionPathExistsGlob=|%h/.local/share/strongbox-lapis/vaultwarden.updates/*/data.new
 
 [Service]
 Type=oneshot

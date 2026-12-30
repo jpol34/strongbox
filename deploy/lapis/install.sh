@@ -70,7 +70,7 @@ if [ "$lane" != tunnel ]; then
 fi
 
 no_open_update() {
-    [ ! -e "$state/updating" ] ||
+    ! grep -qs '^open ' "$HOME/.local/share/strongbox-lapis/$lane.updates/"*/state ||
         fail "an update of $lane runs or broke off. Wait for its end, or run $here/shared/update-lane --settle $lane. Nothing was changed"
 }
 no_open_update

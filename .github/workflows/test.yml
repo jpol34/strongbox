@@ -648,17 +648,24 @@ jobs:
           export XDG_RUNTIME_DIR
           state=$HOME/.local/state/strongbox-lapis/vaultwarden
           copy=$HOME/.local/share/strongbox-lapis/vaultwarden.update-check
+          run=$HOME/.local/share/strongbox-lapis/vaultwarden.updates/1000000000
           set=$(readlink -e "$state/current")
           property() { systemctl --user show -p "$2" --value "$1"; }
           # As after a power cut or a kill just after the new programs were put in place.
           break_off() {
-            printf '%s\n' "$set" "$set" >"$state/updating"
+            mkdir -p "$run"
+            ln -sfn "$set" "$run/old"
+            ln -sfn "$set" "$run/new"
+            cp "$set/share/strongbox-lapis/versions" "$run/versions"
+            cp deploy/lapis/flake.lock "$run/new.lock"
+            echo "open $(($(date +%s) + 604800))" >"$run/state"
             echo 1 >"$state/update-mark"
             mkdir "$copy"
             deploy/lapis/vaultwarden/checks/service | grep '^bad .*--settle' || fail 'the check does not tell it'
           }
           is_settled() {
-            for file in "$state/updating" "$state/update-mark" "$copy"; do
+            # It has no data from before, so nothing of it is worth keeping.
+            for file in "$run" "$state/update-mark" "$copy"; do
               [ ! -e "$file" ] || fail "$1 leaves $file"
             done
             deploy/lapis/vaultwarden/checks/service | grep '^ok ' || fail "the service is not well after $1"
@@ -690,7 +697,7 @@ jobs:
           rmdir "$drop_in"
           systemctl --user daemon-reload
           systemctl --user reset-failed update-vaultwarden.service
-          rm -f "$state/update" "$state/previous"
+          rm -f "$state/update" "$state/flake.lock"
 
       - name: Back up the real Vaultwarden with the unit of the timer
         run: |

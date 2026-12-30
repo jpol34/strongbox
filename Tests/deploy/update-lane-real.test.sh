@@ -240,12 +240,23 @@ def update(*arguments):
 
 
 def explain():
-    return "\n".join([said[-2][-3000:], (WORK / "service-said").read_text(errors="replace")[-2000:]])
+    """What the last run said, first the tables and columns that it found changed."""
+    columns = [line for line in said[-2].splitlines() if re.search("other values in |the new version writes ", line)]
+    return "\n".join([*columns, said[-2][-3000:], (WORK / "service-said").read_text(errors="replace")[-2000:]])
 
 
 def left():
+    """What a run should have removed, and each run that is open or tells of lost rows."""
     names = [file.name for folder in (STATE, DATA.parent, RUNTIME) for file in folder.iterdir()]
-    return [name for name in names if re.search(r"updating|mark|update-check|update-old|update-rows|put-back|set-aside|\.new$|strongbox-update|vaultwarden-check", name)]
+    states = [file.read_text() for file in DATA.parent.glob("vaultwarden.updates/*/state")]
+    return [name for name in names if re.search(r"mark|update-check|put-back|\.new$|strongbox-update|vaultwarden-check", name)] + \
+        [state for state in states if not re.fullmatch(r"(taken|undone) \d+\s*", state)]
+
+
+def kept():
+    """How many runs have their folder, each with the data from before it."""
+    folders = list((DATA.parent / "vaultwarden.updates").glob("*"))
+    return len(folders) if all((folder / "data/db.sqlite3").exists() for folder in folders) else -1
 
 
 def stops():
@@ -306,7 +317,7 @@ code, result = update()
 check("an empty vault is refused", code == 1 and "the new version shows other logins" in result, explain())
 check("the old version stays", version() == "1.37.5", version())
 check("the service was never stopped", stops() == before)
-check("nothing is left", not left(), left())
+check("nothing is left", not left() and kept() == 0, left())
 check("every login is there", all_there())
 
 # A version that passes on the copy. As the service it changes the data and ends.
@@ -317,8 +328,8 @@ save("made-up-saved-before-the-update")
 code, result = update()
 check("a version that fails as the service is undone", code == 1 and "does not get well as the service" in result, explain())
 check("it had passed on the copy", stops() > before)
-check("the old version is back", version() == "1.37.5", version())
-check("nothing is left", not left(), left())
+check("the old version is back", version() == "1.37.5", explain())
+check("the data from before is kept, and nothing else is left", not left() and kept() == 1, left())
 check("every login is there, also the one from just before", all_there(), explain())
 save("made-up-saved-after-the-return")
 check("and a new one is kept", all_there())
@@ -338,7 +349,7 @@ token = sign_in()
 code, result = update("--back")
 check("the way back after a sign-in", code == 0 and "went back on request to: vaultwarden 1.37.5" in result, explain())
 check("1.37.5 runs", version() == "1.37.5", version())
-check("nothing is left", not left(), left())
+check("nothing is left but the data from before each run", not left() and kept() == 3, left())
 check("every login is there", all_there(), explain())
 code, result = update()
 check("the version that was taken back is not taken again", code == 1 and "not tried again" in result, explain())

@@ -561,7 +561,10 @@ if ! mv -T "$new" "$target"; then
 fi
 if [ "$target" = "$service" ]; then
     # What a cut-off update left to be done belongs to the data that was here.
-    rm -f "$lanes/vaultwarden/"{updating,update-mark}
+    for run in "$service.updates/"*/state; do
+        [ ! -e "$run" ] || sed -i 's/^open /undone /' "$run"
+    done
+    rm -f "$lanes/vaultwarden/update-mark"
     # The copy that `logins` keeps can be newer than this data, and bw would not notice. The lock file
     # stays, because a call may wait for it.
     session=${XDG_RUNTIME_DIR:-/run/user/$UID}/strongbox-logins
