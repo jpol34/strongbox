@@ -4,10 +4,12 @@
 # and a blank, the next line of the file is typed. Prints what the terminal shows, which holds the
 # typed line too unless the program hides it, and ends with the program's exit code. The end of the
 # file is a Ctrl-D.
+# TYPE_AHEAD names a file that is typed as it is, without a prompt, once it is there. Then it is removed.
 import os, pty, select, sys
 
 with open(sys.argv[1], "rb") as file:
     lines = file.read().splitlines()
+ahead = os.environ.pop("TYPE_AHEAD", "")
 child, terminal = pty.fork()
 if child == 0:
     os.execvp(sys.argv[2], sys.argv[2:])
@@ -21,6 +23,12 @@ while True:
     if is_asked():
         os.write(terminal, lines.pop(0) + b"\n" if lines else b"\x04")
         shown = b""
+    if ahead and os.path.exists(ahead):
+        with open(ahead, "rb") as file:
+            os.write(terminal, file.read())
+        os.remove(ahead)
+    if not select.select([terminal], [], [], 0.1)[0]:
+        continue
     try:
         data = os.read(terminal, 65536)
     except OSError:

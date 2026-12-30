@@ -126,7 +126,8 @@ fi
 # The private folder. Its name is fixed and one run holds it, so a run finds what a killed one left.
 
 terminal='' work='' made=()
-# Takes what is left of a paste, so that it does not reach the shell and its history.
+# Takes what is typed already, without showing it. The rest of a paste of the key must not reach the
+# shell and its history.
 show_typing() {
     local rest
     while IFS= read -rs -n 4096 -t 0.2 rest; do :; done
@@ -469,6 +470,10 @@ echo "    logins and notes:     $logins
 "
 echo 'The key shows only that this file was made for it, not who made it. A wrong account, too few logins,
 an old time or a wrong address mean: stop, and take the file from another place.'
+# What was typed before this was on the screen is no answer. It is taken before the question appears,
+# so that a quick answer to that is not lost.
+terminal=$(stty -g)
+show_typing
 answer=''
 IFS= read -r -p 'Is this your vault? Type yes to go on, or press Enter to stop: ' answer || echo
 [[ ${answer,,} == y || ${answer,,} == yes ]] || fail 'stopped, because the answer was not yes. Nothing was changed'
@@ -528,7 +533,8 @@ if [ "$target" = "$service" ] && [ -e "$current" ]; then
         # The unit is enabled, so an older set would start on the new data at the next chance.
         set_aside=$current.before-restore-$stamp
         echo "The installed programs of Vaultwarden are older than those of the backup, or do not say their versions.
-They go to $set_aside, and Vaultwarden does not start before install.sh has built new ones."
+They go to $set_aside, where a clean-up of Nix may remove them.
+Vaultwarden does not start before install.sh has built new ones."
         mv -T "$current" "$set_aside" || fail "$current cannot be moved aside. No login was restored"
     fi
 fi

@@ -547,15 +547,41 @@ check "a full disk fails" fails "$work/typed" "$backup" "$service"
 check "and it says so" says 'the disk is full'
 check "nothing is left" nothing_there
 
-# Runs that are ended.
+# [lines to type] Starts a run that waits while age is at work.
 start_held() {
     echo hold >"$work/mode"
     rm -f "$work/held"
-    python3 "$here/type-at-prompt.py" "$work/typed" bash "$restore" "$backup" "$service" >"$work/out" 2>&1 &
+    TYPE_AHEAD=$work/ahead python3 "$here/type-at-prompt.py" "${1:-$work/typed}" bash "$restore" "$backup" "$service" >"$work/out" 2>&1 &
     held=$!
     running+=("$held")
     eventually [ -e "$work/held" ]
 }
+
+# What is typed before the question was on the screen does not answer it.
+# <what> <typed while age works> <typed at the question> <exit code>
+types_ahead() {
+    fresh
+    {
+        groups <"$work/key"
+        echo "$3"
+    } >"$work/lines"
+    check "a run is held for $1" start_held "$work/lines"
+    printf "$2" >"$work/ahead.new"
+    mv "$work/ahead.new" "$work/ahead"
+    check "$1 is typed" eventually [ ! -e "$work/ahead" ]
+    rm "$work/held"
+    wait "$held"
+    code=$?
+    check "$1 typed early does not answer the question" [ "$code" -eq "$4" ]
+}
+types_ahead 'an Enter' '\n' yes 0
+check "the yes after it does" holds_all "$service"
+types_ahead 'a yes' 'yes\n' no 1
+check "the no after it stops the run" nothing_there
+types_ahead 'a y without Enter' y '' 1
+check "the Enter after it stops the run" nothing_there
+
+# Runs that are ended.
 fresh
 check "a run is held with its plain copy" start_held
 check "the plain copy is private" [ "$(stat -c %a "${service%/*}/.vaultwarden.strongbox-restore")" = 700 ]
@@ -593,8 +619,9 @@ for lane in shared strongbox vaultwarden; do
     check "$lane gets the lock of the backup" [ "$(lock_of $lane)" = backup ]
 done
 check "no older program can start on the new data" [ ! -e "$lanes/vaultwarden/current" ]
-check "the older set is kept" [ -e "$(ls -d "$lanes/vaultwarden/"current.before-restore-*)/share" ]
+check "the older set goes aside" [ -e "$(ls -d "$lanes/vaultwarden/"current.before-restore-*)/share" ]
 check "and it says so" says 'older than those of the backup'
+check "and does not promise that it stays there" says 'a clean-up of Nix may remove them'
 check "sets that do not touch the data stay" [ -e "$lanes/shared/current" ]
 check "the older lock is kept" cmp -s "$work/lock" "$(ls "$lanes/vaultwarden/"flake.lock.before-restore-*)"
 
@@ -728,7 +755,7 @@ mkdir -p "$lanes/vaultwarden"
     exec 9>>"$lanes/vaultwarden/backup.lock"
     flock 9
     touch "$work/backing-up"
-    sleep 4
+    eventually grep -q 'Waiting until the backup' "$work/out"
     rm "$work/backing-up"
 ) &
 eventually [ -e "$work/backing-up" ]
@@ -758,7 +785,7 @@ check "and no plain copy" nothing_plain
 
 # Where the programs come from.
 mkdir "$work/only"
-for name in bash awk cat chmod cmp cp cut date df dirname env find flock grep ls mkdir python3 readlink rm rmdir sed sha256sum sleep sort stat sync tail tar touch tr; do
+for name in bash awk cat chmod cmp cp cut date df dirname env find flock grep head ls mkdir python3 readlink rm rmdir sed sha256sum sleep sort stat sync tail tar touch tr; do
     ln -s "$(command -v "$name")" "$work/only/$name"
 done
 cp "$work/tools/mv" "$work/tools/systemctl" "$work/tools/systemd-creds" "$work/tools/stty" "$work/only/"
@@ -769,6 +796,7 @@ check "and says what to install" says 'sudo apt install age sqlite3'
 check "nothing is written" nothing_there
 cp "$work/tools/nix" "$work/only/"
 check "with Nix alone it fetches them" run "$work/typed" "$backup" "$service"
+check "and lacks no other program" not says 'command not found'
 check "as this checkout pins them" grep -qF -- "--inputs-from path:$lapis" "$work/nix-arguments"
 check "everything is there" holds_all "$service"
 fresh
