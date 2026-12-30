@@ -26,6 +26,7 @@ umask 077
 open_minutes=14               # the unit ends the run at 15
 renew_before=$((90 * 86400))  # seconds
 log_size=$((5 * 1024 * 1024)) # bytes, for each of the two log files
+ends_within=15                # seconds for a server of --check
 
 fail() {
     echo "start: $1" >&2
@@ -262,10 +263,16 @@ write_log() {
     done
 }
 
-server=''
+server='' killer=''
 stop() {
     [ -n "$server" ] || exit 143
     kill "$server" 2>/dev/null
+    # systemd ends the service in the end. Nothing else ends a server of --check, and update-lane waits
+    # for it while the service is stopped.
+    if [ -n "$check" ] && [ -z "$killer" ]; then
+        { sleep "$ends_within"; kill -KILL -- "-$server"; } >/dev/null 2>&1 &
+        killer=$!
+    fi
 }
 trap 'rm -f "$runtime/tls.key" "$runtime/open-port"' EXIT
 trap stop HUP INT TERM
@@ -304,7 +311,10 @@ settings=(
 [ -z "$check" ] || settings+=(JOB_POLL_INTERVAL_MS=0)
 exec {output}> >(write_log)
 writer=$!
-env -i "${settings[@]}" "$programs/bin/vaultwarden" >&"$output" {output}>&- &
+# With a process group of its own, so that what it started ends with it.
+own_group=()
+[ -z "$check" ] || own_group=(setsid)
+"${own_group[@]}" env -i "${settings[@]}" "$programs/bin/vaultwarden" >&"$output" {output}>&- &
 server=$!
 exec {output}>&-
 
@@ -320,5 +330,6 @@ while [ -n "$open" ] && kill -0 "$server" 2>/dev/null; do
 done
 # A signal ends a wait, but not yet the server.
 while wait "$server"; code=$?; kill -0 "$server" 2>/dev/null; do :; done
+[ -z "$killer" ] || kill "$killer" 2>/dev/null
 wait "$writer"
 exit "$code"

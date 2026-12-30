@@ -128,7 +128,8 @@ EMPTY = """
 """
 ENDS = """
                 [ "$ROCKET_PORT" = %d ] || exec "$real" "$@"
-                "$real" &
+                # It migrates the data, and nobody reaches it.
+                ROCKET_ADDRESS=127.0.0.2 "$real" &
                 server=$!
                 end() { kill "$server"; wait "$server"; exit 1; }
                 trap end TERM
@@ -211,7 +212,7 @@ def save(name):
     value = "made-up-password-" + secrets.token_hex(10)
     hidden.append(value)
     saved[name] = value
-    api("/api/ciphers", {"type": 1, "name": encrypt(user_key, name), "notes": None, "favorite": False, "reprompt": 0,
+    api("/api/ciphers", {"encryptedFor": user_id, "type": 1, "name": encrypt(user_key, name), "notes": None, "favorite": False, "reprompt": 0,
                          "login": {"username": encrypt(user_key, "made-up-user"), "password": encrypt(user_key, value), "totp": None}})
 
 
@@ -244,12 +245,18 @@ def explain():
 
 def left():
     names = [file.name for folder in (STATE, DATA.parent, RUNTIME) for file in folder.iterdir()]
-    return [name for name in names if re.search(r"updating|mark|update-check|put-back|\.new$|strongbox-update|vaultwarden-check", name)]
+    return [name for name in names if re.search(r"updating|mark|update-check|update-old|update-rows|put-back|set-aside|\.new$|strongbox-update|vaultwarden-check", name)]
 
 
 def stops():
     file = WORK / "stops"
     return len(file.read_text().splitlines()) if file.exists() else 0
+
+
+def sign_in():
+    return api("/identity/connect/token", form={
+        "username": EMAIL, "password": master_hash, "grant_type": "password", "client_id": "web", "scope": "api offline_access",
+        "device_identifier": "00000000-0000-4000-8000-000000000001", "device_name": "made-up", "device_type": "9"})["access_token"]
 
 
 token, saved = None, {}
@@ -276,12 +283,11 @@ api("/identity/accounts/register/finish", {
     port=open_port)
 opened.wait(60)
 service("start")
-token = api("/identity/connect/token", form={
-    "username": EMAIL, "password": master_hash, "grant_type": "password", "client_id": "web", "scope": "api offline_access",
-    "device_identifier": "00000000-0000-4000-8000-000000000001", "device_name": "made-up", "device_type": "9"})["access_token"]
+token = sign_in()
+user_id = api("/api/accounts/profile")["id"]
 for name in ("update-check", "made-up-login-1", "made-up-login-2"):
     save(name)
-client = {"bw-client-id": "user." + api("/api/accounts/profile")["id"],
+client = {"bw-client-id": "user." + user_id,
           "bw-client-secret": api("/api/accounts/api-key", {"masterPasswordHash": master_hash})["apiKey"],
           "bw-master-password": MASTER}
 hidden += client.values()
@@ -326,6 +332,19 @@ check("1.38.0 is taken", code == 0 and "updated: " in result and "vaultwarden 1.
 check("and a login was read with it", result.startswith("ok "), result)
 check("it runs", version() == "1.38.0", version())
 check("nothing is left", not left(), left())
+check("every login is there", all_there(), explain())
+# A sign-in changes nothing that --back would lose.
+token = sign_in()
+code, result = update("--back")
+check("the way back after a sign-in", code == 0 and "went back on request to: vaultwarden 1.37.5" in result, explain())
+check("1.37.5 runs", version() == "1.37.5", version())
+check("nothing is left", not left(), left())
+check("every login is there", all_there(), explain())
+code, result = update()
+check("the version that was taken back is not taken again", code == 1 and "not tried again" in result, explain())
+(STATE / "update-refused").unlink()
+code, result = update()
+check("until somebody allows it", code == 0 and version() == "1.38.0", explain())
 check("every login is there", all_there(), explain())
 save("made-up-saved-after-the-update")
 code, result = update()

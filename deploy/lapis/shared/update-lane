@@ -11,10 +11,16 @@
 # run on the copy first, and the new ones must show the same. Then the service starts with the new
 # programs. If it does not get well, the old ones come back.
 #
-# The programs before the update stay as <lane>/previous for 7 days, and the data as
-# vaultwarden.before-update beside the data. --back returns to them. Where the old programs can read
-# the data as it is, nothing else changes. Where they cannot, the data from before the update comes
-# back, and only if no login was changed since.
+# The programs before the last change of Vaultwarden's own version stay as <lane>/previous for 7 days,
+# and the data as vaultwarden.before-update beside the data. --back returns to them. An update that
+# fails, or that changes only other programs, leaves them alone, and the next change of the version
+# replaces them. Where the old programs can read the data as it is, only the programs change. Where
+# they cannot, the data from before the update comes back, and only if nobody changed anything since:
+# <lane>/update-rows holds a hash of each row that the new version left on the copy, and the data must
+# still have the same. The key of the hashes lies with the data that was set aside.
+#
+# Where rows are gone or changed after the programs alone went back, nothing says who did it. Then the
+# data from before the update stays for 7 days as vaultwarden.set-aside-<time>, and the result names it.
 #
 # At each moment, a start of the service finds programs and data that fit each other. A run that was
 # killed leaves <lane>/updating, and --settle or the next run brings it to its end.
@@ -23,7 +29,7 @@
 # last good run>" and a line of text. No text holds a login, an address or what a program printed.
 set +ax
 set -uo pipefail
-unset LD_LIBRARY_PATH LD_PRELOAD BASH_ENV shown old_shown list value
+unset LD_LIBRARY_PATH LD_PRELOAD BASH_ENV shown old_shown list value unread had_to_stay key
 export LC_ALL=C
 umask 077
 ulimit -c 0
@@ -34,6 +40,8 @@ get_well=120    # seconds until a started service must be well
 # Tables whose rows are logins or lead to them. backup.ps1 knows the same ones by name, so an update
 # that renames one has to wait until both do.
 tables='ciphers folders folders_ciphers attachments sends users twofactor'
+# Tables that a sign-in alone writes to, or a visitor of a send with a code.
+sign_ins="'devices', 'twofactor_incomplete', 'twofactor_duo_ctx', 'sso_auth', 'auth_requests', 'sends_otp'"
 
 fail() {
     echo "update-lane: $1" >&2
@@ -59,6 +67,8 @@ service=vaultwarden.service
 data=$HOME/.local/share/strongbox-lapis/vaultwarden
 copy=$data.update-check
 aside=$data.before-update
+# What this run would go back to. It becomes the way back only when the new programs stay.
+run_data=$data.update-old
 put_back=$data.put-back
 undone=$data.after-update
 mark=$state/update-mark
@@ -89,17 +99,19 @@ keep_result() {
 finish() {
     keep_result "$1" "$2"
     say "$2"
-    [ "$1" != bad ]
+    # --settle has done its work when the service is well, whatever became of the update.
+    [ "$1" != bad ] || { [ "$task" = settle ] && [ -n "$well" ]; }
     exit
 }
 
-server='' stage='' interrupted='' reason=''
+well='' server='' stage='' interrupted='' reason=''
 clean_up() {
     trap '' HUP INT TERM
     [ -z "$server" ] || { kill "$server"; wait "$server"; } 2>/dev/null
     [ -z "$stage" ] || rm -rf "${stage:?}"
+    rm -f "$state/update-rows.new"
     rm -rf "${room:?}"
-    ! is_vaultwarden || rm -rf "${checked:?}" "${copy:?}" "${copy:?}.new" "${aside:?}.new" "${aside:?}.old"
+    ! is_vaultwarden || rm -rf "${checked:?}" "${copy:?}" "${copy:?}.new" "${run_data:?}.new" "${put_back:?}.new"
     [ -z "$interrupted" ] || [ ! -e "$updating" ] || settle
 }
 trap clean_up EXIT
@@ -110,13 +122,15 @@ trap 'interrupted=1; exit 143' TERM
 # The programs.
 
 versions_of() { cat "$1/share/strongbox-lapis/versions" 2>/dev/null; }
-# <versions> <versions> Prints the programs that are older in the second.
+vaultwarden_of() { versions_of "$1" | awk '$1 == "vaultwarden" { print $2 }'; }
+# <versions> <versions> Prints the programs that are older in the second. A pre-release, as 1.2-rc1, comes
+# before its release. sort does so only with a tilde.
 older_programs() {
     local name version other
     while read -r name version; do
         other=$(awk -v name="$name" '$1 == name { print $2 }' <<<"$2")
         [ -n "$other" ] || continue
-        [ "$(printf '%s\n' "$version" "$other" | sort -V | tail -n 1)" = "$other" ] ||
+        [ "$(printf '%s\n' "$version" "$other" | tr - '~' | sort -V | tail -n 1)" = "$(tr - '~' <<<"$other")" ] ||
             printf '%s %s is older than the running %s\n' "$name" "$other" "$version"
     done <<<"$1"
 }
@@ -132,12 +146,15 @@ make_current() { ln -sfnT "$1" "$state/current"; }
 put_lock() { cp "$1" "$state/$2.new" && sync "$state/$2.new" && mv -fT "$state/$2.new" "$state/$2"; }
 # Before the first update the lane has no lock file of its own.
 lock_back() {
-    if [ -e "$state/flake.lock.previous" ]; then
-        put_lock "$state/flake.lock.previous" flake.lock
+    if [ -e "$state/$way_lock" ]; then
+        put_lock "$state/$way_lock" flake.lock
     else
         rm -f "$state/flake.lock"
     fi
 }
+
+# <versions> Whether all lines of update-refused are among them. After --back it can name Vaultwarden alone.
+is_refused() { [ -s "$state/update-refused" ] && ! grep -qvxFf <(echo "$1") "$state/update-refused"; }
 
 # <program> [argument]...
 runs() {
@@ -205,6 +222,7 @@ bad_checks() {
         done
     done <<<"$used" | sort -u
 }
+service_is_well() { [[ $("$lapis/vaultwarden/checks/service" 2>/dev/null) == 'ok '* ]]; }
 used='' bad_before=''
 # Starts what uses the lane's programs, and says whether it gets well.
 gets_well() {
@@ -261,21 +279,64 @@ form() {
     sql "$1" "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type, name;
         SELECT version FROM __diesel_schema_migrations ORDER BY version"
 }
+# Whether the data has the same form as before the update.
 same_form() {
     local now before
-    now=$(form "$data") && before=$(form "$aside") && [ -n "$now" ] && [ "$now" = "$before" ]
+    now=$(form "$data") && before=$(form "$way_data") && [ -n "$now" ] && [ "$now" = "$before" ]
 }
-# Whether the logins are those from before the update, in all that both forms of the data have.
-same_logins() {
-    local table columns other=${aside//\'/\'\'}/db.sqlite3
-    [ -f "$aside/db.sqlite3" ] || return
-    for table in $tables; do
-        columns=$(sql "$data" "ATTACH '$other' AS aside; SELECT group_concat('\"' || a.name || '\"')
-            FROM pragma_table_info('$table', 'main') AS a JOIN pragma_table_info('$table', 'aside') AS b ON a.name = b.name") && [ -n "$columns" ] || return
-        [ "$(sql "$data" "ATTACH '$other' AS aside;
-            SELECT (SELECT count(*) FROM main.\"$table\") = (SELECT count(*) FROM aside.\"$table\")
-                AND NOT EXISTS (SELECT $columns FROM main.\"$table\" EXCEPT SELECT $columns FROM aside.\"$table\")")" = 1 ] || return
+# <folder>
+new_key() { (set -o pipefail; od -An -v -N 32 -tx1 /dev/urandom | tr -d ' \n' >"$1/update-key") && [ -s "$1/update-key" ]; }
+# <data folder> Prints for each row its table, a hash of it with the key in the file $key and, for a send,
+# when it goes by itself. What a sign-in changes is left out (Vaultwarden 1.38.0): the last code of an
+# authenticator, challenges, codes sent by mail, the counter and the backup marks of a passkey, and the
+# stored hash of the master password, which gets more rounds. A new master password also changes
+# akey. The ID of a second step and the date of a policy are made anew when a version moves them.
+rows() {
+    local list table column value query='' name
+    local -A text=() ends=() only=()
+    local file=${key//\'/\'\'}
+    [ -s "$key" ] || return
+    list=$(sql "$1" "SELECT m.name || ' ' || c.name FROM sqlite_master AS m JOIN pragma_table_info(m.name) AS c
+        WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite%'
+            AND m.name NOT IN ('__diesel_schema_migrations', $sign_ins) ORDER BY m.name, c.cid") && [ -n "$list" ] || return
+    while read -r table column; do
+        [[ $table$column =~ ^[A-Za-z0-9_]+$ ]] || return
+        value="\"$column\""
+        case $table.$column in
+            twofactor.uuid | twofactor.last_used | org_policies.revision_date) continue ;;
+            users.updated_at | users.password_hash | users.password_iterations) continue ;;
+            webauthn_credentials.last_challenge_issued_at | webauthn_credentials.updated_at) continue ;;
+            twofactor.atype) only[$table]=' WHERE atype < 1000' ;;
+            twofactor.data)
+                value="CASE WHEN atype = 1 AND json_valid(data) THEN json_remove(data, '\$.last_token', '\$.token_sent', '\$.attempts')
+                    WHEN atype = 7 AND json_valid(data) THEN (SELECT json_group_array(json(json_remove(value,
+                        '\$.credential.cred.counter', '\$.credential.cred.backup_state', '\$.credential.cred.backup_eligible')))
+                        FROM json_each(data)) ELSE data END"
+                ;;
+            webauthn_credentials.credential)
+                value="CASE WHEN json_valid(credential) THEN json_remove(credential,
+                    '\$.cred.counter', '\$.cred.backup_state', '\$.cred.backup_eligible') ELSE credential END"
+                ;;
+            sends.deletion_date) ends[$table]=" || ' ' || coalesce(strftime('%s', deletion_date), '-')" ;;
+        esac
+        text[$table]+=" || ' $column ' || quote($value)"
+    done <<<"$list"
+    for name in "${!text[@]}"; do
+        query+="SELECT '$name ' || lower(hex(sha3(readfile('$file') || '$name'${text[$name]})))${ends[$name]-} FROM \"$name\"${only[$name]-}; "
     done
+    (set -o pipefail; sql "$1" "$query" | sort)
+}
+# <rows> <rows> Prints those that the second has not. Vaultwarden itself removes a send that is past its
+# time.
+gone() {
+    comm -23 <(echo "$1") <(echo "$2") | awk -v now="$EPOCHSECONDS" 'NF && !($1 == "sends" && $3 ~ /^[0-9]+$/ && $3 + 0 <= now + 0)'
+}
+# Whether the data is what the new version made of it on the copy.
+nobody_changed_it() {
+    local then now
+    key=$way_data/update-key
+    [ -s "$way_rows" ] && then=$(<"$way_rows") && now=$(rows "$data") && [ -n "$now" ] &&
+        [ -z "$(gone "$then" "$now")" ] && [ -z "$(comm -13 <(echo "$then") <(echo "$now"))" ]
 }
 # <from> <to> Copies a folder that nothing writes to, to <to>.new. The caller gives a whole copy its name.
 copy_whole() {
@@ -355,11 +416,15 @@ look() {
     return "$code"
 }
 # Compares the old and the new programs on $copy and uses it up. Fails with $fault, and with $bad_set
-# when the new ones are the cause.
+# when the new ones are the cause. Leaves the rows as the new ones made them in update-rows.new.
 compare() {
-    local before after
+    local before after alone=''
     bad_set=''
-    look "$old" || { fault="the running version, tried on a copy, $fault"; return 1; }
+    look "$old" || {
+        # A version that had to stay although it is broken shows nothing to compare with.
+        [ -n "${had_to_stay-}" ] || { fault="the running version, tried on a copy, $fault"; return 1; }
+        alone=1
+    }
     old_shown=$shown
     before=$(counts "$copy") && [ -n "$before" ] || { fault='the rows of the database cannot be counted'; return 1; }
     bad_set=1
@@ -367,6 +432,10 @@ compare() {
     after=$(counts "$copy") || { fault='the new version leaves a database that cannot be read'; return 1; }
     after=$(other_counts "$before" "$after")
     [ -z "$after" ] || { fault="the new version has other numbers of rows in ${after//$'\n'/, }"; return 1; }
+    if [ -n "$alone" ]; then
+        [[ $shown != $'\n'* ]] || { fault='the new version shows no logins'; return 1; }
+        old_shown=$shown
+    fi
     [ "${shown%$'\n'*}" = "${old_shown%$'\n'*}" ] || { fault='the new version shows other logins than the running one'; return 1; }
     [ "$shown" = "$old_shown" ] || { fault='the new version gives another value for the login update-check'; return 1; }
     case $shown in
@@ -374,27 +443,116 @@ compare() {
         *$'\n''is '*) unread='' ;;
         *) unread='no password was read, because there is not one login named update-check' ;;
     esac
+    rows "$copy" >"$state/update-rows.new" && [ -s "$state/update-rows.new" ] ||
+        { fault='the new version leaves rows that cannot be read'; return 1; }
     bad_set='' shown='' old_shown='' list='' value=''
     rm -rf "${copy:?}"
 }
 
 # The end of an update, from what is on the disk alone.
 
-forget_update() {
-    rm -f "$updating" "$mark" "$state/update-next"
+way_data=$run_data way_rows=$state/update-rows way_lock=flake.lock.old
+# <kind of update> Names what it goes back to.
+choose_way() {
+    [ "$1" = back ] || return 0
+    way_data=$aside way_rows=$state/previous-rows way_lock=flake.lock.previous
 }
+# The rows go before the data: rows without data mean that the data was set aside.
 forget_way_back() {
-    rm -f "$state/previous" "$state/flake.lock.previous"
+    rm -f "$state/previous" "$state/flake.lock.previous" "$state/previous-rows"
     ! is_vaultwarden || rm -rf "${aside:?}"
 }
+forget_run() {
+    rm -f "$state"/{update-rows,update-rows.new,flake.lock.old,flake.lock.next,update-old,update-next}
+    ! is_vaultwarden || rm -rf "${run_data:?}"
+    rm -f "$updating" "$mark"
+}
+# Whether what this run would go back to takes the place of the way back. One that leads to another
+# Vaultwarden stays until its version changes again.
+replaces_way_back() {
+    ! is_vaultwarden || [ "$(vaultwarden_of "$old")" != "$(vaultwarden_of "$new")" ] ||
+        [ ! -e "$state/previous" ] || [ "$(vaultwarden_of "$state/previous")" = "$(vaultwarden_of "$old")" ]
+}
+# Can begin again after each step. The programs come last, because without them there is no way back.
+replace_way_back() {
+    rm -f "$state/previous"
+    if [ -e "$state/flake.lock.old" ]; then
+        put_lock "$state/flake.lock.old" flake.lock.previous || return
+    else
+        rm -f "$state/flake.lock.previous"
+    fi
+    if [ -d "$run_data" ]; then
+        # The result promised 7 days to one that has rows which the data lost.
+        [ ! -e "$aside/rows-are-gone" ] || set_apart "$aside"
+        rm -rf "${aside:?}" && mv -T "$run_data" "$aside" || return
+    fi
+    [ ! -e "$state/update-rows" ] || mv -fT "$state/update-rows" "$state/previous-rows" || return
+    # Nix makes the link itself, because its clean-up spares only links that it has recorded.
+    flakes build --out-link "$state/previous" "$old"
+}
+# <stays|undone|went-back>
+close_update() {
+    case $1 in
+        stays) ! replaces_way_back || replace_way_back || say 'the way back cannot be kept' ;;
+        went-back) forget_way_back ;;
+    esac
+    forget_run
+}
+# <stays|undone|went-back> <level> <text> From here on only the clean-up is left, also for --settle.
+conclude() {
+    keep_result "$2" "$3"
+    ! printf '%s\n' "$old" "$new" "$1" >"$updating.new" || mv -fT "$updating.new" "$updating"
+    close_update "$1"
+    finish "$2" "$3"
+}
+# <folder> Gives data from before an update a name of its own, where it stays for 7 days. Leaves in $place
+# where it is.
+set_apart() {
+    local at name
+    if [ -d "$1" ]; then
+        at=$(stat -c %Y "$1")
+        while [ -e "$data.set-aside-$at" ]; do at=$((at + 1)); done
+        place=$data.set-aside-$at
+        mv -T "$1" "$place" || place=$1
+    else
+        # An earlier run came to this point.
+        for name in "$data".set-aside-*; do place=$name; done
+    fi
+}
+# <taken|back> Leaves in $lost a sentence when rows from before the update are gone or changed.
+look_for_lost() {
+    local before now found place=$aside
+    lost=''
+    is_vaultwarden && [ -s "$way_rows" ] || return 0
+    if [ -d "$way_data" ]; then
+        key=$way_data/update-key
+        if [ "$1" = taken ]; then before=$(<"$way_rows"); else before=$(rows "$way_data"); fi
+        now=$(rows "$data")
+        if [ -n "$before" ] && [ -n "$now" ]; then
+            found=$(gone "$before" "$now" | cut -d ' ' -f 1 | sort -u | paste -sd , -)
+            [ -n "$found" ] || return 0
+        else
+            found='tables that cannot be read'
+        fi
+    else
+        found='some tables'
+    fi
+    if [ "$1" = taken ] && replaces_way_back; then
+        [ ! -d "$way_data" ] || : >"$way_data/rows-are-gone"
+    else
+        set_apart "$way_data"
+    fi
+    lost="Since the update, rows were changed or removed in $found. The data from before it stays for $keep_days days in ~/${place#"$HOME/"}"
+}
 accept() {
-    local text
+    local text level=ok
     text="updated: $(new_versions "$(versions_of "$old")" "$(versions_of "$new")")"
     ! is_vaultwarden || forget_logins
-    rm -f "$state/update-refused" "$state/flake.lock.next"
-    forget_update
-    [ -z "${unread-}" ] || finish note "$text; $unread"
-    finish ok "$text"
+    rm -f "$state/update-refused" "$state/update-stayed"
+    [ -z "${unread-}" ] || { level=note; text+="; $unread"; }
+    look_for_lost taken
+    [ -z "$lost" ] || { level=note; text+=". $lost"; }
+    conclude stays "$level" "$text"
 }
 # Keeps the hourly backup and `restore` away while the data moves.
 hold_backup() {
@@ -415,10 +573,10 @@ go_back() {
         if [ -d "$data" ]; then
             rm -rf "${put_back:?}"
             if ! same_form; then
-                same_logins || return 2
+                nobody_changed_it || return 2
                 rm -rf "${undone:?}"
                 # From the second move on, `start` finds the data at $put_back.
-                copy_whole "$aside" "$put_back" && mv -T "$put_back.new" "$put_back" && mv -T "$data" "$undone" || return 1
+                copy_whole "$way_data" "$put_back" && rm -f "$put_back.new/"{update-key,rows-are-gone} && mv -T "$put_back.new" "$put_back" && mv -T "$data" "$undone" || return 1
             fi
         fi
     fi
@@ -430,10 +588,20 @@ go_back() {
 }
 # Ends the update that $updating names. $reason says what was wrong with it, if anything.
 settle() {
-    local current text code
-    { read -r old && read -r new; } <"$updating"
+    local current text code kind='' lost='' place=''
+    { read -r old && read -r new && read -r kind; } <"$updating"
+    choose_way "$kind"
+    case $kind in
+        back) reason='going back was asked for' ;;
+        stays | undone | went-back)
+            close_update "$kind"
+            say 'cleaned up after the last run'
+            true
+            exit
+            ;;
+    esac
     [ -d "$old" ] && [ -d "$new" ] || {
-        forget_update
+        forget_run
         finish bad 'an update broke off, and its programs are not known any more. Look at the lane yourself'
     }
     systemd_answers || finish bad 'systemctl --user does not answer, so the last update was not brought to its end'
@@ -443,7 +611,10 @@ settle() {
     set_mark
     if [ "$current" = "$new" ] && [ -z "$reason" ]; then
         [ ! -e "$state/flake.lock.next" ] || put_lock "$state/flake.lock.next" flake.lock
-        ! gets_well || accept
+        if gets_well; then
+            well=1
+            accept
+        fi
         reason='it does not get well as the service'
         text=$reason
     fi
@@ -452,46 +623,68 @@ settle() {
         code=$?
         if [ "$code" -eq 2 ]; then
             systemctl --user start "$service"
-            forget_update
+            text="the new programs stay although $text: logins were changed since the update, and the old programs cannot read the data"
+            if [ "$kind" = back ]; then
+                forget_run
+                finish bad "$text"
+            fi
             versions_of "$new" >"$state/update-refused"
-            finish bad "the new programs stay although $text: logins were changed since the update, and the old programs cannot read the data"
+            versions_of "$new" >"$state/update-stayed"
+            conclude stays bad "$text"
         elif [ "$code" -ne 0 ]; then
             systemctl --user start "$service"
             finish bad "the way back was cut off ($text). Run update-lane --settle $lane"
         fi
     fi
+    look_for_lost back
     lock_back || finish bad "the way back was cut off ($text). Run update-lane --settle $lane"
-    [ -z "$reason" ] || [ -n "${other_cause-}" ] || versions_of "$new" >"$state/update-refused"
-    if gets_well; then
-        forget_way_back
-        ! is_vaultwarden || rm -rf "${undone:?}"
-        forget_update
-        rm -f "$state/flake.lock.next"
-        [ "$task" != back ] || finish note "went back on request to: $(new_versions "$(versions_of "$new")" "$(versions_of "$old")")"
-        finish bad "not updated: $text. The old programs run"
+    if [ "$kind" = back ] && [ "$(vaultwarden_of "$old")" != "$(vaultwarden_of "$new")" ]; then
+        # Whatever other programs come with it.
+        versions_of "$new" | grep '^vaultwarden ' >"$state/update-refused"
+    elif [ -n "$reason" ] && [ -z "${other_cause-}" ]; then
+        versions_of "$new" >"$state/update-refused"
     fi
-    forget_update
-    finish bad "not updated: $text. The old programs are back and do not get well either"
+    if gets_well; then
+        well=1
+        ! is_vaultwarden || rm -rf "${undone:?}"
+        [ "$kind" = back ] || conclude undone bad "not updated: $text. The old programs run${lost:+. $lost}"
+        text="went back on request to: $(new_versions "$(versions_of "$new")" "$(versions_of "$old")")"
+        ! is_vaultwarden || [ "$(vaultwarden_of "$old")" != "$(vaultwarden_of "$new")" ] ||
+            text+=". Vaultwarden's own version stays $(vaultwarden_of "$old")"
+        conclude went-back note "$text${lost:+. $lost}"
+    fi
+    text="not updated: $text. The old programs are back and do not get well either"
+    if [ -z "$lost" ] && is_vaultwarden && [ "$kind" != back ] && [ -d "$way_data" ]; then
+        set_apart "$way_data"
+        lost="The data from before the update stays for $keep_days days in ~/${place#"$HOME/"}"
+    fi
+    conclude undone bad "$text${lost:+. $lost}"
 }
 
 # What an earlier run left. Nothing here is the only copy of anything.
+is_old() { [ $((EPOCHSECONDS - $1)) -ge $((keep_days * 86400)) ]; }
 remove_leftovers() {
-    local since
-    rm -f "$state"/{flake.lock,flake.lock.previous,flake.lock.next,update,update-mark}.new \
-        "$state/flake.lock.next" "$state/update-next" "$mark"
+    local since name
+    rm -f "$state"/{flake.lock,flake.lock.previous,flake.lock.old,flake.lock.next,update,updating,update-mark}.new
+    forget_run
     rm -rf "${room:?}"
     if is_vaultwarden; then
-        rm -rf "${checked:?}" "${copy:?}" "${copy:?}.new" "${aside:?}.new" "${aside:?}.old" "${put_back:?}.new"
+        rm -rf "${checked:?}" "${copy:?}" "${copy:?}.new" "${run_data:?}.new" "${put_back:?}.new"
         [ ! -d "$data" ] || rm -rf "${put_back:?}"
+        for name in "$data".set-aside-*; do
+            since=$(stat -c %Y "$name" 2>/dev/null) || continue
+            ! is_old "$since" || rm -rf "${name:?}"
+        done
         since=$(stat -c %Y "$aside" 2>/dev/null) || since=$(stat -c %Y "$state/previous" 2>/dev/null)
     else
         since=$(stat -c %Y "$state/previous" 2>/dev/null)
     fi
-    [ -z "$since" ] || [ $((EPOCHSECONDS - since)) -lt $((keep_days * 86400)) ] || {
+    [ -z "$since" ] || ! is_old "$since" || {
         forget_way_back
-        ! is_vaultwarden || rm -rf "${undone:?}"
-        say "removed what was kept from before the last update, $keep_days days ago"
+        say "removed what was kept from before an update, $keep_days days ago"
     }
+    since=$(stat -c %Y "$undone" 2>/dev/null) || since=''
+    ! is_vaultwarden || [ -z "$since" ] || ! is_old "$since" || rm -rf "${undone:?}"
 }
 
 [ ! -e "$updating" ] || settle
@@ -504,8 +697,7 @@ if [ "$task" = back ]; then
     new=$old
     old=$(readlink -e "$state/previous") && [ "$old" != "$new" ] ||
         fail "there is nothing to go back to. What was there before an update is kept for $keep_days days"
-    printf '%s\n' "$old" "$new" >"$updating.new" && mv -fT "$updating.new" "$updating" || fail 'the state cannot be written'
-    reason='going back was asked for'
+    printf '%s\n' "$old" "$new" back >"$updating.new" && mv -fT "$updating.new" "$updating" || fail 'the state cannot be written'
     settle
 fi
 
@@ -517,7 +709,11 @@ used=$(services)
 needed=$((3 * 1024 ** 3))
 if is_vaultwarden; then
     ! is vaultwarden-open-signups.service active || finish note 'not updated: sign-ups for the first account were open'
-    is "$service" active || finish bad 'not updated: Vaultwarden does not run'
+    if [ -e "$state/update-stayed" ]; then
+        # A later version may take the place of one that had to stay although it is broken.
+        if service_is_well; then rm -f "$state/update-stayed"; else had_to_stay=1; fi
+    fi
+    [ -n "${had_to_stay-}" ] || is "$service" active || finish bad 'not updated: Vaultwarden does not run'
     [ -f "$data/db.sqlite3" ] || finish bad 'not updated: Vaultwarden has no database'
     size=$(du -s --block-size=1 "$data" | cut -f 1)
     needed=$((needed + 4 * ${size:-0}))
@@ -540,10 +736,14 @@ flake=path:$stage#$lane
 new=$(flakes eval --raw --no-update-lock-file "$flake.outPath") && [ -n "$new" ] &&
     versions=$(flakes eval --raw --no-update-lock-file "$flake.versions") && [ -n "$versions" ] ||
     finish bad 'not updated: Nix cannot read the newest programs'
-[ "$new" != "$old" ] || finish ok 'the programs are the newest'
+if [ "$new" = "$old" ]; then
+    [ -z "${had_to_stay-}" ] ||
+        finish bad 'the running version does not get well. It had to stay, because logins were changed since its update, and there is no newer one yet'
+    finish ok 'the programs are the newest'
+fi
 older=$(older_programs "$(versions_of "$old")" "$versions")
 [ -z "$older" ] || finish note "not updated: the newest ${older//$'\n'/, }"
-[ "$(cat "$state/update-refused" 2>/dev/null)" != "$versions" ] ||
+! is_refused "$versions" ||
     finish bad "not updated: these versions failed in the service or were taken back, and are not tried again. To try them, remove ~/${state#"$HOME/"}/update-refused"
 if is_vaultwarden; then
     # nixpkgs builds these programs, which takes hours. The set itself is only links.
@@ -567,6 +767,8 @@ if is_vaultwarden; then
         # One that goes in between was deleted by its owner.
         [ ! -d "$data/$name" ] || cp -a "$data/$name" "$copy/" 2>/dev/null
     done
+    key=$copy/update-key
+    new_key "$copy" || finish bad 'not updated: the data cannot be copied'
     compare || finish bad "not updated: $fault"
 
     backup=backup-vaultwarden.service
@@ -586,10 +788,10 @@ if is_vaultwarden; then
     fi
 fi
 
-# The way back. Nix makes the link itself, because its clean-up spares only links that it has recorded.
-flakes build --out-link "$state/previous" "$old" || finish bad 'not updated: the running programs cannot be kept'
-rm -f "$state/flake.lock.previous"
-{ [ ! -e "$state/flake.lock" ] || put_lock "$state/flake.lock" flake.lock.previous; } &&
+# What this run would go back to.
+flakes build --out-link "$state/update-old" "$old" || finish bad 'not updated: the running programs cannot be kept'
+rm -f "$state/flake.lock.old" "$state/update-rows.new"
+{ [ ! -e "$state/flake.lock" ] || put_lock "$state/flake.lock" flake.lock.old; } &&
     put_lock "$stage/flake.lock" flake.lock.next || finish bad 'not updated: the lock file cannot be written'
 hold_backup || finish bad 'not updated: a backup did not end within 30 minutes'
 
@@ -607,20 +809,23 @@ if is_vaultwarden; then
     systemctl --user stop "$service"
     stopped || undo 'the service does not stop' x
     # The data itself is not touched before the check has passed.
-    copy_whole "$data" "$aside" || undo 'the data cannot be copied' x
-    [ ! -e "$aside" ] || mv -T "$aside" "$aside.old"
-    mv -T "$aside.new" "$aside" || undo 'the data cannot be copied' x
-    rm -rf "${aside:?}.old"
-    copy_whole "$aside" "$copy" && mv -T "$copy.new" "$copy" || undo 'the data cannot be copied' x
+    copy_whole "$data" "$run_data" && new_key "$run_data.new" && mv -T "$run_data.new" "$run_data" &&
+        copy_whole "$run_data" "$copy" && mv -T "$copy.new" "$copy" || undo 'the data cannot be copied' x
+    key=$run_data/update-key
     compare || {
-        [ -n "$bad_set" ] || undo "$fault" x
+        # Near the end of the time a request is cut short, which says nothing about the version.
+        [ -n "$bad_set" ] && [ "$(left)" -ge 60 ] || undo "$fault" x
         undo "$fault"
     }
+    sync "$state/update-rows.new" && mv -fT "$state/update-rows.new" "$state/update-rows" || undo 'the rows cannot be written' x
     [ "$(left)" -gt $((get_well + 60)) ] || undo 'the check took too long' x
     stopped || undo 'something started the service during the update' x
 fi
 # The lock file goes first: a backup in between names programs that are too new, never too old.
 put_lock "$state/flake.lock.next" flake.lock && make_current "$new" || undo 'the new programs cannot be put in place' x
-gets_well && { let_go_of_backup; accept; }
+if gets_well; then
+    let_go_of_backup
+    accept
+fi
 systemd_answers || finish bad 'systemctl --user does not answer. Run update-lane --settle '"$lane"
 undo 'it does not get well as the service'

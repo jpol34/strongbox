@@ -762,10 +762,11 @@ mkdir -p "$lanes/vaultwarden"
 eventually [ -e "$work/backing-up" ]
 kept=$XDG_RUNTIME_DIR/strongbox-logins
 mkdir "$kept"
-touch "$kept/lock" "$kept/data.json" "$lanes/vaultwarden/updating"
+touch "$kept/lock" "$kept/data.json" "$lanes/vaultwarden/"{updating,update-mark}
 check "with the word it replaces the data" run "$work/typed" --replace-stopped "$backup" "$service"
 check "what logins had kept is gone, but for its lock" [ "$(ls "$kept")" = lock ]
 check "an update that was cut off is forgotten" [ ! -e "$lanes/vaultwarden/updating" ]
+check "with its mark" [ ! -e "$lanes/vaultwarden/update-mark" ]
 check "after a backup has ended" [ ! -e "$work/backing-up" ]
 check "for which it waited" says 'Waiting until the backup'
 check "everything is there" holds_all "$service"

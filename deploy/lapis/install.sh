@@ -69,8 +69,11 @@ if [ "$lane" != tunnel ]; then
     [ -f "$lock" ] || fail "$lock is missing. Nothing was changed"
 fi
 
-[ ! -e "$state/updating" ] ||
-    fail "an update of $lane runs or broke off. Wait for its end, or run $here/shared/update-lane --settle $lane. Nothing was changed"
+no_open_update() {
+    [ ! -e "$state/updating" ] ||
+        fail "an update of $lane runs or broke off. Wait for its end, or run $here/shared/update-lane --settle $lane. Nothing was changed"
+}
+no_open_update
 
 places=("$HOME")
 [ ! -d /nix/store ] || places+=(/nix/store)
@@ -106,6 +109,8 @@ done
 # One run at a time for all lanes.
 if [ -z "$dry" ]; then
     mkdir -p "$root" && exec {running}<"$root" && flock "$running" || fail "cannot write in $root"
+    # One may have begun while this waited, and been killed.
+    no_open_update
 fi
 
 # The programs.
@@ -122,12 +127,13 @@ trap 'exit 143' TERM
 
 flakes() { nix --extra-experimental-features 'nix-command flakes' "$@"; }
 
+# A pre-release, as 1.2-rc1, comes before its release. sort does so only with a tilde.
 older_programs() {
     local name version next
     while read -r name version; do
         next=$(awk -v name="$name" '$1 == name { print $2 }' <<<"$2")
         [ -n "$next" ] || continue
-        [ "$(printf '%s\n' "$version" "$next" | sort -V | tail -n 1)" = "$next" ] ||
+        [ "$(printf '%s\n' "$version" "$next" | tr - '~' | sort -V | tail -n 1)" = "$(tr - '~' <<<"$next")" ] ||
             echo "$name $next is older than the running $version"
     done <<<"$1"
 }

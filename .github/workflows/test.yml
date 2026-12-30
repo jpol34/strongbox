@@ -636,6 +636,62 @@ jobs:
           systemctl --user restart "$unit"
           says service 'ok '
 
+      - name: Bring an update that broke off to its end with the real systemd
+        run: |
+          fail() {
+            echo "NOT OK: $1"
+            systemctl --user status settle-vaultwarden.service update-vaultwarden.service || true
+            sudo journalctl --no-pager _UID="$(id -u)" -n 40 || true
+            exit 1
+          }
+          XDG_RUNTIME_DIR=/run/user/$(id -u)
+          export XDG_RUNTIME_DIR
+          state=$HOME/.local/state/strongbox-lapis/vaultwarden
+          copy=$HOME/.local/share/strongbox-lapis/vaultwarden.update-check
+          set=$(readlink -e "$state/current")
+          property() { systemctl --user show -p "$2" --value "$1"; }
+          # As after a power cut or a kill just after the new programs were put in place.
+          break_off() {
+            printf '%s\n' "$set" "$set" >"$state/updating"
+            echo 1 >"$state/update-mark"
+            mkdir "$copy"
+            deploy/lapis/vaultwarden/checks/service | grep '^bad .*--settle' || fail 'the check does not tell it'
+          }
+          is_settled() {
+            for file in "$state/updating" "$state/update-mark" "$copy"; do
+              [ ! -e "$file" ] || fail "$1 leaves $file"
+            done
+            deploy/lapis/vaultwarden/checks/service | grep '^ok ' || fail "the service is not well after $1"
+          }
+
+          # At the boot.
+          systemctl --user is-enabled settle-vaultwarden.service
+          break_off
+          systemctl --user start settle-vaultwarden.service || fail 'the unit of the boot fails'
+          [ "$(property settle-vaultwarden.service ExecMainStatus)" = 0 ] || fail 'the unit of the boot does not end with 0'
+          is_settled 'the unit of the boot'
+          systemctl --user start settle-vaultwarden.service
+          [ "$(property settle-vaultwarden.service ConditionResult)" = no ] || fail 'it runs with nothing to do'
+
+          # At the end of a run of the timer that was killed.
+          drop_in=$HOME/.config/systemd/user/update-vaultwarden.service.d
+          mkdir "$drop_in"
+          printf '[Service]\nExecStart=\nExecStart=/bin/sh -c "kill -KILL $$$$"\n' >"$drop_in/killed.conf"
+          systemctl --user daemon-reload
+          break_off
+          if systemctl --user start update-vaultwarden.service; then fail 'a killed run ends well'; fi
+          for _ in $(seq 60); do
+            if [ "$(systemctl --user is-active update-vaultwarden.service)" = failed ]; then break; fi
+            sleep 1
+          done
+          [ "$(property update-vaultwarden.service Result)" = signal ] || fail 'it was not killed'
+          is_settled 'a killed run'
+          rm "$drop_in/killed.conf"
+          rmdir "$drop_in"
+          systemctl --user daemon-reload
+          systemctl --user reset-failed update-vaultwarden.service
+          rm -f "$state/update" "$state/previous"
+
       - name: Back up the real Vaultwarden with the unit of the timer
         run: |
           unit=backup-vaultwarden.service

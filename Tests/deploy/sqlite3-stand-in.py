@@ -2,13 +2,14 @@
 # Stands in for sqlite3 where it is not installed: [-batch] [-init <file>] <database> <SQL>... The
 # engine is the real one, which Python brings. An argument in place of SQL can be
 # `.import --ascii /dev/stdin <table>`, for a table with one column.
-import pathlib, sqlite3, sys
+import hashlib, pathlib, sqlite3, sys
 
 arguments = sys.argv[1:]
 while arguments and arguments[0].startswith("-"):
     del arguments[: 2 if arguments[0] == "-init" else 1]
 database = sqlite3.connect(arguments[0], isolation_level=None)
 database.create_function("readfile", 1, lambda name: pathlib.Path(name).read_bytes())
+database.create_function("sha3", 1, lambda text: hashlib.sha3_256(text.encode()).digest())
 try:
     for argument in arguments[1:]:
         if argument.startswith(".import --ascii /dev/stdin "):
