@@ -248,7 +248,8 @@ write_lock "$lapis/flake.lock" 1000 older
 
 fresh() {
     HOME=$(mktemp -d "$work/home.XXXXXX") || exit 1
-    export HOME
+    XDG_RUNTIME_DIR=$(mktemp -d "$work/run.XXXXXX") || exit 1
+    export HOME XDG_RUNTIME_DIR
     lanes=$HOME/.local/state/strongbox-lapis
     service=$HOME/.local/share/strongbox-lapis/vaultwarden
     config=$HOME/.config/strongbox-lapis/config.env
@@ -759,7 +760,12 @@ mkdir -p "$lanes/vaultwarden"
     rm "$work/backing-up"
 ) &
 eventually [ -e "$work/backing-up" ]
+kept=$XDG_RUNTIME_DIR/strongbox-logins
+mkdir "$kept"
+touch "$kept/lock" "$kept/data.json" "$lanes/vaultwarden/updating"
 check "with the word it replaces the data" run "$work/typed" --replace-stopped "$backup" "$service"
+check "what logins had kept is gone, but for its lock" [ "$(ls "$kept")" = lock ]
+check "an update that was cut off is forgotten" [ ! -e "$lanes/vaultwarden/updating" ]
 check "after a backup has ended" [ ! -e "$work/backing-up" ]
 check "for which it waited" says 'Waiting until the backup'
 check "everything is there" holds_all "$service"
