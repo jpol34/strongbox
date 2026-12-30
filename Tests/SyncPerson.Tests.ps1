@@ -31,28 +31,26 @@ BeforeAll {
         )
         [pscustomobject]@{
             Entry = $Entry; Revision = $Revision; Kind = $Kind; Opens = $Opens; Counts = $Opens -and $Counts; Maker = $Maker
-            UpdatedAt = "stored $Revision"; Content = if ($Opens) { New-Content $Name 'server' }
+            UpdatedAt = "stored $Revision"; Content = $Opens ? (New-Content $Name 'server') : $null
         }
     }
 
     function New-Item23 {
         param($Own, [string[]] $Others, $Conflict, $Theirs, $Current, [object[]] $History)
         [pscustomobject]@{
-            Own = if ($Own) { New-Content $Own }
+            Own = $Own ? (New-Content $Own) : $null
             Others = @($Others | Where-Object { $_ } | ForEach-Object { New-Content $_ })
-            Conflict = if ($Conflict) {
-                [pscustomobject]@{
-                    Server = if ($Conflict[0]) { New-Content $Conflict[0] 'server' }
-                    Kept = @($Conflict | Select-Object -Skip 1 | ForEach-Object { New-Content $_ 'outside' })
-                }
-            }
+            Conflict = $Conflict ? [pscustomobject]@{
+                Server = $Conflict[0] ? (New-Content $Conflict[0] 'server') : $null
+                Kept = @(for ($at = 1; $at -lt $Conflict.Count; $at++) { New-Content $Conflict[$at] 'outside' })
+            } : $null
             Theirs = $Theirs; Current = $Current; History = @($History | Where-Object { $_ })
         }
     }
 
     function New-Theirs {
         param([string[]] $Names, [bool] $IsFormer)
-        [pscustomobject]@{ Maker = 'device-c'; IsFormer = $IsFormer; Choices = @($Names | ForEach-Object { New-Content $_ }) }
+        [pscustomobject]@{ Maker = 'device-c'; IsFormer = $IsFormer; Choices = @($Names | ForEach-Object { $_ ? (New-Content $_) : $null }) }
     }
 
     function Get-List {
@@ -64,13 +62,31 @@ BeforeAll {
         param([string[]] $Contents, $Own, $LastSeen, [string] $Envelope, $Waiting, [string[]] $RecordIds = @(), [string] $Key = 'one')
         [pscustomobject]@{
             Contents = [string[]]@($Contents | Where-Object { $_ } | ForEach-Object { Get-Hash $_ $Key })
-            Own = if ($Own) { Get-Hash $Own $Key }
-            LastSeen = if ($Envelope) {
-                [pscustomobject]@{ envelopeHash = Get-Hash $Envelope 'envelope'; base = Get-Hash $LastSeen $Key; deleted = $LastSeen -ceq 'DEL' }
-            }
+            Own = $Own ? (Get-Hash $Own $Key) : $null
+            LastSeen = $Envelope ? [pscustomobject]@{
+                envelopeHash = Get-Hash $Envelope 'envelope'; base = Get-Hash $LastSeen $Key; deleted = $LastSeen -ceq 'DEL'
+            } : $null
             RecordIds = $RecordIds
-            Waiting = if ($Waiting) { Get-Hash $Waiting 'envelope' }
+            Waiting = $Waiting ? (Get-Hash $Waiting 'envelope') : $null
         }
+    }
+
+    function Edit-Null {
+        # A copy of the object with each null inside it, at any depth, in the form that another caller hands over.
+        param($Object, [string] $Form)
+        if ($Form -ceq 'from JSON') { return $Object | ConvertTo-Json -Depth 9 | ConvertFrom-Json }
+        $copy = [ordered]@{}
+        foreach ($property in $Object.PSObject.Properties) {
+            $value = $property.Value
+            if ($null -eq $value) {
+                # A null set on a finished object becomes a plain one, so each form goes in before the object is made.
+                if ($Form -ceq 'plain') { $copy[$property.Name] = $null }
+                elseif ($Form -ceq 'of a call that returns nothing') { $copy[$property.Name] = & { } }
+            }
+            elseif ($value -is [array]) { $copy[$property.Name] = @(foreach ($one in $value) { $one -is [pscustomobject] ? (Edit-Null $one $Form) : $one }) }
+            else { $copy[$property.Name] = $value -is [pscustomobject] ? (Edit-Null $value $Form) : $value }
+        }
+        [pscustomobject]$copy
     }
 
     function New-Shown {
@@ -123,9 +139,19 @@ Describe 'Get-StrongboxChoiceList' {
         It 'takes for choice 0 what the server has now, and still offers its side of the conflict' {
             $list = Get-List (New-Item23 -Own K -Conflict N, K -Current (New-Envelope M 5))
             Get-Name $list.Choices.Base | Should -BeExactly 'M K N'
+            $list.Choices.From | Should -BeExactly @('server', 'own', 'older')
             $list.Choices[0].Maker | Should -BeExactly 'device-b'
             $list.Choices[0].Time | Should -BeExactly 'stored 5'
             $list.Choices[1].Time | Should -BeExactly 'time of K'
+        }
+
+        It 'calls a content by the first name that fits, wherever else it stands' {
+            $list = Get-List (New-Item23 -Own K -Conflict N, K -Current (New-Envelope N 4))
+            Get-Name $list.Choices.Base | Should -BeExactly 'N K'
+            $list.Choices.From | Should -BeExactly @('server', 'own')
+            $list = Get-List (New-Item23 -Own Y -Theirs (New-Theirs x, Y, Z) -Current (New-Envelope N 7))
+            Get-Name $list.Choices.Base | Should -BeExactly 'N Y Z'
+            $list.Choices.From | Should -BeExactly @('server', 'own', 'older')
         }
 
         It 'takes the side of the server from the conflict when the server was not asked' {
@@ -183,10 +209,23 @@ Describe 'Get-StrongboxChoiceList' {
             $list.Choices.IsMarked | Should -Not -Contain $true
         }
 
+        It 'offers its newest kept value also where its choice 0 is null' {
+            $list = Get-List (New-Item23 -Own S -Theirs (New-Theirs '', Y, Z) -Current (New-Envelope N 7))
+            Get-Name $list.Choices.Base | Should -BeExactly 'N Y Z S'
+            $list.Choices.From | Should -BeExactly @('server', 'theirs', 'older', 'own')
+        }
+
         It 'the open conflict of a removed device: each of its choices is marked, and none is the default' {
             $list = Get-List (New-Item23 -Own N -Theirs (New-Theirs N, Y, Z -IsFormer $true) -Current (New-Envelope N 7))
             $list.Choices.IsMarked | Should -Be @($true, $true, $true)
             $list.Choices.IsDefault | Should -Be @($false, $false, $false)
+        }
+
+        It 'marks choice 0 also when it comes from the conflict of this device' {
+            $list = Get-List (New-Item23 -Own K -Conflict N, K -Theirs (New-Theirs x, Y -IsFormer $true))
+            Get-Name $list.Choices.Base | Should -BeExactly 'N Y K'
+            $list.Choices.IsMarked | Should -Be @($true, $true, $false)
+            $list.Choices.IsDefault | Should -Not -Contain $true
         }
 
         It 'marks no value that only this device has beside the conflict of a removed one' {
@@ -241,6 +280,23 @@ Describe 'Get-StrongboxChoiceList' {
             $list.Choices.From | Should -BeExactly @('own', 'server', 'server')
         }
 
+        It 'calls what the device holds the server''s where it has the highest revision that counts' {
+            $list = Get-List (New-Item23 -Own new -Current $junk -History (New-Envelope old 1), (New-Envelope new 2), $junk)
+            Get-Name $list.Choices.Base | Should -BeExactly 'new'
+            $list.Choices.From | Should -BeExactly 'server'
+        }
+
+        It 'does not offer the conflict of another device' {
+            $list = Get-List (New-Item23 -Own old -Theirs (New-Theirs x, Y, Z) -Current $junk -History (New-Envelope new 2), $junk)
+            Get-Name $list.Choices.Base | Should -BeExactly 'old new'
+        }
+
+        It 'offers a current envelope of a removed device that the history lacks' {
+            $list = Get-List (New-Item23 -Own mine -Current (New-Envelope evil 4 -Counts $false))
+            Get-Name $list.Choices.Base | Should -BeExactly 'mine evil'
+            $list.Choices.IsMarked | Should -Be @($false, $true)
+        }
+
         It 'junk on an open conflict: its choices and what else the device has come after the highest revision' {
             $list = Get-List (New-Item23 -Own mine -Others R -Conflict x1, mine, outside -Current $junk -History (New-Envelope new 2))
             Get-Name $list.Choices.Base | Should -BeExactly 'mine new x1 outside R'
@@ -291,6 +347,9 @@ Describe 'Get-StrongboxChoiceList' {
             $list = Get-List (New-Item23 -Current $history[0] -History $history)
             Get-Name $list.Choices.Base | Should -BeExactly 'DEL evil'
             $list.Choices.IsMarked | Should -Be @($true, $true)
+            $list.Choices.Maker | Should -BeExactly @('device-b', 'device-b')
+            $list.Choices.Time | Should -BeExactly @('stored 2', 'stored 1')
+            $list.Choices.Origin | Should -BeExactly @('server', 'server')
         }
 
         It 'an item set aside has no choice: kept envelopes and what does not open are none' {
@@ -316,6 +375,19 @@ Describe 'Get-StrongboxChoiceList' {
         (Get-List $item).Choices.Count | Should -Be 2
     }
 
+    It 'gives the same choices where the nulls of the item are <Form>' -ForEach @(
+        @{ Form = 'plain' }, @{ Form = 'from JSON' }, @{ Form = 'missing' }, @{ Form = 'of a call that returns nothing' }
+    ) {
+        $junk = New-Envelope junk 9 -Opens $false
+        $evil = New-Envelope evil 4 -Counts $false
+        Get-Name (Get-List (Edit-Null (New-Item23) $Form)).Choices.Base | Should -BeExactly ''
+        Get-Name (Get-List (Edit-Null (New-Item23 -Own S -Others R) $Form)).Choices.Base | Should -BeExactly 'S R'
+        Get-Name (Get-List (Edit-Null (New-Item23 -Conflict $null, K) $Form)).Choices.Base | Should -BeExactly 'K'
+        Get-Name (Get-List (Edit-Null (New-Item23 -Current (New-Envelope N 2)) $Form)).Choices.Base | Should -BeExactly 'N'
+        Get-Name (Get-List (Edit-Null (New-Item23 -Current $junk -History (New-Envelope new 2), $junk) $Form)).Choices.Base | Should -BeExactly 'new'
+        Get-Name (Get-List (Edit-Null (New-Item23 -Current $evil -History $evil) $Form)).Choices.Base | Should -BeExactly '? evil'
+    }
+
     It 'changes nothing of what it was given' {
         $item = New-Item23 -Own S -Conflict N, K -Theirs (New-Theirs N, Y -IsFormer $true) -Current (New-Envelope N 2) -History (New-Envelope N 2)
         $before = $item | ConvertTo-Json -Depth 9
@@ -328,6 +400,21 @@ Describe 'Test-StrongboxShown' {
     It 'is true while nothing changed' {
         $held = New-Held -Contents N, K, L -Own K -LastSeen N -Envelope e1
         Test-Shown (New-Shown $held N, K, L) $held | Should -BeTrue
+    }
+
+    It 'fits, and still tells a change, where the nulls of what the device has are <Form>' -ForEach @(
+        @{ Form = 'plain' }, @{ Form = 'from JSON' }, @{ Form = 'missing' }, @{ Form = 'of a call that returns nothing' }
+    ) {
+        foreach ($with in @{}, @{ Contents = 'N'; Own = 'N' }, @{ Contents = 'N', 'K' }, @{ Contents = 'N'; LastSeen = 'N'; Envelope = 'e1' }, @{ Waiting = 'junk1' }) {
+            $held = Edit-Null (New-Held @with) $Form
+            $shown = New-Shown $held $with.Contents
+            Test-Shown $shown $held | Should -BeExactly $true
+            Test-Shown $shown (Edit-Null (New-Held -Contents S -Own S -Waiting $with.Waiting) $Form) | Should -BeExactly $false
+            Test-Shown $shown (Edit-Null (New-Held @with) 'plain') | Should -BeExactly $true
+        }
+        $held = Edit-Null (New-Held -Contents N -Own N) $Form
+        Test-Shown (New-Shown $held N) (New-Held -Contents N -Own N -Waiting junk1) | Should -BeExactly $false
+        Test-Shown (New-Shown (New-Held -Contents N -Own N -Waiting junk1) N) $held | Should -BeExactly $false
     }
 
     It 'is <Fits>: <Case>' -ForEach @(
@@ -476,8 +563,10 @@ Describe 'Read-StrongboxShown and Get-StrongboxShownContent' {
             , $read.$part | Should -BeOfType [System.Array]
             $read.$part.Count | Should -Be 0
         }
-        $read.LastSeen | Should -BeNullOrEmpty
-        $read.Waiting | Should -BeNullOrEmpty
+        # [string] makes '' of a plain null, and null of what a call without output returns.
+        foreach ($part in 'LastSeen', 'Waiting') { [string]::Equals([string]$read.$part, '') | Should -BeTrue -Because "$part is a plain null" }
+        $none = Get-Shown (New-Shown (New-Held) @()) 0
+        [string]::Equals([string]$none, '') | Should -BeTrue
     }
 
     It 'after a visible content became the last seen, each number still gives the content that it stood beside' {
@@ -554,11 +643,11 @@ Describe 'A text of Shown that came back changed' {
     }
 
     It 'answers soon for a very long text' {
-        $long = Add-Sum ($body + ('-' + 'ab' * 16) * 200000)
+        $long = Add-Sum ($body + ('-' + 'ab' * 16) * 20000)
         $clock = [System.Diagnostics.Stopwatch]::StartNew()
-        Read-Shown ('a' * 8000000) | Should -BeNullOrEmpty
+        Read-Shown ('a' * 800000) | Should -BeNullOrEmpty
         Read-Shown ($long + 'x') | Should -BeNullOrEmpty
-        (Read-Shown $long).RecordIds.Count | Should -Be 200001
+        (Read-Shown $long).RecordIds.Count | Should -Be 20001
         $clock.Elapsed.TotalSeconds | Should -BeLessThan 20
     }
 

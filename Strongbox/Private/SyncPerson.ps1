@@ -20,6 +20,8 @@ function Get-StrongboxChoiceList {
         if ($Content.Base -and $byBase.TryGetValue($Content.Base, [ref]$known)) {
             $known.IsMarked = $known.IsMarked -or $IsMarked
             if (-not $known.Maker) { $known.Maker = $Maker }
+            if (-not $known.Time) { $known.Time = $Time }
+            if (-not $known.Origin) { $known.Origin = $origin }
             $rank = 'server', 'own', 'theirs', 'older'
             if ($rank.IndexOf($From) -lt $rank.IndexOf($known.From)) { $known.From = $From }
             return
@@ -45,11 +47,11 @@ function Get-StrongboxChoiceList {
         elseif ($conflict.Server) { & $add $conflict.Server 'server' $null $null $isFormer }
         else { & $add $Item.Own 'own' }
 
-        # Choice 0 of the envelope is left out: what the server has now stands in its place.
-        $from = 'theirs'
-        foreach ($content in @($theirs.Choices) | Select-Object -Skip 1) {
-            & $add $content $from $theirs.Maker $null $isFormer
-            $from = 'older'
+        # Choice 0 of the envelope is left out: what the server has now stands in its place. Select-Object -Skip does
+        # not count a null, so it would leave out choice 1 behind one.
+        $kept = @($theirs.Choices)
+        for ($at = 1; $at -lt $kept.Count; $at++) {
+            & $add $kept[$at] ($at -eq 1 ? 'theirs' : 'older') $theirs.Maker $null $isFormer
         }
         foreach ($content in $conflict.Kept) { & $add $content }
         & $add $Item.Own 'own'
@@ -179,8 +181,8 @@ function Read-StrongboxShown {
         Numbered  = $numbered.ToArray()
         Visible   = $visible.ToArray()
         Counted   = $counted.ToArray()
-        LastSeen  = if ($parts[4]) { $parts[4] }
-        Waiting   = if ($parts[5]) { $parts[5] }
+        LastSeen  = $parts[4] ? $parts[4] : $null
+        Waiting   = $parts[5] ? $parts[5] : $null
         RecordIds = $parts[6].Split('-', [System.StringSplitOptions]::RemoveEmptyEntries)
     }
 }
@@ -191,7 +193,8 @@ function Test-StrongboxShown {
         [Parameter(Mandatory)] [object] $Held
     )
     $was = Read-StrongboxShown -Shown $Shown
-    if ($null -eq $was -or -not [string]::Equals([string]$was.Waiting, [string]$Held.Waiting)) { return $false }
+    # Quotes make '' of every null. [string] leaves null what an if without else or a call without output gives.
+    if ($null -eq $was -or -not [string]::Equals("$($was.Waiting)", "$($Held.Waiting)")) { return $false }
 
     $visible = [System.Collections.Generic.HashSet[string]]::new($was.Visible, [System.StringComparer]::Ordinal)
     $told = [System.Collections.Generic.HashSet[string]]::new($was.Counted, [System.StringComparer]::Ordinal)
@@ -201,9 +204,9 @@ function Test-StrongboxShown {
     }
     if ($Held.Own -and -not $visible.Contains($Held.Own)) { return $false }
 
-    $envelope = [string]$Held.LastSeen.envelopeHash
-    if (-not $envelope -or [string]::Equals($envelope, [string]$was.LastSeen)) { return $true }
-    $visible.Contains([string]$Held.LastSeen.base)
+    $envelope = "$($Held.LastSeen.envelopeHash)"
+    if (-not $envelope -or [string]::Equals($envelope, "$($was.LastSeen)")) { return $true }
+    $visible.Contains("$($Held.LastSeen.base)")
 }
 
 function Get-StrongboxShownContent {
@@ -215,5 +218,5 @@ function Get-StrongboxShownContent {
     $was = Read-StrongboxShown -Shown $Shown
     if ($null -eq $was -or "$Choice" -cnotmatch '\A[0-9]{1,18}\z') { return $null }
     $number = [long]"$Choice"
-    if ($number -lt $was.Numbered.Length) { $was.Numbered[$number] }
+    $number -lt $was.Numbered.Length ? $was.Numbered[$number] : $null
 }
