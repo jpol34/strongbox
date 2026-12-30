@@ -1,0 +1,11 @@
+[Unit]
+Description=Update Vaultwarden and bw every night
+
+[Timer]
+# After the nightly work of the device, which ends at 03:45, and after the backup at 04:17. A night
+# that was missed is not made up for by day, when somebody may use the logins.
+OnCalendar=*-*-* 04:25:00 America/Chicago
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

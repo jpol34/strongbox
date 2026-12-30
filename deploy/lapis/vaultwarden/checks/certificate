@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Says whether Vaultwarden's certificate fits its CA and lasts. The service renews it 90 days before
+# its end and looks at it every 30 days, so less than 45 days means that this does not work.
+set -uo pipefail
+export LC_ALL=C
+
+least=45 # days
+tls=$HOME/.local/share/strongbox-lapis/tls
+programs=$HOME/.local/state/strongbox-lapis/vaultwarden/current
+renew='run systemctl --user restart vaultwarden, and see its journal'
+
+is_there() { [ -e "$1" ] || [ -L "$1" ]; }
+is_there "$programs" || is_there "$HOME/.config/systemd/user/vaultwarden.service" ||
+    { echo 'note Vaultwarden is not installed on this device'; exit; }
+[ -x "$programs/bin/openssl" ] || { echo 'bad openssl is missing; run install.sh vaultwarden'; exit; }
+openssl() { env -i "$programs/bin/openssl" "$@" >/dev/null 2>&1; }
+
+for file in ca server; do
+    openssl x509 -in "$tls/$file.pem" -noout || { echo "bad the certificate $file.pem cannot be read; $renew"; exit; }
+done
+for file in ca server; do
+    openssl x509 -in "$tls/$file.pem" -noout -checkend 0 || { echo "bad the certificate $file.pem has ended; $renew"; exit; }
+done
+if ! openssl verify -CAfile "$tls/ca.pem" -verify_hostname localhost "$tls/server.pem" ||
+    ! openssl verify -CAfile "$tls/ca.pem" -verify_ip 127.0.0.1 "$tls/server.pem"; then
+    echo "bad the certificate of Vaultwarden does not fit the CA of this device; $renew"
+    exit
+fi
+for file in ca server; do
+    openssl x509 -in "$tls/$file.pem" -noout -checkend $((least * 86400)) ||
+        { echo "bad the certificate $file.pem ends within $least days and was not renewed; $renew"; exit; }
+done
+echo "ok the certificate of Vaultwarden fits and lasts for more than $least days"

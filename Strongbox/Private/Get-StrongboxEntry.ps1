@@ -5,11 +5,12 @@ function Get-StrongboxEntry {
     .DESCRIPTION
         Set-StrongboxSecret writes only to the vault, so the vault, not the manifest, decides
         which secrets exist. Throws when the vault or the manifest cannot be read, since a partial
-        answer would silently shorten a backup. Info is $null for a kept manifest entry with no
-        vault secret; an entry with any other status appears only while the vault still holds it.
+        answer would silently shorten a backup. A missing manifest counts as an empty one. Info is
+        $null for a kept manifest entry with no vault secret; an entry with any other status
+        appears only while the vault still holds it.
     #>
     $ErrorActionPreference = 'Stop'
-    $kept, $retired = @(Get-Content (Get-StrongboxManifestPath) -Raw | ConvertFrom-Json).Where(
+    $kept, $retired = @(Read-StrongboxManifest).Where(
         { $_.status -in 'keep', 'keep-unverified' }, 'Split')
 
     # One bulk call: each -Name-filtered call scans the whole vault.

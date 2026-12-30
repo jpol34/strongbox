@@ -7,3 +7,5 @@ ui/.certs
 # names, etc.) even though it never contains secret values - keep it local-only. Commit
 # manifest.example.json instead.
 manifest.json
+# Its lock file, and a new version that was not moved into place.
+manifest.json.*

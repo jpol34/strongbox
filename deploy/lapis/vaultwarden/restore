@@ -1,0 +1,618 @@
+#!/usr/bin/env bash
+# restore [--replace-stopped] <backup file> <empty folder>
+# Brings every login back from one file of backup.ps1 and the recovery key on paper. On a machine that
+# takes over from a lost one, the folder is the one that Vaultwarden reads:
+#     bash restore vaultwarden-<time>.tar.age ~/.local/share/strongbox-lapis/vaultwarden
+#
+# It comes before install.sh, because it says which programs install.sh builds and brings config.env.
+# Into any other folder it only puts the data, to look at.
+# It needs age and sqlite3, from the sets, from the system, or fetched with Nix as flake.lock pins them.
+#
+# --replace-stopped moves the data that Vaultwarden has there aside first, and keeps it.
+#
+# age does not say who made a file: everybody who has the public half of the key can make one that
+# opens. So nothing in it chooses where programs come from, no text of it reaches the terminal as it
+# is, and a person looks at what it holds and says yes before anything is put into place.
+#
+# The folder stays as it was until then, and gets all of the data in one move. Before that, the plain
+# copies lie in a folder of this user's own beside it. A run that is killed leaves that folder, and the
+# next run for the same folder removes it.
+set +ax
+set -uo pipefail
+# A variable that the caller exported stays exported when it holds the key, also as a local one.
+unset key typed body line all rest letter before value values LD_LIBRARY_PATH LD_PRELOAD
+export LC_ALL=C
+umask 077
+ulimit -c 0
+
+fail() {
+    echo "restore: $1" >&2
+    exit "${2:-1}"
+}
+[ -n "${HOME-}" ] || fail 'HOME is not set'
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P) || exit 1
+lapis=${here%/*}
+lanes=$HOME/.local/state/strongbox-lapis
+service=$(readlink -m "$HOME/.local/share/strongbox-lapis/vaultwarden") || exit 1
+config=$HOME/.config/strongbox-lapis/config.env
+current=$lanes/vaultwarden/current
+read -r port <"$here/port" || fail "$here/port cannot be read"
+local_address=https://localhost:$port
+units='vaultwarden.service vaultwarden-open-signups.service'
+
+usage() {
+    fail "usage: restore [--replace-stopped] <backup file> <empty folder>
+To run Vaultwarden on this machine, the folder is
+    $service" 2
+}
+replace='' given=()
+for argument in "$@"; do
+    case "$argument" in
+        --replace-stopped) replace=1 ;;
+        --*) usage ;;
+        *) given+=("$argument") ;;
+    esac
+done
+[ ${#given[@]} -eq 2 ] && [ -n "${given[0]}" ] && [ -n "${given[1]}" ] || usage
+
+# What can be checked before the key is typed.
+
+file=$(readlink -e "${given[0]}") && [ -f "$file" ] || fail "there is no file ${given[0]}"
+[ -r "$file" ] || fail "$file cannot be read"
+IFS= read -r -n 21 start 2>/dev/null <"$file"
+[ "$start" = age-encryption.org/v1 ] ||
+    fail "$file is not a backup, or its beginning is damaged. A backup of Vaultwarden is named vaultwarden-<time>.tar.age"
+
+target=$(readlink -m "${given[1]}") || fail "${given[1]} cannot be a folder"
+parent=${target%/*}
+parent=${parent:-/}
+[ "$target" != / ] || usage
+case "$target" in "$service"/*) fail "$target lies in the folder of Vaultwarden. Name $service itself, or another folder" ;; esac
+[ ! -e "$target" ] || [ -d "$target" ] || fail "$target is not a folder"
+
+# Whether a program holds a file of the folder open, also a Vaultwarden that systemd did not start.
+in_use() {
+    local path
+    while IFS= read -r path; do
+        [[ $path != "$target"/* ]] || return 0
+    done < <(find /proc/[0-9]*/fd -type l -printf '%l\n' 2>/dev/null)
+    return 1
+}
+stopped_or_fail() {
+    local unit
+    [ "$target" = "$service" ] || return 0
+    for unit in $units; do
+        case $(systemctl --user is-active "$unit" 2>/dev/null) in
+            # No answer comes from a machine without systemd. Then the open files tell.
+            '' | inactive | failed | unknown) ;;
+            *) fail "Vaultwarden runs on this machine, so nothing was changed. Stop it first: systemctl --user stop $unit" ;;
+        esac
+    done
+    ! in_use || fail "a running program uses $target, so nothing was changed. Stop that Vaultwarden, or wait for the end of its backup"
+}
+is_empty() { [ ! -e "$target" ] || { [ -r "$target" ] && [ -z "$(ls -A "$target")" ]; }; }
+if ! is_empty; then
+    [ "$target" = "$service" ] || fail "$target is not empty, so nothing was changed. Name a new folder"
+    [ -n "$replace" ] || fail "$target holds data already, so nothing was changed.
+To put the backup in its place, run this again with --replace-stopped. The data that is there is kept under another name"
+fi
+stopped_or_fail
+
+# The programs.
+
+flakes() { nix --extra-experimental-features 'nix-command flakes' "$@"; }
+age='' sqlite=''
+look_in() {
+    [ -n "$age" ] || ! "$1/age" --version >/dev/null 2>&1 || age=$1/age
+    # Some builds of sqlite3 cannot read JSON, which the lock files are.
+    [ -n "$sqlite" ] || [ "$("$1/sqlite3" -batch -init /dev/null :memory: "SELECT json_extract('[1]', '\$[0]')" 2>/dev/null)" != 1 ] ||
+        sqlite=$1/sqlite3
+}
+look_in "$lanes/shared/current/bin"
+look_in "$lanes/vaultwarden/current/bin"
+IFS=: read -r -a folders <<<"$PATH"
+for folder in ${folders[@]+"${folders[@]}"}; do look_in "${folder:-.}"; done
+if [ -z "$age" ] || [ -z "$sqlite" ]; then
+    if command -v nix >/dev/null; then
+        echo 'Fetching age and sqlite3 with Nix. They are not installed.'
+        while IFS= read -r folder; do look_in "$folder/bin"; done < <(
+            flakes build --no-link --print-out-paths --inputs-from "path:$lapis" 'nixpkgs-shared#age' 'nixpkgs-shared#sqlite^bin'
+        )
+    fi
+    [ -n "$age" ] && [ -n "$sqlite" ] ||
+        fail 'age and sqlite3 are needed and not here. On Debian and Ubuntu: sudo apt install age sqlite3. Then run this again'
+fi
+
+# The private folder. Its name is fixed and one run holds it, so a run finds what a killed one left.
+
+terminal='' work='' made=()
+# Takes what is typed already, without showing it. The rest of a paste of the key must not reach the
+# shell and its history.
+show_typing() {
+    local rest
+    while IFS= read -rs -n 4096 -t 0.2 rest; do :; done
+    stty "$terminal" || stty echo
+    terminal=''
+}
+clean_up() {
+    trap '' HUP INT TERM
+    [ -z "$terminal" ] || show_typing
+    [ -z "$work" ] || rm -rf "${work:?}"
+    # Only what this run made, and only while it is empty.
+    for folder in ${made[@]+"${made[@]}"}; do rmdir "$folder" 2>/dev/null || break; done
+}
+trap clean_up EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+folder=$parent
+while [ ! -e "$folder" ]; do
+    made+=("$folder")
+    folder=${folder%/*}
+    folder=${folder:-/}
+done
+mkdir -p "$parent" && exec {running}<"$parent" || fail "the folder $parent cannot be made or read"
+flock -n "$running" || fail "another restore into $parent runs"
+[ ! -e "$target" ] || [ "$(stat -c %d "$target")" = "$(stat -c %d "$parent")" ] ||
+    fail "$target is a disk of its own. Name a folder in it"
+left=${parent%/}/.${target##*/}.strongbox-restore
+if [ -e "$left" ] || [ -L "$left" ]; then
+    [ -d "$left" ] && [ ! -L "$left" ] && [ -O "$left" ] || fail "$left is in the way"
+    rm -rf "${left:?}" || fail "$left, which a killed run left, cannot be removed"
+fi
+mkdir "$left" 2>/dev/null || fail "$parent cannot be written"
+work=$left
+
+# The opened file and what comes out of it lie side by side for a moment.
+needed=$((2 * $(stat -c %s "$file")))
+free=$(df --output=avail -B1 "$parent" | tail -n 1)
+[ "${free:-0}" -gt "$needed" ] || fail "the disk has too little free space: $((needed / 1000000 + 1)) MB are needed. Nothing was changed"
+full() { grep -qi 'no space left\|quota exceeded' "$work/errors"; }
+
+# The key. It stays in shell variables and pipes, and only builtins get it as an argument. No
+# here-string holds it, because bash may put that in a file.
+
+prefix=AGE-SECRET-KEY-1
+length=74
+# Puts $typed into the form of the key: capitals, no blanks, the dashes at their places. The letters
+# after the prefix never hold O, I or 1, so these can only be 0 and L.
+tidy() {
+    typed=${typed//[[:space:]]/}
+    typed=${typed^^}
+    body=${typed//-/}
+    if [[ $body == AGESECRETKEY[1IL]* ]]; then
+        body=${body:13}
+        body=${body//O/0}
+        body=${body//[I1]/L}
+        typed=$prefix$body
+    fi
+}
+# Says what is wrong with $typed, but never which character stands there. The last six characters are
+# a checksum (Bech32), so a slip does not pass.
+check_key() {
+    local letters=QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L i j letter before sum=1 top value values=()
+    local factors=(0x3b6a57b2 0x26508e6d 0x1ea119fa 0x3d4233dd 0x2a1462b3)
+    if [[ $typed != "$prefix"* ]]; then
+        echo "The key begins with $prefix, and this does not." >&2
+        return 1
+    fi
+    if [ ${#typed} -ne "$length" ]; then
+        echo "The key has $length characters, and this has ${#typed}." >&2
+        return 1
+    fi
+    for ((i = 0; i < ${#prefix} - 1; i++)); do
+        printf -v value %d "'${prefix:i:1}"
+        [[ ${prefix:i:1} == - ]] || value=$((value + 32))
+        values[i]=$((value >> 5)) values[i + ${#prefix}]=$((value & 31))
+    done
+    values[${#prefix} - 1]=0
+    for ((i = ${#prefix}; i < length; i++)); do
+        letter=${typed:i:1}
+        before=${letters%%"$letter"*}
+        if [ ${#before} -eq ${#letters} ]; then
+            echo "No key has the character at place $((i % 4 + 1)) of group $((i / 4 + 1)), when the groups have four characters each." >&2
+            return 1
+        fi
+        values[i + ${#prefix} - 1]=${#before}
+    done
+    for value in "${values[@]}"; do
+        top=$((sum >> 25))
+        sum=$((((sum & 0x1ffffff) << 5) ^ value))
+        for j in 0 1 2 3 4; do
+            (((top >> j) & 1)) && sum=$((sum ^ factors[j]))
+        done
+    done
+    if [ "$sum" -ne 1 ]; then
+        echo 'A character is wrong, or two changed places. Look at 5 and S, 8 and B, 2 and Z, U and V.' >&2
+        return 1
+    fi
+}
+ask_key() {
+    local all line
+    terminal=$(stty -g) && stty -echo || fail 'the terminal cannot hide what is typed'
+    while true; do
+        printf 'Type the recovery key from the paper. It is not shown. Blanks, small letters and Enter after a line do not matter.\nKey: ' >&2
+        all=''
+        while true; do
+            IFS= read -rs line || { echo >&2; fail 'nothing more was typed. Nothing was changed'; }
+            echo >&2
+            typed=$all$line
+            tidy
+            # An empty line ends a key that is too short.
+            [ -n "${line//[[:space:]]/}" ] && [ ${#typed} -lt "$length" ] || break
+            all=$typed
+            printf '%s of %s characters. Go on, or press Enter to start again: ' "${#typed}" "$length" >&2
+        done
+        ! check_key || break
+        printf 'Nothing is lost. Once more, from the beginning.\n\n' >&2
+    done
+    key=$typed
+    unset typed body
+    show_typing
+}
+[ -t 0 ] || fail 'the recovery key is typed at a terminal, and this is none. Nothing was changed'
+ask_key
+
+# Open and unpack.
+
+echo 'Opening the backup.'
+printf '%s\n' "$key" | "$age" -d -i - -o "$work/backup.tar" "$file" 2>"$work/errors"
+codes=("${PIPESTATUS[@]}")
+unset key
+damaged="$file is damaged. Nothing was changed. Take another copy of it, or an older backup"
+if [ "${codes[1]}" -ne 0 ]; then
+    ! full || fail 'the disk is full. Nothing was changed'
+    [ "${codes[1]}" -lt 128 ] || fail 'age was ended from outside. Nothing was changed. Run this again'
+    grep -q 'no identity matched' "$work/errors" || fail "$damaged"
+    # A damaged beginning looks like a wrong key.
+    if [ -r "$file.sha256" ] && read -r expected _ <"$file.sha256" && [[ $expected =~ ^[0-9a-f]{64}$ ]]; then
+        actual=$(sha256sum <"$file")
+        [ "${actual%% *}" = "$expected" ] || fail "$damaged"
+    fi
+    fail 'the key was typed right, but it does not open this file. Nothing was changed. The backup may belong to the key on another sheet'
+fi
+
+foreign="$file is not a backup of Vaultwarden. Nothing was changed. Its name would be vaultwarden-<time>.tar.age"
+tar -tvf "$work/backup.tar" >"$work/list" 2>"$work/errors" && tar -tf "$work/backup.tar" >"$work/names" 2>>"$work/errors" || {
+    ! full || fail 'the disk is full. Nothing was changed'
+    fail "$foreign"
+}
+! grep -q '^[^d-]' "$work/list" && ! grep -qE '^/|(^|/)\.\.(/|$)' "$work/names" ||
+    fail "$file holds a link or a name that leads out of its folder. No backup of Strongbox does. Nothing was changed"
+opened=$work/opened
+mkdir "$opened" && tar -xf "$work/backup.tar" -C "$opened" --no-same-owner --no-same-permissions 2>"$work/errors" || {
+    ! full || fail 'the disk is full. Nothing was changed'
+    fail "$file cannot be unpacked. Nothing was changed"
+}
+rm "$work/backup.tar"
+[ -z "$(find "$opened" ! -type f ! -type d)" ] || fail "$file holds more than files. Nothing was changed"
+chmod -R u=rwX,go= "$opened" || fail 'the files cannot be made private. Nothing was changed'
+new=$opened/data
+[ -f "$new/db.sqlite3" ] || fail "$foreign"
+
+# Check.
+
+# Only what backup.ps1 takes. Vaultwarden would read more, such as pages of its own in `templates`.
+foreign_names=$(find "$new" -mindepth 1 -maxdepth 1 ! \( -type f \( -name db.sqlite3 -o -name db.sqlite3-wal -o -name db.sqlite3-shm -o -name 'rsa_key*' -o -name config.json \) \) \
+    ! \( -type d \( -name attachments -o -name sends \) \) -printf x -exec rm -rf {} +)
+[ -z "$foreign_names" ] || echo "${#foreign_names} names in its data are left out, because no backup of Strongbox has them."
+
+# Each line of a lock file as Nix writes it for flake.nix. Whatever names another source of programs
+# is a line of another form.
+lock_line='^ *([{}]|\},|"[a-z0-9_-]+": \{|"nixpkgs-[a-z]+": "nixpkgs-[a-z0-9_-]+",?|"root": "root",|"version": 7'
+lock_line+='|"owner": "NixOS",?|"repo": "nixpkgs",?|"type": "github",?|"ref": "[A-Za-z0-9._/-]+",?'
+lock_line+='|"rev": "[0-9a-f]{40}",?|"narHash": "sha256-[A-Za-z0-9+/=]+",?|"lastModified": [0-9]+,?)$'
+# <file in $work> <lane> Prints the time of the lane's packages and what is locked.
+pinned() {
+    (cd "$work" && "$sqlite" -batch -init /dev/null :memory: "
+        WITH lock AS (SELECT CAST(readfile('$1') AS TEXT) AS text),
+        node AS (SELECT text, '\$.nodes.\"' || json_extract(text, '\$.nodes.root.inputs.\"nixpkgs-$2\"') || '\".locked' AS path FROM lock)
+        SELECT json_extract(text, path || '.lastModified') || ' ' || json_extract(text, path) FROM node" 2>/dev/null)
+}
+version_line='^[0-9A-Za-z.+_-]+ [0-9A-Za-z.+_-]*$'
+# <pattern> <file> Whether each line is of that form.
+only_lines() {
+    [ -f "$2" ] || return
+    grep -qavE "$1" "$2"
+    [ $? -eq 1 ]
+}
+made_up='No backup of Strongbox does that. Nothing was changed. Take the file from another place'
+for lane in shared strongbox vaultwarden; do
+    lock=$opened/locks/$lane.lock
+    versions=$opened/versions/$lane
+    # backup.ps1 always knows the set of Vaultwarden, because it takes sqlite3 from it.
+    [ "$lane" = vaultwarden ] || [ -e "$lock" ] || [ -e "$versions" ] || continue
+    only_lines "$version_line" "$versions" && { [ "$lane" != vaultwarden ] || grep -q '^vaultwarden .' "$versions"; } ||
+        fail "$file does not name the versions of its programs as a backup does. $made_up"
+    only_lines "$lock_line" "$lock" && [[ $(pinned "opened/locks/$lane.lock" "$lane") =~ ^[0-9]+\ .*\"NixOS\" ]] ||
+        fail "$file names programs from another place than nixpkgs. $made_up"
+done
+wrote=$(sed -n 's/^vaultwarden //p' "$opened/versions/vaultwarden" | head -n 1)
+
+rm -f "$new/db.sqlite3-wal" "$new/db.sqlite3-shm"
+ask() { "$sqlite" -batch -init /dev/null "$new/db.sqlite3" "$1" 2>"$work/errors"; }
+found=$(ask 'PRAGMA integrity_check') && [ "$found" = ok ] ||
+    fail "the database in $file is damaged. Nothing was changed. Take an older backup"
+counts=$(ask "SELECT (SELECT count(*) FROM users) || ' ' || (SELECT count(*) FROM ciphers) || ' ' || (SELECT count(*) FROM attachments)") &&
+    [[ $counts =~ ^[0-9]+\ [0-9]+\ [0-9]+$ ]] || fail "$foreign"
+read -r accounts logins attachments <<<"$counts"
+lacking=0
+while IFS= read -r name; do
+    [ -z "$name" ] || [ -f "$new/attachments/$name" ] || lacking=$((lacking + 1))
+done < <(ask "SELECT cipher_uuid || '/' || id FROM attachments")
+changed=$(ask 'SELECT max(updated_at) FROM ciphers')
+mapfile -t mails < <(ask 'SELECT email FROM users')
+rm -f "$new/db.sqlite3-wal" "$new/db.sqlite3-shm"
+echo "The backup is whole: $accounts accounts, $logins logins and notes, $attachments attachments."
+[ "$lacking" -eq 0 ] || echo "The files of $lacking attachments were missing on the old machine already."
+
+# What config.env says. As `start` reads it.
+domain_in() {
+    local value
+    value=$(sed -n "s/^$1DOMAIN=//p" "$2" 2>/dev/null | tail -n 1)
+    value=${value%"${value##*[![:space:]]}"}
+    if [[ $value =~ ^\"(.*)\"$ || $value =~ ^\'(.*)\'$ ]]; then value=${BASH_REMATCH[1]}; fi
+    [[ ! $value =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/?$ ]] || echo "${value%/}"
+}
+# Prints the address of the vault. After a restore it stands in a comment.
+address_in() {
+    local value
+    value=$(domain_in '' "$1")
+    [[ ! $value =~ ^https://localhost(:|$) ]] || value=$(domain_in '# ' "$1")
+    echo "$value"
+}
+address=$(address_in "$opened/config.env")
+
+# The programs that install.sh builds here: never older ones than those that wrote the data.
+
+# <versions> <versions> Prints the programs that are older in the second.
+older_programs() {
+    local name version other
+    while read -r name version; do
+        other=$(awk -v name="$name" '$1 == name { print $2 }' <<<"$2")
+        [ -n "$other" ] || continue
+        [ "$(printf '%s\n' "$version" "$other" | tr - '~' | sort -V | tail -n 1)" = "$(tr - '~' <<<"$other")" ] ||
+            printf '%s %s instead of %s\n' "$name" "$other" "$version"
+    done <<<"$1"
+}
+# <lane> <what is older>
+cannot_agree() {
+    if [ "$1" = vaultwarden ]; then
+        fail "this machine would run older programs on the data than the backup needs, or refuse the backup's:
+$2
+Nothing was changed. To get the programs of the backup, move those of this machine aside and run this again:
+    mv '$lanes/vaultwarden' '$lanes/vaultwarden.aside-$stamp'"
+    fi
+    echo "The programs of $1 stay as this machine has them, although some differ from the backup's: ${2//$'\n'/, }"
+}
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+wait_for() {
+    flock -n "$1" || { echo "Waiting until $2 ends."; flock "$1"; }
+}
+installing=''
+hold_lanes() {
+    [ -n "$installing" ] || { exec {installing}<"$lanes" && wait_for "$installing" install.sh; }
+}
+place=() own=()
+# Only the data in the folder of Vaultwarden meets the programs of this machine.
+if [ "$target" = "$service" ]; then
+    own=(shared strongbox vaultwarden)
+    [ ! -d "$lanes" ] || hold_lanes || fail "$lanes cannot be read"
+fi
+for lane in ${own[@]+"${own[@]}"}; do
+    [ -e "$opened/locks/$lane.lock" ] || continue
+    theirs_built=$(<"$opened/versions/$lane")
+    present=$lanes/$lane/flake.lock
+    # Without a lock of its own, an installed lane was built from the one of the checkout.
+    [ -e "$present" ] || [ ! -e "$lanes/$lane/current" ] || present=$lapis/flake.lock
+    if [ ! -e "$present" ]; then
+        place+=("$lane")
+        continue
+    fi
+    cat "$present" >"$work/present.lock" && cp "$opened/locks/$lane.lock" "$work/backup.lock" || fail "$present cannot be read"
+    ours=$(pinned present.lock "$lane")
+    theirs=$(pinned backup.lock "$lane")
+    [ -z "$ours" ] || [ "$ours" != "$theirs" ] || continue
+    if [[ $ours =~ ^[0-9]+\  && $theirs =~ ^[0-9]+\  && ${ours%% *} -gt ${theirs%% *} ]]; then
+        # A later date does not make every program newer, so the versions decide.
+        rm -rf "$work/flake"
+        mkdir "$work/flake" && cp "$lapis/flake.nix" "$work/flake/flake.nix" && cp "$work/present.lock" "$work/flake/flake.lock" || fail "$work cannot be written"
+        if builds=$(flakes eval --raw --no-update-lock-file "path:$work/flake#$lane.versions" 2>/dev/null) && [ -n "$builds" ]; then
+            older=$(older_programs "$theirs_built" "$builds")
+            [ -z "$older" ] || cannot_agree "$lane" "$older"
+        elif [ "$lane" != vaultwarden ]; then
+            echo "The programs of $lane here have a later date than the backup's and stay. Nix does not say their versions."
+        elif command -v nix >/dev/null; then
+            fail 'Nix does not say which programs this machine would run on the data, so nothing was changed. It may need the network. Run this again'
+        else
+            fail 'only Nix can say which programs this machine would run on the data, so nothing was changed. Install Nix first, as https://nixos.org/download says, and run this again in a new terminal'
+        fi
+        continue
+    fi
+    # install.sh refuses to go back from what is installed.
+    installed=$(cat "$lanes/$lane/current/share/strongbox-lapis/versions" 2>/dev/null)
+    older=$(older_programs "$installed" "$theirs_built")
+    if [ -n "$older" ]; then
+        cannot_agree "$lane" "$older"
+        continue
+    fi
+    place+=("$lane")
+done
+
+# The question.
+
+# Prints enough of a mail address to know it again.
+masked() {
+    local mail=${1//[^A-Za-z0-9.@_+-]/?} host='' name
+    name=${mail%%@*}
+    [ "$name" = "$mail" ] || host=${mail##*@}
+    [ ${#name} -gt 3 ] || name=${name:0:1}
+    printf '%s***' "${name:0:2}"
+    [[ $host != *.* ]] || host="${host:0:1}***.${host##*.}"
+    [ -z "$host" ] || printf '@%s' "${host:0:16}"
+}
+if [[ $changed =~ ^([0-9]{4}-[0-9]{2}-[0-9]{2})[T\ ]([0-9]{2}:[0-9]{2}) ]]; then
+    changed="${BASH_REMATCH[1]} ${BASH_REMATCH[2]} UTC"
+    ! seconds=$(date -d "$changed" +%s 2>/dev/null) || [ "$seconds" -gt "$EPOCHSECONDS" ] ||
+        changed+=" ($(((EPOCHSECONDS - seconds) / 86400)) days ago)"
+else
+    changed='not known'
+fi
+echo
+for mail in "${mails[@]:0:5}"; do echo "    account:              $(masked "$mail")"; done
+[ "${#mails[@]}" -le 5 ] || echo "    more accounts:        $((${#mails[@]} - 5))"
+echo "    logins and notes:     $logins
+    attachments:          $attachments
+    newest change:        $changed
+    address of the vault: ${address:-the backup names no address}
+    written with:         Vaultwarden $wrote
+"
+echo 'The key shows only that this file was made for it, not who made it. A wrong account, too few logins,
+an old time or a wrong address mean: stop, and take the file from another place.'
+# What was typed before this was on the screen is no answer. It is taken before the question appears,
+# so that a quick answer to that is not lost.
+terminal=$(stty -g)
+show_typing
+answer=''
+IFS= read -r -p 'Is this your vault? Type yes to go on, or press Enter to stop: ' answer || echo
+[[ ${answer,,} == y || ${answer,,} == yes ]] || fail 'stopped, because the answer was not yes. Nothing was changed'
+
+# Put into place. The lock files go first, so that the data never waits for older programs.
+
+sync -f "$new/db.sqlite3" || fail 'the files cannot be saved on the disk. Nothing was changed'
+if [ "$target" = "$service" ]; then
+    mkdir -p "$lanes" && hold_lanes || fail "$lanes cannot be written"
+fi
+for lane in ${place[@]+"${place[@]}"}; do
+    lock=$lanes/$lane/flake.lock
+    mkdir -p "$lanes/$lane" && { [ ! -e "$lock" ] || cp "$lock" "$lock.before-restore-$stamp"; } &&
+        cp "$opened/locks/$lane.lock" "$lock.new" && mv -fT "$lock.new" "$lock" ||
+        fail "$lock cannot be written. No login was restored. Run this again"
+done
+comment='# The address of the vault, for the line above once that name leads to this machine:'
+# Vaultwarden builds the address of each attachment from DOMAIN, and the old name does not lead here.
+if [ "$target" != "$service" ]; then
+    :
+elif [ -e "$config" ]; then
+    [ "$(address_in "$config")" = "$address" ] || echo "$config stays as it is. The backup names another address."
+else
+    mkdir -p "${config%/*}" && {
+        echo "DOMAIN=$local_address"
+        [ -z "$address" ] || printf '%s\n# DOMAIN=%s\n' "$comment" "$address"
+        # Lines of other characters are no settings.
+        grep -axE '[ -~]*' "$opened/config.env" 2>/dev/null | grep -vxF "$comment" | grep -vE '^(# )?DOMAIN='
+        true
+    } >"$config.new" && mv -fT "$config.new" "$config" ||
+        fail "$config cannot be written. No login was restored. Run this again"
+fi
+
+aside=''
+if [ "$target" = "$service" ]; then
+    # A backup of this machine must not take half of the old data and half of the new.
+    if [ -d "$lanes/vaultwarden" ]; then
+        exec {backing_up}>>"$lanes/vaultwarden/backup.lock" && wait_for "$backing_up" 'the backup of this machine' ||
+            fail "$lanes/vaultwarden cannot be written. No login was restored"
+    fi
+    stopped_or_fail
+fi
+set_aside=''
+# Undoes the moves after one that failed. What cannot go back is named.
+undo() {
+    if [ -n "$aside" ] && ! mv -T "$aside" "$target"; then
+        echo "restore: The data that was there is now in $aside. Move it back to $target before you start Vaultwarden" >&2
+        [ -z "$set_aside" ] || echo "restore: Its programs are now in $set_aside. Move them back to $current" >&2
+    elif [ -n "$set_aside" ] && ! mv -T "$set_aside" "$current"; then
+        echo "restore: The programs of Vaultwarden are now in $set_aside. Move them back to $current" >&2
+    fi
+}
+trap '' HUP INT TERM
+if [ "$target" = "$service" ] && [ -e "$current" ]; then
+    installed=$(cat "$current/share/strongbox-lapis/versions" 2>/dev/null)
+    if [ -z "$installed" ] || [ -n "$(older_programs "$(<"$opened/versions/vaultwarden")" "$installed")" ]; then
+        # The unit is enabled, so an older set would start on the new data at the next chance.
+        set_aside=$current.before-restore-$stamp
+        echo "The installed programs of Vaultwarden are older than those of the backup, or do not say their versions.
+They go to $set_aside, where a clean-up of Nix may remove them.
+Vaultwarden does not start before install.sh has built new ones."
+        mv -T "$current" "$set_aside" || fail "$current cannot be moved aside. No login was restored"
+    fi
+fi
+if ! is_empty; then
+    # Without the word, the data came while the key was typed.
+    if [ -z "$replace" ] || [ -e "$target.before-restore-$stamp" ]; then
+        undo
+        fail "$target is not empty. No login was restored"
+    fi
+    aside=$target.before-restore-$stamp
+    echo "The data that is there goes to $aside"
+    if ! mv -T "$target" "$aside"; then
+        aside=''
+        undo
+        fail "$target cannot be moved aside. No login was restored"
+    fi
+elif [ -e "$target" ] && ! rmdir "$target"; then
+    undo
+    fail "$target cannot be replaced. No login was restored"
+fi
+if ! mv -T "$new" "$target"; then
+    undo
+    fail "$target cannot be written. No login was restored"
+fi
+if [ "$target" = "$service" ]; then
+    # What a cut-off update left to be done belongs to the data that was here.
+    for run in "$service.updates/"*/state; do
+        [ ! -e "$run" ] || sed -i 's/^open /undone /' "$run"
+    done
+    rm -f "$lanes/vaultwarden/update-mark"
+    # The copy that `logins` keeps can be newer than this data, and bw would not notice. The lock file
+    # stays, because a call may wait for it.
+    session=${XDG_RUNTIME_DIR:-/run/user/$UID}/strongbox-logins
+    if [ -d "$session" ] && ! { exec {kept}>"$session/lock" && flock -w 60 "$kept" &&
+        find "$session" -mindepth 1 -maxdepth 1 ! -name lock -exec rm -rf {} +; }; then
+        echo "The logins that were read before may still be given. Remove their copy: rm -r '$session'"
+    fi
+fi
+made=()
+sync -f "$target" || echo 'The disk did not confirm that everything is saved. Do not switch this machine off yet.'
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+echo "The logins are in $target"
+[ -z "$aside" ] || echo "The data that was there is kept in $aside"
+
+# What to do next.
+
+echo
+if [ "$target" != "$service" ]; then
+    echo "This is only a copy to look at of the data of Vaultwarden $wrote. Nothing else on this machine was changed. To run Vaultwarden with it on this machine, restore into its own folder:
+    bash '$here/restore' '$file' '$service'"
+    exit
+fi
+echo 'Now install the programs and start Vaultwarden. Run these, one after the other:'
+command -v nix >/dev/null || echo '    (first install Nix as https://nixos.org/download says, and open a new terminal)'
+domain=$(domain_in '' "$config")
+[ -n "$domain" ] || echo "    (first write the line DOMAIN=$local_address into $config)"
+[ ! -e "$target/config.json" ] || echo "    mv '$target/config.json' '$target.config.json'
+    (its settings would win over those of this repo, so Vaultwarden does not start with it)"
+echo "    bash '$lapis/install.sh' shared"
+echo "    bash '$lapis/install.sh' vaultwarden"
+if [[ $(systemd-creds --help 2>/dev/null) != *--user* ]]; then
+    echo "    bash '$here/start' --allow-plain-file
+    (this machine cannot seal keys. End that last command with Ctrl-C after ten seconds. The service then starts within a minute)"
+fi
+echo "Then open $local_address in a browser on this machine. The browser warns about the certificate, because
+this machine made it itself. Sign in with the mail address, the master password and a code of the authenticator.
+Passkeys and security keys do not work at this address. Where the page asks for one, choose another method. Without
+the authenticator, the recovery code of the account works too, and turns all its second steps off."
+address=$(address_in "$config")
+if [ -n "$domain" ] && [ "$domain" != "$local_address" ]; then
+    echo "Attachments open only at $domain, because $config names that address."
+elif [ -n "$domain" ] && [ -n "$address" ]; then
+    echo "
+Vaultwarden now works at that address alone. When $address is to lead to this machine, run these, and then sign in
+there. Passkeys and security keys work there again:
+    sed -i 's|^DOMAIN=.*|DOMAIN=$address|' '$config'
+    systemctl --user restart vaultwarden.service"
+fi

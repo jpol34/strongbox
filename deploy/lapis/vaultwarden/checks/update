@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Says how the last run of update-lane for Vaultwarden ended, and whether runs still come. The timer
+# starts one every night. As long as a folder with rows that were removed or changed since its run is
+# there, that comes first, because write-health cuts a long text at its end.
+set -uo pipefail
+export LC_ALL=C
+
+most_silent=3  # days without a run
+most_behind=14 # days without a run that found or took the newest programs
+root=$HOME/.local/state/strongbox-lapis
+state=$root/vaultwarden
+timer=$HOME/.config/systemd/user/update-vaultwarden.timer
+see='see journalctl --user -u update-vaultwarden'
+updates=$HOME/.local/share/strongbox-lapis/vaultwarden.updates
+
+is_there() { [ -e "$1" ] || [ -L "$1" ]; }
+is_there "$state/current" || is_there "$HOME/.config/systemd/user/vaultwarden.service" ||
+    { echo 'note Vaultwarden is not installed on this device'; exit; }
+
+# <time> Prints the whole days since then. Fails for a time to come, because the clock was or is wrong.
+days_since() { [ "$1" -le $((EPOCHSECONDS + 3600)) ] && echo $(((EPOCHSECONDS - $1) / 86400)); }
+wrong_time() { say bad 'the last update has a time in the future, so the clock was or is wrong'; exit; }
+
+lost='' more=0
+for folder in "$updates"/*/; do
+    { read -r _ goes tables <"$folder/state"; } 2>/dev/null || continue
+    [[ -n $tables && $goes =~ ^[0-9]{1,12}$ ]] || continue
+    # The names come in the order of their age, and the oldest goes first.
+    [ -z "$lost" ] || { more=$((more + 1)); continue; }
+    folder=${folder%/}
+    [[ $tables =~ ^[A-Za-z0-9_,-]+$ ]] || tables=unknown
+    lost="Until $(date -d "@$goes" +%F), ~/${folder#"$HOME/"} holds what was removed or changed since the update: $tables"
+done
+[ "$more" -eq 0 ] || lost+=" (and $more more there)"
+# <level> <text>
+say() {
+    if [ -z "$lost" ]; then
+        echo "$1 $2"
+    else
+        [ "$1" = bad ] && echo "bad $lost; $2" || echo "note $lost; $2"
+    fi
+}
+
+[ -e "$timer" ] || { say bad 'update-vaultwarden.timer is not linked; run install.sh vaultwarden'; exit; }
+linked=$(stat -c %Y "$timer") || { say bad 'the time of update-vaultwarden.timer cannot be read'; exit; }
+if [ ! -e "$state/update" ]; then
+    days=$(days_since "$linked") || wrong_time
+    if [ "$days" -lt "$most_silent" ]; then
+        say note 'Vaultwarden was not updated yet; the first run comes at night'
+    else
+        say bad "no update of Vaultwarden ran for $days days; see systemctl --user status update-vaultwarden.timer"
+    fi
+    exit
+fi
+{ read -r level ended good && IFS= read -r text; } <"$state/update" 2>/dev/null &&
+    [[ $level =~ ^(ok|note|bad)$ && $ended =~ ^[0-9]{1,12}$ && $good =~ ^[0-9]{1,12}$ && $text == [a-zA-Z]* ]] ||
+    { say bad 'the result of the last update is damaged'; exit; }
+[ "$good" -gt 0 ] || good=$linked
+silent=$(days_since "$ended") && behind=$(days_since "$good") || wrong_time
+
+# update-lane holds this lock while it runs, and has two hours at most.
+at_work() {
+    [ $((EPOCHSECONDS - ended)) -lt 7200 ] && exec {root_lock}<"$root" && ! flock -n "$root_lock"
+}
+if [ "$silent" -ge "$most_silent" ]; then
+    say bad "no update of Vaultwarden ran for $silent days; see systemctl --user status update-vaultwarden.timer"
+elif [ "$text" = 'the last run broke off' ] && at_work; then
+    say note 'an update of Vaultwarden is being looked for'
+elif [ "$level" = bad ]; then
+    say bad "$text; $see"
+elif [ "$behind" -ge "$most_behind" ]; then
+    say bad "no newer programs for $behind days: $text"
+else
+    say "$level" "$text"
+fi

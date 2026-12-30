@@ -2,25 +2,1132 @@ name: Test
 
 on:
   push:
-    branches: [main]
+    branches: [main, lapis-server]
   pull_request:
 
 jobs:
   pester:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: pwsh
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Pester and SecretManagement/SecretStore
-        shell: pwsh
+      - name: Keep the local folder out of the home folder
         run: |
-          Install-Module -Name Pester -MinimumVersion 5.0.0 -Force -SkipPublisherCheck -Scope CurrentUser
-          Install-Module -Name Microsoft.PowerShell.SecretManagement -Force -Scope CurrentUser
-          Install-Module -Name Microsoft.PowerShell.SecretStore -Force -Scope CurrentUser
+          "STRONGBOX_HOME=$(Join-Path $env:RUNNER_TEMP 'strongbox-home')" >> $env:GITHUB_ENV
+
+      - name: Install PowerShell modules
+        run: |
+          $modules = [ordered]@{
+            'Pester' = '6.2.0'
+            'Microsoft.PowerShell.SecretManagement' = '1.1.2'
+            'Microsoft.PowerShell.SecretStore' = '1.0.6'
+            'Pode' = '2.14.1'
+          }
+          foreach ($name in $modules.Keys) {
+            Install-Module -Name $name -RequiredVersion $modules[$name] -Force -SkipPublisherCheck -Scope CurrentUser
+          }
+
+      - name: Install age and rclone
+        run: |
+          $ageVersion = '1.4.0'
+          $rcloneVersion = '1.76.1'
+          $system = $IsWindows ? 'windows' : 'linux'
+          $ageFile = "age-v$ageVersion-$system-amd64." + ($IsWindows ? 'zip' : 'tar.gz')
+          $rcloneFolder = "rclone-v$rcloneVersion-$system-amd64"
+          $downloads = @(
+            @{
+              Url = "https://github.com/FiloSottile/age/releases/download/v$ageVersion/$ageFile"
+              Sha256 = @{
+                windows = '127128b0b996b289f83515cf623665c720260cbfbb3546fbf5954e5f50b7b45f'
+                linux = '63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd'
+              }[$system]
+              Folder = 'age'
+            }
+            @{
+              Url = "https://github.com/rclone/rclone/releases/download/v$rcloneVersion/$rcloneFolder.zip"
+              Sha256 = @{
+                windows = 'dd427474e0cdb8bf1461c742340c893f153ec7bede92e5c1c80659248ec1dfa8'
+                linux = '76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31'
+              }[$system]
+              Folder = $rcloneFolder
+            }
+          )
+          $tools = Join-Path $env:RUNNER_TEMP 'tools'
+          New-Item -ItemType Directory -Path $tools -Force | Out-Null
+          foreach ($download in $downloads) {
+            $file = Join-Path $env:RUNNER_TEMP (Split-Path $download.Url -Leaf)
+            Invoke-WebRequest -Uri $download.Url -OutFile $file
+            $actual = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+            if ($actual -ne $download.Sha256) { throw "$file has checksum $actual, expected $($download.Sha256)." }
+            if ($file -like '*.zip') { Expand-Archive -LiteralPath $file -DestinationPath $tools -Force }
+            else { tar -xzf $file -C $tools }
+            Join-Path $tools $download.Folder >> $env:GITHUB_PATH
+          }
+          if ($IsLinux) { chmod +x (Join-Path $tools $rcloneFolder 'rclone') }
+
+      - name: Install SQLite's library
+        if: runner.os == 'Linux'
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-0
+
+      - name: Start every tool once
+        run: |
+          foreach ($tool in 'age', 'age-keygen') {
+            & $tool --version
+            if ($LASTEXITCODE -ne 0) { throw "$tool does not start." }
+          }
+          rclone version
+          if ($LASTEXITCODE -ne 0) { throw 'rclone does not start.' }
+
+          Import-Module Pode -RequiredVersion 2.14.1
+          $env:PODE_ANSWER = Join-Path $env:RUNNER_TEMP 'pode-answer.txt'
+          Start-PodeServer -ScriptBlock {
+            Add-PodeEndpoint -Address 127.0.0.1 -Port 18080 -Protocol Http
+            Add-PodeRoute -Method Get -Path '/' -ScriptBlock { Write-PodeTextResponse -Value 'started' }
+            Add-PodeTimer -Name 'ask-then-stop' -Interval 1 -Limit 1 -ScriptBlock {
+              try { Invoke-RestMethod -Uri 'http://127.0.0.1:18080/' | Set-Content -LiteralPath $env:PODE_ANSWER }
+              finally { Close-PodeServer }
+            }
+          }
+          if ((Get-Content -LiteralPath $env:PODE_ANSWER) -ne 'started') { throw 'Pode does not answer.' }
+
+          if ($IsLinux) {
+            [System.Runtime.InteropServices.NativeLibrary]::Load('libsqlite3.so.0') | Out-Null
+            'libsqlite3.so.0 loads'
+          }
 
       - name: Run Pester tests
-        shell: pwsh
         run: |
-          Import-Module Pester -MinimumVersion 5.0.0
-          $result = Invoke-Pester -Path Tests/Strongbox.Tests.ps1 -PassThru
-          if ($result.FailedCount -gt 0) { exit 1 }
+          Import-Module Pester -RequiredVersion 6.2.0
+          $result = Invoke-Pester -Path Tests/*.Tests.ps1 -PassThru
+          if ($result.Result -ne 'Passed') { exit 1 }
+
+      - name: Let programs make namespaces, as Debian does
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        shell: bash
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Run shell tests
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        shell: bash
+        run: bash Tests/deploy/run-all.sh
+
+      - name: Check that no test wrote to the real folder
+        if: ${{ !cancelled() }}
+        run: |
+          $real = Join-Path $HOME '.strongbox'
+          if (Test-Path -LiteralPath $real) {
+            Get-ChildItem -LiteralPath $real -Recurse -Force | ForEach-Object FullName
+            throw "A test wrote to $real. Tests set STRONGBOX_HOME."
+          }
+
+  nix:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      FLAKE: path:${{ github.workspace }}/deploy/lapis
+      # The revision that every program was first proven with on the device.
+      FIRST_PIN: github:NixOS/nixpkgs/08188e72276848880a783b2a36619fe3766f3173
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+        with:
+          install_url: https://releases.nixos.org/nix/nix-2.34.8/install
+          install_sha256: 96c10e102c88809dd9ec0bee89200c4a51eae4c9f6d8698c26b16788d131e078
+
+      - name: Lock the inputs
+        run: |
+          lock=deploy/lapis/flake.lock
+          pins=()
+          if [ -f "$lock" ]; then
+            cp "$lock" "$RUNNER_TEMP/committed.lock"
+          else
+            for lane in shared strongbox vaultwarden; do
+              pins+=(--override-input "nixpkgs-$lane" "$FIRST_PIN")
+            done
+          fi
+          nix flake lock "${pins[@]}" "$FLAKE"
+          echo '----- BEGIN flake.lock -----'
+          cat "$lock"
+          echo '----- END flake.lock -----'
+
+      - name: Evaluate the sets for the device
+        run: |
+          for lane in shared strongbox vaultwarden; do
+            nix eval --raw --no-update-lock-file "$FLAKE#packages.aarch64-linux.$lane.outPath"
+            echo
+            nix eval --raw --no-update-lock-file "$FLAKE#packages.aarch64-linux.$lane.versions"
+          done
+
+      - name: Install every set twice into an empty home folder
+        run: |
+          export HOME="$RUNNER_TEMP/home"
+          mkdir -p "$HOME/.config/strongbox-lapis"
+          echo 'DOMAIN=https://vault.example' >"$HOME/.config/strongbox-lapis/config.env"
+          echo "SETS=$HOME/.local/state/strongbox-lapis" >>"$GITHUB_ENV"
+          # The user manager does not know this home folder, so the units stay out.
+          cp -r deploy/lapis "$RUNNER_TEMP/programs"
+          rm -rf "$RUNNER_TEMP/programs"/*/units
+          for lane in shared strongbox vaultwarden; do
+            bash "$RUNNER_TEMP/programs/install.sh" --dry-run "$lane"
+            bash "$RUNNER_TEMP/programs/install.sh" "$lane"
+            bash "$RUNNER_TEMP/programs/install.sh" "$lane" | tee "$RUNNER_TEMP/second"
+            grep -qxF "$lane: nothing to change" "$RUNNER_TEMP/second"
+          done
+
+      - name: Start every program once
+        run: |
+          start() { echo "\$ $*"; "$SETS/$@"; }
+          start shared/current/bin/pwsh --version
+          start shared/current/bin/age --version
+          start shared/current/bin/age-keygen --version
+          start shared/current/bin/rclone --version
+          start shared/current/bin/ssh -V
+          start shared/current/bin/cloudflared --version
+          start shared/current/bin/pasta --version
+          start strongbox/current/bin/pwsh --version
+          start strongbox/current/bin/sqlite3 --version
+          start vaultwarden/current/bin/vaultwarden --version
+          start vaultwarden/current/bin/bw --version
+          start vaultwarden/current/bin/sqlite3 --version
+          start vaultwarden/current/bin/age --version
+          start vaultwarden/current/bin/openssl --version
+          test -f "$SETS/vaultwarden/current/share/vaultwarden/vault/index.html"
+
+      - name: Start programs of the system from PowerShell
+        run: |
+          cat >"$RUNNER_TEMP/children.ps1" <<'PS'
+          $ErrorActionPreference = 'Stop'
+          function Test-Child {
+            foreach ($program in '/usr/bin/systemctl', '/usr/bin/curl', '/usr/bin/openssl') {
+              $argument = $program -like '*openssl' ? 'version' : '--version'
+              $output = & $program $argument 2>&1
+              if ($LASTEXITCODE -ne 0) { throw "$program stops: $output" }
+              "$program starts: $(@($output)[0])"
+            }
+          }
+          if ("$env:LD_LIBRARY_PATH" -ne "$env:EXPECTED") { throw "LD_LIBRARY_PATH is '$env:LD_LIBRARY_PATH'." }
+          Test-Child
+          Start-Job -ScriptBlock ${function:Test-Child} | Receive-Job -Wait -AutoRemoveJob
+          # These load Nix's ICU and OpenSSL.
+          if ([cultureinfo]::GetCultureInfo('de-DE').NumberFormat.NumberDecimalSeparator -ne ',') { throw 'ICU is not loaded.' }
+          "https answers $((Invoke-WebRequest -Uri 'https://github.com').StatusCode)"
+          PS
+          unset LD_LIBRARY_PATH
+          EXPECTED='' "$SETS/shared/current/bin/pwsh" -NoProfile -File "$RUNNER_TEMP/children.ps1"
+          sqlite=$SETS/strongbox/current/lib
+          EXPECTED=$sqlite LD_LIBRARY_PATH=$sqlite "$SETS/strongbox/current/bin/pwsh" -NoProfile -File "$RUNNER_TEMP/children.ps1"
+
+          echo 'For comparison, PowerShell as nixpkgs wraps it:'
+          stock=$(nix build --no-link --print-out-paths "$FIRST_PIN#powershell")
+          "$stock/bin/pwsh" -NoProfile -Command '"LD_LIBRARY_PATH=$env:LD_LIBRARY_PATH"; & /usr/bin/openssl version; "exit code $LASTEXITCODE"' || true
+
+      - name: Open a database with the SQLite of the set
+        run: |
+          cat >"$RUNNER_TEMP/sqlite.ps1" <<'PS'
+          $ErrorActionPreference = 'Stop'
+          . ./server/Private/Storage/New-SQLiteConnection.ps1
+          . ./server/Private/Storage/Invoke-SqliteQuery.ps1
+          $file = Join-Path $env:RUNNER_TEMP 'made-up.db'
+          Invoke-SqliteQuery -DataSource $file -Query 'CREATE TABLE t (a TEXT)'
+          Invoke-SqliteQuery -DataSource $file -Query 'INSERT INTO t VALUES (@a)' -SqlParameters @{ a = 'made-up' }
+          $row = Invoke-SqliteQuery -DataSource $file -Query 'SELECT a FROM t'
+          if ($row.a -ne 'made-up') { throw 'The row does not come back.' }
+          $library = Select-String -LiteralPath "/proc/$PID/maps" -Pattern '/\S*libsqlite3\S*' | ForEach-Object { $_.Matches[0].Value } | Select-Object -Unique
+          if ($library -notlike '/nix/store/*') { throw "SQLite comes from '$library'." }
+          "SQLite comes from $library"
+          PS
+          LD_LIBRARY_PATH=$SETS/strongbox/current/lib "$SETS/strongbox/current/bin/pwsh" -NoProfile -File "$RUNNER_TEMP/sqlite.ps1"
+
+      - name: Install made-up units with the real systemd
+        run: |
+          fail() { echo "NOT OK: $1"; exit 1; }
+          install() { echo "\$ install.sh $*"; bash "$copy/install.sh" "$@" 2>&1 | tee "$RUNNER_TEMP/out"; }
+          says() { grep -qF -- "$1" "$RUNNER_TEMP/out" || fail "it does not say: $1"; }
+          settled() { [ "$(cat "$RUNNER_TEMP/out")" = "$1: nothing to change" ] || fail "$1 is not settled"; }
+          main_pid() { systemctl --user show -p MainPID --value made-up.service; }
+
+          sudo loginctl enable-linger "$USER"
+          XDG_RUNTIME_DIR=/run/user/$(id -u)
+          export XDG_RUNTIME_DIR
+          for _ in $(seq 30); do
+            systemctl --user show-environment >/dev/null 2>&1 && break
+            sleep 1
+          done
+          systemctl --user show-environment >/dev/null
+
+          # The user manager knows only the real home folder. The units live in a copy alone.
+          copy=$RUNNER_TEMP/copy/deploy/lapis
+          mkdir -p "$RUNNER_TEMP/copy/deploy" "$HOME/.config/strongbox-lapis"
+          cp -r deploy/lapis "$copy"
+          rm -rf "$copy"/*/units
+          printf '%s=https://name.example\n' DOMAIN SYNC_DOMAIN >"$HOME/.config/strongbox-lapis/config.env"
+          units=$copy/tunnel/units
+          mkdir -p "$units"
+          service=$'[Service]\nExecStart=/usr/bin/sleep infinity\n[Install]\nWantedBy=default.target'
+          echo "$service" >"$units/made-up.service"
+          echo "$service" >"$units/made-up-copy@.service"
+          printf '[Service]\nType=oneshot\nExecStart=/usr/bin/true\n' >"$units/made-up-tick.service"
+          printf '[Timer]\nOnCalendar=daily\n[Install]\nWantedBy=timers.target\n' >"$units/made-up-tick.timer"
+
+          install shared
+          install --dry-run tunnel
+          says 'would enable and start made-up.service'
+          [ ! -e "$HOME/.config/systemd/user/made-up.service" ] || fail 'a dry run links'
+          install tunnel
+          for unit in made-up.service made-up-tick.timer; do
+            systemctl --user is-enabled "$unit"
+            systemctl --user is-active "$unit"
+          done
+          systemctl --user start made-up-tick.service made-up-copy@one.service
+          install tunnel
+          settled tunnel
+
+          pid=$(main_pid)
+          for unit in made-up.service made-up-copy@.service; do
+            sed -i 's/infinity/1000000/' "$units/$unit"
+          done
+          install tunnel
+          says 'let systemd read the units again'
+          for run in first second; do
+            says 'restart due: made-up.service '
+            says 'restart due: made-up-copy@one.service '
+            [ "$(main_pid)" = "$pid" ] || fail 'the service was restarted'
+            [ "$run" = second ] || install tunnel
+          done
+          ! grep -F 'nothing to change' "$RUNNER_TEMP/out" || fail 'a restart is due'
+          systemctl --user restart made-up.service made-up-copy@one.service
+          install tunnel
+          settled tunnel
+
+          # As after a new set of shared, which the tunnel takes its program from.
+          touch -h "$HOME/.local/state/strongbox-lapis/shared/current"
+          install shared
+          says 'restart due: made-up.service '
+          systemctl --user restart made-up.service made-up-copy@one.service
+          install shared
+          settled shared
+
+          # Another checkout of the repo takes over the links.
+          mv "$RUNNER_TEMP/copy" "$RUNNER_TEMP/moved"
+          copy=$RUNNER_TEMP/moved/deploy/lapis
+          units=$copy/tunnel/units
+          install tunnel
+          says 'enable and start made-up.service'
+          says 'restart due: made-up.service '
+          systemctl --user restart made-up.service made-up-copy@one.service
+          install tunnel
+          settled tunnel
+
+          foreign=$HOME/.local/share/systemd/user
+          mkdir -p "$foreign"
+          for name in made-up-foreign.service made-up-foreign@.service; do
+            echo "$service" >"$foreign/$name"
+            systemctl --user daemon-reload
+            echo "$service" >"$units/$name"
+            if install tunnel; then fail "$name of somebody else is accepted"; fi
+            says "this device has another $name"
+            [ ! -e "$HOME/.config/systemd/user/$name" ] || fail "$name is linked"
+            rm "$units/$name"
+          done
+
+      - name: Write the health file with the real systemd
+        run: |
+          fail() {
+            echo "NOT OK: $1"
+            systemctl --user status write-health.timer write-health.service || true
+            sudo journalctl --no-pager _UID="$(id -u)" -n 50 || true
+            exit 1
+          }
+          XDG_RUNTIME_DIR=/run/user/$(id -u)
+          export XDG_RUNTIME_DIR
+          health=$HOME/.local/state/strongbox-lapis/health.json
+          [ ! -e "$health" ] || fail 'the file is there before its timer'
+          # Waits for a file of another run than $1.
+          written() {
+            for _ in $(seq 120); do
+              if [ -e "$health" ] && [ "$(jq -er .at "$health")" != "$1" ]; then return; fi
+              sleep 1
+            done
+            fail 'the timer wrote no file'
+          }
+
+          bash deploy/lapis/install.sh shared
+          systemctl --user is-enabled write-health.timer
+          systemctl --user is-active write-health.timer
+          written ''
+          cat "$health"
+          for name in disk memory units plain-secrets; do
+            jq -e --arg name "$name" '.checks[] | select(.name == $name) | .level == "ok"' "$health" || fail "$name is not ok"
+          done
+          first=$(jq -er .at "$health")
+
+          # As after a restart of the device: the user manager starts anew, and nobody signs in.
+          sudo systemctl restart "user@$(id -u).service"
+          loginctl list-sessions
+          written "$first"
+          for _ in $(seq 30); do
+            [ "$(systemctl --user is-active write-health.service)" != inactive ] || break
+            sleep 1
+          done
+          systemctl --user list-timers write-health.timer
+          systemctl --user show -p Result,ExecMainStatus,MemoryPeak write-health.service
+          [ "$(systemctl --user show -p Result --value write-health.service)" = success ] || fail 'the run did not end well'
+          bash deploy/lapis/install.sh shared | tee "$RUNNER_TEMP/out"
+          grep -qxF 'shared: nothing to change' "$RUNNER_TEMP/out" || fail 'shared is not settled'
+
+      - name: Run Vaultwarden from the set, with made-up accounts
+        run: HOME=$RUNNER_TEMP/home bash Tests/deploy/vaultwarden-real.test.sh
+
+      - name: Read logins with the real bw, server and 200 made-up logins
+        run: HOME=$RUNNER_TEMP/home bash Tests/deploy/logins-real.test.sh
+
+      - name: Update a real Vaultwarden, and take back a version that fails
+        run: bash Tests/deploy/update-lane-real.test.sh
+
+      - name: Run Vaultwarden with the real systemd
+        run: |
+          fail() {
+            echo "NOT OK: $1"
+            systemctl --user status vaultwarden.service vaultwarden-open-signups.service || true
+            sudo journalctl --no-pager _UID="$(id -u)" -n 80 || true
+            exit 1
+          }
+          XDG_RUNTIME_DIR=/run/user/$(id -u)
+          export XDG_RUNTIME_DIR
+          lane=$PWD/deploy/lapis/vaultwarden
+          fixed=$(cat "$lane/port")
+          port=$fixed
+          ca=$HOME/.local/share/strongbox-lapis/tls/ca.pem
+          key=$XDG_RUNTIME_DIR/strongbox-vaultwarden/tls.key
+          opening=vaultwarden-open-signups.service
+          ask() { curl -s -m 10 -o "$RUNNER_TEMP/body" -w '%{http_code}' --cacert "$ca" "${@:2}" "https://localhost:$port$1"; }
+          # The longest wait between two starts of the unit is a minute.
+          soon() {
+            for _ in $(seq 120); do
+              if "$@"; then return; fi
+              sleep 1
+            done
+            fail "not within two minutes: $*"
+          }
+          alive() { [ "$(ask /alive)" = 200 ]; }
+          is() { [ "$(systemctl --user is-active "$1")" = "$2" ]; }
+          token() {
+            ask /identity/accounts/register/send-verification-email \
+              -H 'Content-Type: application/json' -d '{"email":"made-up@example.com","name":"Made Up"}'
+          }
+          service_is_back() { port=$fixed; is vaultwarden.service active && alive && [ "$(token)" = 400 ]; }
+          open_for_sign_ups() {
+            is "$opening" active && read -r port <"$XDG_RUNTIME_DIR/strongbox-vaultwarden/open-port" &&
+              alive && [ "$(token)" = 200 ]
+          }
+          property() { systemctl --user show -p "$1" --value vaultwarden.service; }
+
+          echo 'DOMAIN=https://vault.example' >"$HOME/.config/strongbox-lapis/config.env"
+          bash deploy/lapis/install.sh vaultwarden
+          soon service_is_back
+          systemctl --user is-enabled vaultwarden.service
+          [ "$(stat -c %a "$key")" = 600 ] || fail 'others can read the key'
+          systemd-analyze --user --man=no verify "$HOME/.config/systemd/user/"vaultwarden*.service
+          ls -l "$HOME/.config/strongbox-lapis/sealed"
+          [ "$(property RuntimeMaxUSec)" = '4w 2d' ] || fail "it runs on for $(property RuntimeMaxUSec)"
+
+          systemctl --user stop vaultwarden.service
+          [ ! -e "$key" ] || fail 'the key is there after a stop'
+          systemctl --user start vaultwarden.service
+          soon service_is_back
+          systemctl --user kill --signal=KILL vaultwarden.service
+          sleep 2
+          [ ! -e "$key" ] || fail 'the key is there after a kill'
+          soon service_is_back
+
+          # As after a restart of the device: the user manager starts anew, and nobody signs in.
+          sudo systemctl restart "user@$(id -u).service"
+          soon service_is_back
+
+          # A made-up tunnel.
+          mkdir -p "$HOME/.local/share/systemd/user"
+          printf '[Service]\nExecStart=/usr/bin/sleep infinity\n' >"$HOME/.local/share/systemd/user/strongbox-tunnel.service"
+          systemctl --user daemon-reload
+          systemctl --user start strongbox-tunnel.service
+          if "$lane/start" --open-signups; then fail 'sign-ups open while the tunnel runs'; fi
+          is strongbox-tunnel.service active || fail 'the tunnel was stopped'
+          service_is_back || fail 'the service was stopped'
+          systemctl --user stop strongbox-tunnel.service
+
+          # Each way in which it ends brings the closed service back.
+          "$lane/start" --open-signups &
+          command=$!
+          soon open_for_sign_ups
+          [ "$(systemctl --user show -p RuntimeMaxUSec --value "$opening")" = 15min ] || fail 'systemd sets no end'
+          kill -KILL "$command"
+          sleep 3
+          open_for_sign_ups || fail 'the unit hangs on the command that started it'
+          systemctl --user start strongbox-tunnel.service
+          soon is "$opening" inactive
+          soon service_is_back
+          systemctl --user stop strongbox-tunnel.service
+
+          "$lane/start" --open-signups &
+          command=$!
+          soon open_for_sign_ups
+          kill -HUP "$command"
+          soon service_is_back
+
+          "$lane/start" --open-signups >"$RUNNER_TEMP/said" &
+          command=$!
+          soon open_for_sign_ups
+          [ "$port" != "$fixed" ] || fail 'sign-ups open at the fixed port'
+          if curl -s -m 10 -o /dev/null --cacert "$ca" "https://localhost:$fixed/alive"; then
+            fail 'the fixed port answers while sign-ups are open'
+          fi
+          jq -n --arg token "$(tr -d '"' <"$RUNNER_TEMP/body")" '{
+            email: "made-up@example.com", emailVerificationToken: $token, kdf: 0, kdfIterations: 600000,
+            masterPasswordHash: "bWFkZSB1cA==", key: "2.bWFkZQ==|dXA=|dXA=",
+            keys: { publicKey: "bWFkZQ==", encryptedPrivateKey: "2.bWFkZQ==|dXA=|dXA=" } }' >"$RUNNER_TEMP/account"
+          [ "$(ask /identity/accounts/register/finish -H 'Content-Type: application/json' -d @"$RUNNER_TEMP/account")" = 200 ] ||
+            fail "no account was made: $(head -c 300 "$RUNNER_TEMP/body")"
+          opened=$port
+          wait "$command" || fail 'the first account does not end it well'
+          cat "$RUNNER_TEMP/said"
+          grep -qF "https://localhost:$opened " "$RUNNER_TEMP/said" || fail 'the port is not told'
+          grep -qF 'One account exists' "$RUNNER_TEMP/said" || fail 'the account is not told'
+          grep -qF 'systemctl --user start strongbox-tunnel.service' "$RUNNER_TEMP/said" || fail 'the stopped tunnel is not told'
+          soon service_is_back
+          if "$lane/start" --open-signups; then fail 'sign-ups open again'; fi
+          service_is_back || fail 'the service was stopped'
+
+          # While the port is taken the health file shows it. Once it is free, the service comes back
+          # by itself, also after more failed starts than systemd allows by default.
+          systemctl --user stop vaultwarden.service
+          python3 -m http.server --bind 127.0.0.1 "$fixed" >/dev/null 2>&1 &
+          holder=$!
+          sleep 1
+          systemctl --user start vaultwarden.service || true
+          health_shows_it() { deploy/lapis/shared/write-health units | grep '^bad .* vaultwarden\.service'; }
+          soon health_shows_it
+          started_often() { [ "$(property NRestarts)" -ge 5 ]; }
+          for _ in $(seq 300); do
+            if started_often; then break; fi
+            sleep 1
+          done
+          started_often || fail 'it gives up'
+          kill "$holder"
+          for _ in $(seq 60); do
+            if service_is_back; then break; fi
+            sleep 1
+          done
+          soon service_is_back
+
+          # A stranger's requests that fill the memory end the server, and it comes back by itself.
+          systemctl --user show -p MemoryCurrent,MemoryPeak,MemoryMax,MemorySwapMax vaultwarden.service
+          restarts=$(property NRestarts)
+          head -c 400M /dev/zero | tr '\0' a >"$RUNNER_TEMP/large"
+          for _ in 1 2 3; do
+            curl -s -m 60 -o /dev/null --cacert "$ca" -F "password=<$RUNNER_TEMP/large" \
+              "https://localhost:$fixed/identity/connect/token" &
+            uploads+=("$!")
+          done
+          for upload in "${uploads[@]}"; do wait "$upload" || true; done
+          was_restarted() { [ "$(property NRestarts)" -gt "$restarts" ]; }
+          soon was_restarted
+          soon service_is_back
+          sudo journalctl --no-pager _UID="$(id -u)" -n 40 | grep -i 'oom\|memory' || true
+
+      - name: Check the health of the real Vaultwarden
+        run: |
+          unit=vaultwarden.service
+          fail() {
+            echo "NOT OK: $1"
+            systemctl --user status "$unit" || true
+            sudo journalctl --no-pager _UID="$(id -u)" -n 40 || true
+            exit 1
+          }
+          XDG_RUNTIME_DIR=/run/user/$(id -u)
+          export XDG_RUNTIME_DIR
+          log=$HOME/.local/state/strongbox-lapis/vaultwarden/vaultwarden.log
+          # <check> <pattern>
+          says() {
+            "deploy/lapis/vaultwarden/checks/$1" | tee "$RUNNER_TEMP/said"
+            grep -qE "^$2" "$RUNNER_TEMP/said" || fail "the check $1 does not say '$2' but: $(cat "$RUNNER_TEMP/said")"
+          }
+          says service 'ok '
+          says certificate 'ok '
+          says sign-ins 'ok 0 failed'
+
+          # Wrong sign-ins with a name that exists and one that does not, from made-up addresses.
+          sign_in() {
+            curl -s -m 20 -o /dev/null -w '%{http_code}' --cacert "$HOME/.local/share/strongbox-lapis/tls/ca.pem" \
+              -H "CF-Connecting-IP: $1" -H 'Bitwarden-Client-Version: 2026.12.0' "${@:2}" -d client_id=web \
+              -d 'scope=api offline_access' -d device_identifier=00000000-0000-4000-8000-000000000001 \
+              -d device_name=made-up -d device_type=9 \
+              "https://localhost:$(cat deploy/lapis/vaultwarden/port)/identity/connect/token"
+          }
+          # <address> <name>
+          password() { sign_in "$1" --data-urlencode "username=$2" -d password=made-up-wrong -d grant_type=password; }
+          # <address> <token> A sign-in with a passkey that does not exist.
+          passkey() { sign_in "$1" -d grant_type=webauthn --data-urlencode "token=$2" -d device_response=made-up; }
+          [ "$(passkey 198.51.100.4 made-up)" = 400 ] || fail 'a passkey without a token is not answered with 400'
+          sleep 1
+          says sign-ins 'ok 1 failed'
+          token=$(curl -s -m 20 --cacert "$HOME/.local/share/strongbox-lapis/tls/ca.pem" \
+            "https://localhost:$(cat deploy/lapis/vaultwarden/port)/identity/accounts/webauthn/assertion-options" |
+            jq -er .token) || fail 'no token for a passkey'
+          [ "$(passkey 198.51.100.4 "$token")" = 400 ] || fail 'a wrong passkey is not answered with 400'
+          sleep 1
+          says sign-ins 'ok 2 failed'
+          grep -F 'webauthn_login' "$log"
+          for last in 1 2 3; do
+            for name in made-up@example.com made-up@example.com nobody@example.com nobody@example.com nobody@example.com; do
+              [ "$(password "198.51.100.$last" "$name")" = 400 ] || fail 'a wrong sign-in is not answered with 400'
+            done
+          done
+          for _ in 1 2 3; do
+            [ "$(password 198.51.100.4 nobody@example.com)" = 400 ] || fail 'a wrong sign-in is not answered with 400'
+          done
+          sleep 1
+          says sign-ins 'ok 20 failed'
+          [ "$(password 198.51.100.1 nobody@example.com)" = 429 ] || fail 'a sixth sign-in is answered'
+          sleep 1
+          says sign-ins 'bad 21 failed'
+          ! grep -e 198.51 -e example "$RUNNER_TEMP/said" || fail 'the check shows an address or a name'
+          grep -F 'IP: 198.51.100.1' "$log" | head -n 1
+          tail -n 1 "$log"
+
+          systemctl --user stop "$unit"
+          says service 'bad .* does not run'
+          rm "$log"
+          systemctl --user start "$unit"
+          says service 'ok '
+          says sign-ins 'ok 0 failed'
+
+          # The end that systemd gives the service once a month.
+          drop_in=$HOME/.config/systemd/user/$unit.d
+          mkdir "$drop_in"
+          printf '[Service]\nRuntimeMaxSec=15s\n' >"$drop_in/short.conf"
+          systemctl --user daemon-reload
+          systemctl --user restart "$unit"
+          says service 'ok '
+          # The check excuses a service that has just started only when its last result was good.
+          deploy/lapis/shared/write-health
+          grep -q '"vaultwarden/service", "level": "ok"' "$HOME/.local/state/strongbox-lapis/health.json" ||
+            fail 'the health file does not say that the service is well'
+          for _ in $(seq 300); do
+            if [ "$(systemctl --user show -p SubState --value "$unit")" = auto-restart ]; then break; fi
+            sleep 0.1
+          done
+          [ "$(systemctl --user show -p Result --value "$unit")" = timeout ] || fail 'systemd did not end it'
+          says service '(ok|note) '
+          rm "$drop_in/short.conf"
+          rmdir "$drop_in"
+          systemctl --user daemon-reload
+          systemctl --user restart "$unit"
+          says service 'ok '
+
+      - name: Bring an update that broke off to its end with the real systemd
+        run: |
+          fail() {
+            echo "NOT OK: $1"
+            systemctl --user status settle-vaultwarden.service update-vaultwarden.service || true
+            sudo journalctl --no-pager _UID="$(id -u)" -n 40 || true
+            exit 1
+          }
+          XDG_RUNTIME_DIR=/run/user/$(id -u)
+          export XDG_RUNTIME_DIR
+          state=$HOME/.local/state/strongbox-lapis/vaultwarden
+          copy=$HOME/.local/share/strongbox-lapis/vaultwarden.update-check
+          run=$HOME/.local/share/strongbox-lapis/vaultwarden.updates/1000000000
+          set=$(readlink -e "$state/current")
+          property() { systemctl --user show -p "$2" --value "$1"; }
+          # As after a power cut or a kill just after the new programs were put in place.
+          break_off() {
+            mkdir -p "$run"
+            ln -sfn "$set" "$run/old"
+            ln -sfn "$set" "$run/new"
+            cp "$set/share/strongbox-lapis/versions" "$run/versions"
+            cp deploy/lapis/flake.lock "$run/new.lock"
+            echo "open $(($(date +%s) + 604800))" >"$run/state"
+            echo 1 >"$state/update-mark"
+            mkdir "$copy"
+            deploy/lapis/vaultwarden/checks/service | grep '^bad .*--settle' || fail 'the check does not tell it'
+          }
+          is_settled() {
+            # It has no data from before, so nothing of it is worth keeping.
+            for file in "$run" "$state/update-mark" "$copy"; do
+              [ ! -e "$file" ] || fail "$1 leaves $file"
+            done
+            deploy/lapis/vaultwarden/checks/service | grep '^ok ' || fail "the service is not well after $1"
+          }
+
+          # At the boot.
+          systemctl --user is-enabled settle-vaultwarden.service
+          break_off
+          systemctl --user start settle-vaultwarden.service || fail 'the unit of the boot fails'
+          [ "$(property settle-vaultwarden.service ExecMainStatus)" = 0 ] || fail 'the unit of the boot does not end with 0'
+          is_settled 'the unit of the boot'
+          systemctl --user start settle-vaultwarden.service
+          [ "$(property settle-vaultwarden.service ConditionResult)" = no ] || fail 'it runs with nothing to do'
+
+          # At the end of a run of the timer that was killed.
+          drop_in=$HOME/.config/systemd/user/update-vaultwarden.service.d
+          mkdir "$drop_in"
+          printf '[Service]\nExecStart=\nExecStart=/bin/sh -c "kill -KILL $$$$"\n' >"$drop_in/killed.conf"
+          systemctl --user daemon-reload
+          break_off
+          if systemctl --user start update-vaultwarden.service; then fail 'a killed run ends well'; fi
+          for _ in $(seq 60); do
+            if [ "$(systemctl --user is-active update-vaultwarden.service)" = failed ]; then break; fi
+            sleep 1
+          done
+          [ "$(property update-vaultwarden.service Result)" = signal ] || fail 'it was not killed'
+          is_settled 'a killed run'
+          rm "$drop_in/killed.conf"
+          rmdir "$drop_in"
+          systemctl --user daemon-reload
+          systemctl --user reset-failed update-vaultwarden.service
+          rm -f "$state/update" "$state/flake.lock"
+
+      - name: Back up the real Vaultwarden with the unit of the timer
+        run: |
+          unit=backup-vaultwarden.service
+          fail() {
+            echo "NOT OK: $1"
+            systemctl --user status "$unit" || true
+            sudo journalctl --no-pager _UID="$(id -u)" -n 60 || true
+            exit 1
+          }
+          XDG_RUNTIME_DIR=/run/user/$(id -u)
+          export XDG_RUNTIME_DIR
+          lanes=$HOME/.local/state/strongbox-lapis
+          shared=$(readlink -e "$lanes/shared/current/bin")
+          sqlite=$(readlink -e "$lanes/vaultwarden/current/bin/sqlite3")
+          data=$HOME/.local/share/strongbox-lapis/vaultwarden
+          backups=$HOME/.strongbox/backups
+          state=$HOME/.strongbox/vaultwarden-backup-state.json
+          place=$RUNNER_TEMP/place
+          plain=("$XDG_RUNTIME_DIR/strongbox-vaultwarden-backup" "$lanes/vaultwarden/backup-work")
+          address=https://localhost:$(cat deploy/lapis/vaultwarden/port)
+          token=''
+          # Prints the answer. Any status but 200 fails, and the log shows it with the answer.
+          ask() {
+            local answer status
+            answer=$(curl -sS -m 20 --cacert "$HOME/.local/share/strongbox-lapis/tls/ca.pem" -w '\n%{http_code}' \
+              -H "Authorization: Bearer $token" "${@:2}" "$address$1") || true
+            status=${answer##*$'\n'}
+            answer=${answer%$'\n'*}
+            if [ "$status" != 200 ]; then
+              echo "$1 gives $status: ${answer:0:1000}" >&2
+              return 1
+            fi
+            printf '%s\n' "$answer"
+          }
+          # What the unit and systemd wrote about it. -a shows also what journalctl calls blob data.
+          journal() {
+            sudo journalctl --sync
+            sudo journalctl -a --no-pager "_UID=$(id -u)" "_SYSTEMD_USER_UNIT=$unit" + "_UID=$(id -u)" "USER_UNIT=$unit"
+          }
+          json=(-H 'Content-Type: application/json')
+          save_login() {
+            ask /api/ciphers "${json[@]}" -d '{ "type": 1, "name": "2.bWFkZQ==|dXA=|dXA=", "favorite": false, "reprompt": 0,
+              "login": { "username": "2.bWFkZQ==|dXA=|dXA=", "password": "2.bWFkZQ==|dXA=|dXA=" } }'
+          }
+          # systemd allows 5 starts in 10 seconds, and forgets them with reset-failed.
+          back_up() { systemctl --user reset-failed "$unit" || true; systemctl --user start "$@" "$unit"; }
+          fails() { if back_up; then fail "it ends well: $1"; fi; says bad "$1"; }
+          says() {
+            deploy/lapis/vaultwarden/checks/backup | tee "$RUNNER_TEMP/said"
+            grep -q "^$1 .*$2" "$RUNNER_TEMP/said" || fail "the check does not say $1 $2"
+          }
+          files() { find "$backups" -name '*.age' | wc -l; }
+          nothing_plain() { [ ! -e "${plain[0]}" ] && [ ! -e "${plain[1]}" ]; }
+
+          systemctl --user is-enabled backup-vaultwarden.timer
+          systemctl --user is-active backup-vaultwarden.timer
+          systemctl --user list-timers backup-vaultwarden.timer
+          systemd-analyze --user --man=no verify "$HOME/.config/systemd/user/"backup-vaultwarden.*
+          # From here on only this step starts a run.
+          systemctl --user stop backup-vaultwarden.timer "$unit"
+          fails 'no recovery key'
+
+          # A made-up paper key, and rclone with a folder as its remote.
+          "$shared/age-keygen" -pq=false -o "$RUNNER_TEMP/paper-key"
+          cat >"$RUNNER_TEMP/keys.ps1" <<'PS'
+          $ErrorActionPreference = 'Stop'
+          Import-Module ./Strongbox/Strongbox.psd1 -DisableNameChecking
+          $null = Set-StrongboxRecoveryKey -PublicKey $env:PAPER_KEY
+          Set-StrongboxBackupPlace -Kind rclone -Target made-up -Folder $env:PLACE
+          PS
+          printf '[made-up]\ntype = local\n' |
+            PATH=$shared:$PATH PAPER_KEY=$("$shared/age-keygen" -y "$RUNNER_TEMP/paper-key") PLACE=$place \
+              "$shared/pwsh" -NoProfile -File "$RUNNER_TEMP/keys.ps1"
+          ls -l "$HOME/.strongbox/local"
+
+          # A login with an attachment.
+          token=$(ask /identity/connect/token -H 'Bitwarden-Client-Version: 2026.12.0' \
+            --data-urlencode username=made-up@example.com \
+            --data-urlencode password=bWFkZSB1cA== -d grant_type=password -d client_id=web \
+            -d 'scope=api offline_access' -d device_identifier=00000000-0000-4000-8000-000000000001 \
+            -d device_name=made-up -d device_type=9 | jq -er .access_token) || fail 'no sign-in'
+          login=$(save_login | jq -er .id) || fail 'no login was saved'
+          head -c 100000 /dev/urandom >"$RUNNER_TEMP/attachment"
+          url=$(ask "/api/ciphers/$login/attachment/v2" "${json[@]}" \
+            -d '{ "key": "2.bWFkZQ==|dXA=|dXA=", "fileName": "2.bWFkZQ==|dXA=|dXA=", "fileSize": 100000 }' | jq -er .url) ||
+            fail 'no attachment was announced'
+          ask "/api$url" -F "data=@$RUNNER_TEMP/attachment;filename=2.bWFkZQ==|dXA=|dXA=" || fail 'no attachment was saved'
+
+          # While logins are being saved.
+          count() { "$sqlite" -cmd '.timeout 5000' "$1/db.sqlite3" 'SELECT count(*) FROM ciphers'; }
+          before=$(count "$data")
+          touch "$RUNNER_TEMP/saving"
+          while [ -e "$RUNNER_TEMP/saving" ]; do save_login >/dev/null || sleep 1; done &
+          saving=$!
+          back_up || fail 'no backup is made'
+          rm "$RUNNER_TEMP/saving"
+          wait "$saving"
+          after=$(count "$data")
+          [ "$after" -gt "$before" ] || fail 'no login was saved meanwhile'
+          systemctl --user show -p Result,MemoryPeak,ExecMainStartTimestamp,ExecMainExitTimestamp "$unit"
+          says ok '1 places'
+          nothing_plain || fail 'a plain copy is left'
+          [ "$(files)" -eq 1 ] || fail 'not one file'
+          cmp "$backups/"*.age "$place/"*.age
+
+          opened=$RUNNER_TEMP/opened
+          mkdir "$opened"
+          "$shared/age" -d -i "$RUNNER_TEMP/paper-key" "$place/"*.age | tar -x -C "$opened"
+          (cd "$opened" && find . -type f -exec ls -l {} +)
+          [ "$("$sqlite" "$opened/data/db.sqlite3" 'PRAGMA integrity_check')" = ok ] || fail 'the database is damaged'
+          held=$(count "$opened/data")
+          echo "logins before $before, in the backup $held, after $after"
+          [ "$held" -ge "$before" ] && [ "$held" -le "$after" ] || fail 'the backup has other logins'
+          cmp "$opened/data/attachments/$login/"* "$RUNNER_TEMP/attachment"
+          cmp "$opened/data/rsa_key.pem" "$data/rsa_key.pem"
+          cmp "$opened/config.env" "$HOME/.config/strongbox-lapis/config.env"
+          cat "$opened/versions/vaultwarden"
+          grep -q '^vaultwarden 1\.' "$opened/versions/vaultwarden" || fail 'no version'
+          cmp "$opened/locks/vaultwarden.lock" deploy/lapis/flake.lock
+
+          # An app that refreshes its sign-in changes only its device.
+          save_login >/dev/null
+          back_up || fail 'the second backup'
+          made=$(files) verified=$(jq -r .lastVerifiedAt "$state")
+          "$sqlite" -cmd '.timeout 5000' "$data/db.sqlite3" "UPDATE devices SET updated_at = '2026-01-01 00:00:00'"
+          back_up || fail 'the run without a change'
+          [ "$(files)" -eq "$made" ] || fail 'a file without a change'
+          [[ $(jq -r .lastVerifiedAt "$state") > $verified ]] || fail 'the time did not move'
+
+          # A full disk, and a place that is away.
+          save_login >/dev/null
+          sudo mount -t tmpfs -o "size=64k,mode=700,uid=$(id -u)" tmpfs "$backups"
+          fails 'free space'
+          sudo umount "$backups"
+          # The folder of the state without a free byte. The backups lie on the large disk below it.
+          full=$HOME/.strongbox
+          mv "$full" "$full.kept"
+          mkdir "$full"
+          sudo mount -t tmpfs -o "size=1m,mode=700,uid=$(id -u)" tmpfs "$full"
+          (cd "$full.kept" && find . -mindepth 1 -maxdepth 1 ! -name backups -exec cp -a {} "$full/" \;)
+          [ -e "$state" ] || fail 'the state was not copied'
+          mkdir "$backups"
+          sudo mount --bind "$full.kept/backups" "$backups"
+          cat /dev/zero >"$full/filler" || true
+          fails 'broke off'
+          [ ! -e "$state" ] || fail 'the last state stays'
+          journal | grep 'there is no space left (saving the state)' ||
+            fail 'it was not the full disk'
+          sudo umount "$backups"
+          sudo umount "$full"
+          rmdir "$full"
+          mv "$full.kept" "$full"
+          mv "$place" "$place.away"
+          touch "$place"
+          fails 'did not answer'
+          rm "$place"
+          mv "$place.away" "$place"
+
+          # A killed run, whose plain copies systemd removes at once.
+          save_login >/dev/null
+          back_up --no-block
+          for _ in $(seq 1000); do
+            if [ -e "${plain[0]}/copy/data/db.sqlite3" ]; then break; fi
+            sleep 0.02
+          done
+          [ -e "${plain[0]}" ] || fail 'no plain copy was seen'
+          systemctl --user kill --signal=KILL "$unit"
+          for _ in $(seq 100); do
+            if [ "$(systemctl --user is-active "$unit")" = failed ]; then break; fi
+            sleep 0.1
+          done
+          [ "$(systemctl --user show -p Result --value "$unit")" = signal ] || fail 'it was not killed'
+          nothing_plain || fail 'a killed run leaves a plain copy'
+          says bad 'broke off'
+          back_up || fail 'the run after it'
+          says ok '1 places'
+          known() { journal | grep -c 'known from vaultwarden-backup-state.json.broke-off' || true; }
+          [ "$(known)" -eq 1 ] || fail 'the run after it does not say where it knows the last file from'
+
+          # A run that is stopped while another one holds the lock leaves the verdict to that one.
+          flock --close "$lanes/vaultwarden/backup.lock" sleep 60 &
+          holder=$!
+          sleep 1
+          back_up --no-block
+          sleep 5
+          [ "$(systemctl --user is-active "$unit")" = activating ] || fail 'the run does not wait for the lock'
+          systemctl --user stop "$unit"
+          says ok '1 places'
+          kill "$holder"
+
+          # A place that hangs: an rclone that does nothing and does not end at the first signal. The
+          # set `shared` is a folder of links meanwhile.
+          save_login >/dev/null
+          hung=$RUNNER_TEMP/hung
+          mkdir -p "$hung/bin"
+          ln -s "$shared"/* "$hung/bin/"
+          ln -s "$(readlink -e "$lanes/shared/current/share")" "$hung/share"
+          rm "$hung/bin/rclone"
+          printf '#!/bin/sh\ntrap "" TERM\nexec sleep 1000\n' >"$hung/bin/rclone"
+          chmod +x "$hung/bin/rclone"
+          mv "$lanes/shared/current" "$lanes/shared/current.kept"
+          ln -s "$hung" "$lanes/shared/current"
+          drop_in=$HOME/.config/systemd/user/$unit.d
+          mkdir "$drop_in"
+          printf '[Service]\nTimeoutStartSec=15s\nTimeoutStopSec=3s\n' >"$drop_in/short.conf"
+          systemctl --user daemon-reload
+          made=$(files)
+          for run in first second; do
+            fails 'broke off'
+            [ "$(systemctl --user show -p Result --value "$unit")" = timeout ] || fail "the $run run did not time out"
+            [ "$(files)" -eq $((made + 1)) ] || fail "not one new file after the $run run that hangs"
+          done
+          [ "$(known)" -eq 2 ] || fail 'the second run does not say where it knows the last file from'
+          back_up --no-block
+          for _ in $(seq 100); do
+            if [ -e "$state" ]; then break; fi
+            sleep 0.1
+          done
+          says bad 'not reached since a run that broke off'
+          systemctl --user stop "$unit"
+          says bad 'broke off'
+          [ ! -e "$state" ] || fail 'a stopped run leaves its state'
+          rm "$lanes/shared/current" "$drop_in/short.conf"
+          mv "$lanes/shared/current.kept" "$lanes/shared/current"
+          rmdir "$drop_in"
+          systemctl --user daemon-reload
+          back_up || fail 'the run after the stop'
+          says ok '1 places'
+          [ "$(files)" -eq $((made + 1)) ] || fail 'the run after the stop makes another file'
+          [ "$(find "$place" -name '*.age' | wc -l)" -eq "$(files)" ] || fail 'the place lacks a file'
+          bash deploy/lapis/shared/write-health
+          jq -e '.checks[] | select(.name == "vaultwarden/backup") | .level == "ok"' "$HOME/.local/state/strongbox-lapis/health.json" ||
+            fail 'the health file does not say ok'
+
+          # Every line of the unit, also what pwsh writes by itself and what systemd says.
+          journal >"$RUNNER_TEMP/said"
+          grep 'backup: ' "$RUNNER_TEMP/said" || fail 'the journal has no line of the script'
+          # Without the settings file pwsh would write its errors and scripts there.
+          ! grep -e Command_Health -e ScriptBlock "$RUNNER_TEMP/said" || fail 'pwsh keeps a journal of its own'
+          ! grep -e example -e made-up -e bWFkZ -e 'dXA=' -e "$login" -e "$place" -e age1 -e SECRET-KEY "$RUNNER_TEMP/said" "$state" ||
+            fail 'a name, an address or a key is in the journal or the state'
+          systemctl --user start backup-vaultwarden.timer
+
+      - name: Restore the backup into a new home folder and sign in with a code
+        run: |
+          XDG_RUNTIME_DIR=/run/user/$(id -u)
+          export XDG_RUNTIME_DIR
+          old_home=$HOME
+          new_home=$RUNNER_TEMP/new-machine
+          unit=backup-vaultwarden.service
+          server=''
+          fail() {
+            echo "NOT OK: $1"
+            tail -n 30 "$RUNNER_TEMP/server-said" "$HOME/.local/state/strongbox-lapis/vaultwarden/vaultwarden.log" || true
+            sudo journalctl --no-pager _UID="$(id -u)" -n 40 || true
+            exit 1
+          }
+          address=https://localhost:$(cat deploy/lapis/vaultwarden/port)
+          token=''
+          # Prints the answer. Any status but the expected one fails, and the log shows it with the answer.
+          expect() {
+            local answer status
+            answer=$(curl -sS -m 20 --cacert "$HOME/.local/share/strongbox-lapis/tls/ca.pem" -w '\n%{http_code}' \
+              -H "Authorization: Bearer $token" "${@:3}" "$address$2") || true
+            status=${answer##*$'\n'}
+            answer=${answer%$'\n'*}
+            if [ "$status" != "$1" ]; then
+              echo "$2 gives $status: ${answer:0:1000}" >&2
+              return 1
+            fi
+            printf '%s\n' "$answer"
+          }
+          json=(-H 'Content-Type: application/json')
+          # <expected status> [option of curl]...
+          sign_in() {
+            expect "$1" /identity/connect/token -H 'Bitwarden-Client-Version: 2026.12.0' \
+              --data-urlencode username=made-up@example.com \
+              --data-urlencode password=bWFkZSB1cA== -d grant_type=password -d client_id=web \
+              -d 'scope=api offline_access' -d device_identifier=00000000-0000-4000-8000-000000000002 \
+              -d device_name=made-up -d device_type=9 "${@:2}"
+          }
+          # <key> <step> Prints the code of an authenticator for a step of 30 seconds.
+          code_of() {
+            python3 - "$@" <<'PY'
+          import base64, hashlib, hmac, sys
+          digest = hmac.new(base64.b32decode(sys.argv[1]), int(sys.argv[2]).to_bytes(8, "big"), hashlib.sha1).digest()
+          start = digest[-1] & 15
+          print("%06d" % ((int.from_bytes(digest[start:start + 4], "big") & 0x7FFFFFFF) % 1000000))
+          PY
+          }
+          type_key() { python3 Tests/deploy/type-at-prompt.py "$RUNNER_TEMP/typed-key" "$@" 2>&1 | tee "$RUNNER_TEMP/said"; }
+
+          # The account of the steps before gets an authenticator.
+          token=$(sign_in 200 | jq -er .access_token) || fail 'no sign-in'
+          expect 200 /api/two-factor/get-authenticator "${json[@]}" -d '{ "masterPasswordHash": "bWFkZSB1cA==" }' >"$RUNNER_TEMP/authenticator" ||
+            fail 'no authenticator is offered'
+          secret=$(jq -er .authenticator.key "$RUNNER_TEMP/authenticator")
+          used=$(($(date +%s) / 30))
+          jq --arg code "$(code_of "$secret" "$used")" '{ key: .authenticator.key, token: $code, userVerificationToken }' \
+            "$RUNNER_TEMP/authenticator" >"$RUNNER_TEMP/activation"
+          expect 200 /api/two-factor/authenticator "${json[@]}" -d @"$RUNNER_TEMP/activation" >/dev/null || fail 'the authenticator is not taken'
+          expect 200 /api/ciphers >"$RUNNER_TEMP/logins" || fail 'the logins are not listed'
+          logins=$(jq -er '.data | length' "$RUNNER_TEMP/logins")
+          login=$(jq -er '[.data[] | select((.attachments // []) | length > 0)][0].id' "$RUNNER_TEMP/logins")
+
+          systemctl --user stop backup-vaultwarden.timer "$unit"
+          systemctl --user reset-failed "$unit" || true
+          systemctl --user start "$unit" || fail 'no backup is made'
+          file=$(find "$RUNNER_TEMP/place" -name 'vaultwarden-*.tar.age' | sort | tail -n 1)
+          [ "$(basename "$file")" = "$(jq -r .file "$HOME/.strongbox/vaultwarden-backup-state.json")" ] || fail 'the newest file is not that of the run'
+
+          # The old machine is gone. The new one has Nix, and a checkout whose own pin of Vaultwarden is an
+          # older one that cannot be fetched. So only the lock file of the backup leads to a set.
+          systemctl --user stop vaultwarden.service
+          copy=$RUNNER_TEMP/new-checkout/deploy/lapis
+          mkdir -p "$new_home" "$RUNNER_TEMP/new-run" "$RUNNER_TEMP/new-checkout/deploy"
+          chmod 700 "$RUNNER_TEMP/new-run"
+          cp -r deploy/lapis "$copy"
+          # The user manager does not know this home folder, so the units stay out.
+          rm -rf "$copy"/*/units
+          jq '.nodes["nixpkgs-vaultwarden"].locked |= (.lastModified = 1 | .rev = "0000000000000000000000000000000000000000")' \
+            deploy/lapis/flake.lock >"$copy/flake.lock"
+          grep '^AGE-SECRET-KEY-' "$RUNNER_TEMP/paper-key" | tr 'A-Z' 'a-z' | fold -w 4 | paste -sd ' ' - >"$RUNNER_TEMP/typed-key"
+          echo yes >>"$RUNNER_TEMP/typed-key"
+          export HOME=$new_home
+          service=$HOME/.local/share/strongbox-lapis/vaultwarden
+
+          began=$(date +%s)
+          type_key bash "$copy/vaultwarden/restore" "$file" "$service" || fail 'the restore failed'
+          restored=$(date +%s)
+          grep -qF 'Fetching age and sqlite3 with Nix' "$RUNNER_TEMP/said" || fail 'the programs were not fetched with Nix'
+          grep -qF " $logins logins" "$RUNNER_TEMP/said" || fail 'it counts other logins'
+          grep -qF ' ma***@e***.com' "$RUNNER_TEMP/said" || fail 'it does not show the account'
+          grep -qE 'newest change: +[0-9-]{10} [0-9:]{5} UTC' "$RUNNER_TEMP/said" || fail 'it does not show the newest change'
+          # The commands that it printed, as they stand there.
+          sed -n "s/^ *\(bash '.*install\.sh' .*\)/\1/p" "$RUNNER_TEMP/said" >"$RUNNER_TEMP/commands"
+          [ "$(wc -l <"$RUNNER_TEMP/commands")" -eq 2 ] || fail 'it does not print two commands'
+          bash -ex "$RUNNER_TEMP/commands" </dev/null || fail 'a printed command failed'
+          set_of() { readlink -e "$1/.local/state/strongbox-lapis/vaultwarden/current"; }
+          [ "$(set_of "$HOME")" = "$(set_of "$old_home")" ] || fail 'the set is not that of the backup'
+
+          XDG_RUNTIME_DIR=$RUNNER_TEMP/new-run "$copy/vaultwarden/start" --allow-plain-file >"$RUNNER_TEMP/server-said" 2>&1 &
+          server=$!
+          for _ in $(seq 120); do
+            if expect 200 /alive >/dev/null 2>&1; then break; fi
+            sleep 0.5
+          done
+          sign_in 400 | jq -e '.TwoFactorProviders == ["0"]' || fail 'it does not ask for a code'
+          # A code counts once, and one of the next step is taken too.
+          step=$(($(date +%s) / 30))
+          [ "$step" -gt "$used" ] || step=$((used + 1))
+          token=$(sign_in 200 -d two_factor_provider=0 -d "two_factor_token=$(code_of "$secret" "$step")" | jq -er .access_token) ||
+            fail 'no sign-in with a code'
+          signed_in=$(date +%s)
+
+          [ "$(expect 200 /api/ciphers | jq '.data | length')" = "$logins" ] || fail 'it has other logins'
+          expect 200 "/api/ciphers/$login" >"$RUNNER_TEMP/login" || fail 'the login is not there'
+          jq -e '.login.password == "2.bWFkZQ==|dXA=|dXA="' "$RUNNER_TEMP/login" || fail 'the login has another password'
+          url=$(expect 200 "/api/ciphers/$login/attachment/$(jq -er '.attachments[0].id' "$RUNNER_TEMP/login")" | jq -er .url) ||
+            fail 'the attachment is not offered'
+          # As the browser does: at the address that the server gives, unchanged.
+          echo "the attachment is at ${url%%\?*}"
+          curl -sS -m 20 --cacert "$HOME/.local/share/strongbox-lapis/tls/ca.pem" -o "$RUNNER_TEMP/downloaded" "$url" ||
+            fail 'the address of the attachment leads nowhere'
+          cmp "$RUNNER_TEMP/downloaded" "$RUNNER_TEMP/attachment" || fail 'the attachment is another one'
+
+          # A second restore stops at the server that runs, which systemd knows nothing about.
+          if type_key bash "$copy/vaultwarden/restore" --replace-stopped "$file" "$service"; then fail 'it replaces the data of a running server'; fi
+          grep -qF 'a running program uses' "$RUNNER_TEMP/said" || fail 'it does not say why'
+          kill "$server"
+          wait "$server" || true
+          type_key bash "$copy/vaultwarden/restore" --replace-stopped "$file" "$service" || fail 'the second restore failed'
+          ls -d "$service".before-restore-* || fail 'the old data is gone'
+
+          ! grep -riF -e "$(sed -n 's/^AGE-SECRET-KEY-//p' "$RUNNER_TEMP/paper-key")" "$HOME" "$RUNNER_TEMP/said" "$RUNNER_TEMP/new-checkout" ||
+            fail 'the key is in a file'
+          echo "From the file to the end of the restore: $((restored - began)) seconds. To the sign-in: $((signed_in - began)) seconds, with the programs of the set already in the Nix store." |
+            tee -a "$GITHUB_STEP_SUMMARY"
+
+          export HOME=$old_home
+          systemctl --user start vaultwarden.service backup-vaultwarden.timer
+
+      - name: Keep the tunnel in a network of its own with the real bubblewrap and pasta
+        run: |
+          # Ubuntu's AppArmor lets a program make a user namespace without any right in it.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          # Addresses that stand for the home network, and one for a router's outside address.
+          home=()
+          for address in 10.99.0.1 172.30.99.1 192.168.99.1 169.254.99.1 100.99.0.1 203.0.113.1; do
+            sudo ip address add "$address/32" dev lo
+            home+=("$address:20774")
+          done
+          bash Tests/deploy/own-network-real.sh "${home[@]}"
+
+      - name: Start the real cloudflared with a made-up token
+        run: |
+          fail() {
+            echo "NOT OK: $1"
+            journalctl --user -u strongbox-tunnel.service -n 50 --no-pager || true
+            exit 1
+          }
+          XDG_RUNTIME_DIR=/run/user/$(id -u)
+          export XDG_RUNTIME_DIR
+          # It reads its arguments, settings and token file, and ends before it opens a connection.
+          copy=$RUNNER_TEMP/tunnel/deploy/lapis
+          sealed=$HOME/.config/strongbox-lapis/sealed
+          link=$HOME/.config/systemd/user/strongbox-tunnel.service
+          reason=$HOME/.local/state/strongbox-lapis/tunnel/reason
+          mkdir -p "$RUNNER_TEMP/tunnel/deploy" "$sealed"
+          cp -r deploy/lapis "$copy"
+          echo 20771 >"$copy/vaultwarden/port"
+          (umask 077 && echo bWFkZS11cC10b2tlbg== >"$sealed/tunnel-token.plain")
+          ln -s "$copy/tunnel/units/strongbox-tunnel.service" "$link"
+          systemctl --user daemon-reload
+          systemctl --user start strongbox-tunnel.service || true
+          expected='tunnel-token is not a token of a tunnel; seal it again'
+          for _ in $(seq 60); do
+            ! grep -qxF "$expected" "$reason" 2>/dev/null || break
+            sleep 1
+          done
+          grep -qxF "$expected" "$reason" || fail "the reason is: $(cat "$reason")"
+          systemctl --user stop strongbox-tunnel.service
+          rm "$sealed/tunnel-token.plain" "$link"
+          systemctl --user daemon-reload
+
+      - name: Compare with the committed lock
+        if: ${{ !cancelled() }}
+        run: |
+          if ! cmp "$RUNNER_TEMP/committed.lock" deploy/lapis/flake.lock; then
+            echo 'deploy/lapis/flake.lock is missing or differs from the one printed under "Lock the inputs". Commit that one.'
+            exit 1
+          fi

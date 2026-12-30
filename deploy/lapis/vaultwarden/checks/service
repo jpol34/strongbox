@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# Says whether Vaultwarden answers over TLS, shows its web page and refuses sign-ups, each seen by a
+# request as an app makes it. A restart that is under way or has just ended, and the server for the
+# first account, raise no alarm.
+set -uo pipefail
+export LC_ALL=C
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P) || exit 1
+unit=vaultwarden.service
+opening=vaultwarden-open-signups.service
+ca=$HOME/.local/share/strongbox-lapis/tls/ca.pem
+health=$HOME/.local/state/strongbox-lapis/health.json
+mark=$HOME/.local/state/strongbox-lapis/vaultwarden/update-mark
+patience=10              # seconds for a restart to end; three requests of 4 seconds come on top
+longest_start=60         # seconds from the start of the unit to the first answer
+longest_open=$((16 * 60)) # seconds; systemd ends the server for the first account after 15 minutes
+longest_update=$((16 * 60)) # seconds; update-lane sets its end 15 minutes ahead
+
+is_there() { [ -e "$1" ] || [ -L "$1" ]; }
+if [ ! -e "$HOME/.config/systemd/user/$unit" ]; then
+    if is_there "$HOME/.config/systemd/user/$unit" ||
+        is_there "$HOME/.local/state/strongbox-lapis/vaultwarden/current"; then
+        echo "bad $unit is not linked; run install.sh vaultwarden"
+    else
+        echo 'note Vaultwarden is not installed on this device'
+    fi
+    exit
+fi
+command -v curl >/dev/null || { echo 'bad curl is missing on this device'; exit; }
+read -r port <"$here/port" || { echo 'bad the port of Vaultwarden cannot be read'; exit; }
+
+property() { systemctl --user show -p "$2" --value "$1" 2>/dev/null; }
+# <unit> Prints for how many seconds it is active. Fails when that cannot be read.
+active_for() {
+    local since now
+    since=$(property "$1" ActiveEnterTimestampMonotonic)
+    read -r now _ </proc/uptime
+    [[ $since =~ ^[0-9]+$ && $now =~ ^[0-9]+\. ]] && echo $((${now%.*} - since / 1000000))
+}
+
+# <path> [option of curl]... Sets status, body and failure, the exit code of curl.
+ask() {
+    path=$1
+    # Not every curl says with a code of its own that this file is missing. 77 is the usual one.
+    grep -qs -e '-BEGIN CERTIFICATE-' "$ca" || { failure=77; return; }
+    body=$(curl -q -s --noproxy '*' --max-time 4 --cacert "$ca" -w '\n%{http_code}' "${@:2}" \
+        "https://localhost:$port$path" 2>/dev/null | tr -d '\0')
+    failure=$?
+    status=${body##*$'\n'}
+    body=${body%$'\n'*}
+}
+
+# Fills wrong. Fails when a request got no answer.
+wrong=()
+look() {
+    wrong=()
+    ask /alive
+    [ "$failure" -eq 0 ] || return 1
+    [ "$status" = 200 ] || wrong+=("Vaultwarden answers, but is not well: /alive gives $status")
+
+    ask /
+    [ "$failure" -eq 0 ] || return 1
+    [[ $status = 200 && $body == *'<script'* ]] || wrong+=("the web page does not load: status $status")
+
+    # Where sign-ups are open this gives a token and makes no account.
+    ask /identity/accounts/register/send-verification-email -H 'Content-Type: application/json' \
+        -d '{"email":"health-check@example.invalid","name":"health check"}'
+    [ "$failure" -eq 0 ] || return 1
+    if [ "$status" = 200 ] || [ "$status" = 204 ]; then
+        wrong+=("sign-ups are open to everybody; run systemctl --user restart $unit")
+    elif [[ $status != 400 || $body != *'Registration not allowed'* ]]; then
+        wrong+=("it cannot be told whether sign-ups are closed: status $status")
+    fi
+}
+
+# Whether the server for the first account is there, which takes the place of the service. Prints it.
+is_opening() {
+    local state seconds
+    state=$(property "$opening" ActiveState) || { echo 'bad systemctl --user does not answer'; return; }
+    [[ $state =~ ^(active|activating|deactivating|reloading)$ ]] || return 1
+    if [ "$state" != active ]; then
+        echo 'note sign-ups for the first account are about to open or to close'
+    elif ! seconds=$(active_for "$opening"); then
+        echo "bad it cannot be told for how long sign-ups are open; run systemctl --user stop $opening"
+    elif [ "$seconds" -gt "$longest_open" ]; then
+        echo "bad sign-ups are open for too long; run systemctl --user stop $opening"
+    else
+        echo 'note sign-ups are open for the first account, for 15 minutes at most'
+    fi
+}
+
+# Whether the service started a moment ago. The last run of write-health must not have said so too, or
+# worse: a server that ends again and again would always look like one that has just started.
+has_just_started() {
+    local seconds
+    seconds=$(active_for "$unit") && [ "$seconds" -lt "$longest_start" ] &&
+        ! grep -qsE '"vaultwarden/service", "level": ("bad"|.*just started)' "$health"
+}
+
+# update-lane stops the service until the time in this file at the latest. One that is killed leaves it.
+until=''
+if [ -e "$mark" ]; then
+    read -r until 2>/dev/null <"$mark"
+    [[ $until =~ ^[0-9]{1,12}$ && $until -gt $EPOCHSECONDS && $until -le $((EPOCHSECONDS + longest_update)) ]] ||
+        { echo 'bad an update of Vaultwarden did not come to its end; run update-lane --settle vaultwarden'; exit; }
+fi
+
+while true; do
+    ! is_opening || exit 0
+    ! look || { reached=1; break; }
+    [ "$SECONDS" -lt "$patience" ] || { reached=''; break; }
+    sleep 1
+done
+
+if [ -n "$reached" ]; then
+    if [ ${#wrong[@]} -eq 0 ]; then
+        echo 'ok Vaultwarden answers over TLS, its web page loads and sign-ups are closed'
+    else
+        printf -v text '%s; ' "${wrong[@]}"
+        echo "bad ${text%; }"
+    fi
+    exit
+fi
+
+active=$(property "$unit" ActiveState)
+if [ -n "$until" ]; then
+    echo "note Vaultwarden is being updated, for $(((until - EPOCHSECONDS) / 60 + 1)) more minutes at most"
+elif [[ $active =~ ^(activating|deactivating)$ && $(property "$unit" Result) == timeout ]]; then
+    # systemd ends the service once a month, and waits up to a minute before it starts it again.
+    echo 'note Vaultwarden is in its monthly restart'
+elif [ "$active" != active ]; then
+    echo "bad Vaultwarden does not run; see journalctl --user -u $unit"
+elif [ "$failure" -eq 60 ]; then
+    echo 'bad the certificate that Vaultwarden shows does not fit the CA of this device'
+elif [ "$failure" -eq 77 ]; then
+    echo "bad the CA of this device cannot be read; run systemctl --user restart $unit"
+elif has_just_started; then
+    echo 'note Vaultwarden has just started and does not answer yet'
+else
+    echo "bad Vaultwarden runs, but $path gives no answer over TLS; see journalctl --user -u $unit"
+fi

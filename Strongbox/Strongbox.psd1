@@ -74,7 +74,15 @@ FunctionsToExport = 'Get-StrongboxSecret', 'Set-StrongboxSecret', 'Remove-Strong
                'Get-StrongboxSecretHeaders', 'Test-Strongbox', 'Get-StrongboxSecretList',
                'Get-StrongboxStaleSecrets', 'Export-StrongboxBackup', 'Import-StrongboxBackup',
                'Initialize-StrongboxSync', 'Push-StrongboxSecret', 'Pull-StrongboxSecret',
-               'Get-StrongboxSyncStatus', 'New-StrongboxPassword'
+               'Get-StrongboxSyncStatus', 'New-StrongboxPassword',
+               'New-StrongboxRecoveryKey', 'Set-StrongboxRecoveryKey',
+               'Invoke-StrongboxBackup', 'Restore-StrongboxBackup',
+               'Send-StrongboxBackupFile', 'Set-StrongboxBackupPlace',
+               'Get-StrongboxHealth', 'Invoke-StrongboxRun', 'Invoke-StrongboxPageAction',
+               'Sync-StrongboxVault', 'Get-StrongboxConflict', 'Resolve-StrongboxConflict',
+               'Get-StrongboxHistory', 'Restore-StrongboxRevision',
+               'New-StrongboxInvite', 'Connect-StrongboxDevice', 'Get-StrongboxDevice',
+               'Revoke-StrongboxDevice', 'Disconnect-StrongboxDevice'
 
 # Cmdlets to export from this module, for best performance, do not use wildcards and do not delete the entry, use an empty array if there are no cmdlets to export.
 CmdletsToExport = '*'
