@@ -8,7 +8,9 @@ export LC_ALL=C
 oldest=$((26 * 3600)) # seconds; the backup runs every hour
 state=${STRONGBOX_HOME-$HOME/.strongbox}/vaultwarden-backup-state.json
 
-[ -e "$HOME/.local/state/strongbox-lapis/vaultwarden/current" ] ||
+is_there() { [ -e "$1" ] || [ -L "$1" ]; }
+is_there "$HOME/.local/state/strongbox-lapis/vaultwarden/current" ||
+    is_there "$HOME/.config/systemd/user/vaultwarden.service" ||
     { echo 'note Vaultwarden is not installed on this device'; exit; }
 [ -e "$state" ] || [ ! -e "$state.broke-off" ] ||
     { echo 'bad the last run of the backup broke off; see journalctl --user -u backup-vaultwarden'; exit; }

@@ -336,6 +336,15 @@ check "it makes one" [ "$(count)" -eq $((files + 1)) ]
 check "in the next hour" run
 check "none" [ "$(count)" -eq $((files + 1)) ]
 files=$(count)
+for day in 1 2 3 4; do
+    edit ".madeAt = \"$(ago '1 day')\""
+    for _ in 1 2 3; do
+        check "day $day without a change: it ends well" run
+        check "day $day: the check is good" health ok
+    done
+    check "day $day: one file" [ "$(count)" -eq $((files + day)) ]
+done
+files=$(count)
 changes() {
     check "$1: it ends well" run
     files=$((files + 1))
@@ -518,7 +527,7 @@ fi
 
 # What systemd runs after a run, with its two ways to write a dollar sign made one.
 after_run() {
-    EXIT_CODE=$1 EXIT_STATUS=$2 sh -c "$(sed -n "s/^ExecStopPost=-sh -c '\(.*\)'\$/\1/p" "$unit" | sed 's/\$\$/$/g')"
+    EXIT_CODE=$1 EXIT_STATUS=$2 sh -c "$(sed -n "s/^ExecStopPost=-sh -c '\(.*\)'\$/\1/p" "$unit" | sed "s/\\\$\\\$/\$/g; s|%h|$HOME|g")"
 }
 check "the unit starts this script with these settings" \
     grep -q '^ExecStart=.* -SettingsFile "%Y/\.\./powershell\.config\.json" -File "%Y/\.\./backup\.ps1"$' "$unit"
@@ -592,6 +601,11 @@ check "another that waits too long fails" fails
 script=$patient
 check "and says why" says 'another backup did not end'
 check "it leaves the verdict to the first" health ok
+if [ -z "$windows" ]; then
+    # Git Bash has no flock.
+    after_run killed TERM
+    check "so does one that is stopped while it waits" health ok
+fi
 kill -KILL "$holder"
 wait "$holder" 2>/dev/null
 rm "$work/held" "$work/age-mode"
