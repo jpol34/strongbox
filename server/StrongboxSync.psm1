@@ -8,4 +8,5 @@ foreach ($file in $private) {
     . $file.FullName
 }
 
-Export-ModuleMember -Function $private.BaseName
+# A file can define several functions, and routes call them from other runspaces.
+Export-ModuleMember -Function *
