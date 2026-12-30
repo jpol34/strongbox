@@ -529,6 +529,63 @@ check "a killed command leaves the unit, which has its own end" kill -0 "$unit"
 kill "$unit"
 check "and that closes them" closed
 
+# The check of an update runs beside the service, on a copy.
+fresh
+start
+service_pid=$pid
+cp -r "$data" "$work/copy"
+mkdir -p "$work/other-set/bin"
+cp "$work/set/bin/"* "$work/other-set/bin/"
+checking=$XDG_RUNTIME_DIR/strongbox-vaultwarden-check
+"$START" --check "$work/other-set" "$work/copy" >"$work/out" 2>"$work/err" &
+pid=$!
+running+=("$pid")
+check "a check tells its port" soon test -s "$checking/open-port"
+port=$(cat "$checking/open-port" 2>/dev/null)
+check "which is not that of the service" [ "$port" != "$fixed" ]
+check "it answers there" soon alive
+check "with the data it was given" sets "DATA_FOLDER=$work/copy"
+check "with the web page of its set" sets "WEB_VAULT_FOLDER=$work/other-set/share/vaultwarden/vault"
+check "with no public address" sets "DOMAIN=https://localhost:$port"
+check "without jobs" sets JOB_POLL_INTERVAL_MS=0
+check "closed to sign-ups" sets SIGNUPS_ALLOWED=false
+check "with the same limit for sign-ins" sets LOGIN_RATELIMIT_MAX_BURST=5
+check "its log is not that of the service" [ -s "$checking/log" ]
+port=$fixed
+check "the service goes on" alive
+port=$(cat "$checking/open-port" 2>/dev/null)
+stop
+check "it ends with a signal" not alive
+check "and leaves no key" [ ! -e "$checking/tls.key" ]
+check "and no port" [ ! -e "$checking/open-port" ]
+check "the service still has its key" [ -s "$opened" ]
+pid=$service_pid
+stop
+check "never on the data of the service" refused --check "$work/other-set" "$data"
+check "and says so" says 'must be a copy'
+ln -s "$data" "$work/link"
+check "also not behind a link" refused --check "$work/other-set" "$work/link"
+check "nor without data" refused --check "$work/other-set" "$work/none"
+check "nor without a set" refused --check "$work/none" "$work/copy"
+check "nor with less" refused --check "$work/other-set"
+before=$(cat "$tls/ca.pem")
+rm "$sealed"*
+check "a check makes no certificate" refused --check "$work/other-set" "$work/copy"
+check "and leaves the one that is there" [ "$(cat "$tls/ca.pem")" = "$before" ]
+
+# An update that was cut off between two renames.
+fresh
+mkdir -p "$data.put-back"
+echo made-up >"$data.put-back/made-up-file"
+check "it starts with the data that was to come back" start
+check "in its place" [ -e "$data/made-up-file" ]
+check "and nowhere else" [ ! -e "$data.put-back" ]
+stop
+mkdir "$data.put-back"
+check "with data in its place it starts too" start
+check "and leaves that data" [ -e "$data/made-up-file" ]
+stop
+
 # The units.
 units=$source/vaultwarden/units
 has() { grep -qxF -- "$2" "$units/$1"; }
