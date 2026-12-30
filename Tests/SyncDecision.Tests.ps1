@@ -308,4 +308,28 @@ Describe 'An input that cannot be' {
         $known = @{ Revision = 5; EnvelopeHash = 'five'; IsRemoval = $false; HeldBase = $null }
         Get-Action $all.Record $server $known | Should -BeExactly 'equal'
     }
+
+    It 'counts an item as rewound when the history that the server shows is empty: <Name>' -ForEach @(
+        @{ Name = 'a greater revision'; Revision = 9; EnvelopeHash = 'nine'; Base = 'theirs'; Action = 'conflict' }
+        @{ Name = 'another envelope of the last seen revision'; Revision = 5; EnvelopeHash = 'other'; Base = 'theirs'; Action = 'conflict' }
+        @{ Name = 'the last seen envelope, with the same content'; Revision = 5; EnvelopeHash = 'five'; Base = 'mine'; Action = 'equal' }
+        @{ Name = 'nothing'; Revision = 0; EnvelopeHash = $null; Base = $null; Action = 'conflict' }
+    ) {
+        $known = New-Known 5 'five' $false 'mine'
+        foreach ($empty in @(), [Collections.Generic.List[object]]::new()) {
+            $server = [pscustomobject]@{ Revision = [long]$Revision; EnvelopeHash = $EnvelopeHash; Base = $Base; IsRemoval = $false; History = $empty }
+            $answer = Resolve-StrongboxSyncAction -Record $null -Server $server -Known $known
+            $answer.Action | Should -BeExactly $Action
+            $answer.Reason | Should -BeExactly "'none' / 'Rewound'"
+        }
+    }
+
+    It 'knows the states as the document describes them' {
+        $document = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..' 'docs' 'SYNC-API.md'))
+        foreach ($sentence in "- **Rewound:** the server's revision is below the one this device last saw, or the server's history does not hold the same envelope.",
+            '- **Nothing:** no envelope, and this device never saw one.',
+            'and the `envelopeHash` tells whether that is still the last seen one, not the revision.') {
+            $document.Contains($sentence, [StringComparison]::Ordinal) | Should -BeTrue -Because $sentence
+        }
+    }
 }

@@ -53,7 +53,9 @@ function Resolve-StrongboxSyncAction {
     $serverHash = Get-StrongboxSyncField $Server Server EnvelopeHash text
     $serverBase = Get-StrongboxSyncField $Server Server Base text
     $serverRemoval = Get-StrongboxSyncField $Server Server IsRemoval flag
-    $history = Get-StrongboxSyncField $Server Server History any
+    # Read from the field itself, because a function returns an empty list as null.
+    $null = Get-StrongboxSyncField $Server Server History any
+    $history = $Server.History
 
     if (($knownRevision -eq 0) -ne ($null -eq $knownHash)) { Stop-Unfit 'Known.Revision and Known.EnvelopeHash do not go together.' }
     if ($knownRevision -eq 0 -and $knownRemoval) { Stop-Unfit 'Known.IsRemoval is set where nothing was seen.' }
