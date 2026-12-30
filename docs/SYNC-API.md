@@ -30,7 +30,7 @@ The server listens on `127.0.0.1` only. Other devices reach it through a proxy t
 - **Stopped devices.** The token of a stopped member works for `GET /v2/list` only. Every other route that needs a token answers it with 403 `stopped`.
 - **Failed sign-ins.** An answer 401 counts as a failure of the sender's address, which is the header `CF-Connecting-IP` when present and else the address of the connection. After 10 failures within 10 minutes, the server gives 429 in place of 401 to that address until 10 minutes have passed since the first of them. The token, or the owner's signature on a list, is checked first, and what is valid passes whatever the count says. So nobody can shut a member out by failing at its address. A 429 is not counted. The server keeps the counts of 1,000 addresses. For one more it drops the one whose first failure is the oldest.
 - **Body size.** The server reads a body up to its limit and refuses a longer one: 65,536 bytes for `POST /v2/invites`, `POST /v2/join` and `PUT /v2/devices/:id/health`, and 1 MB (1,048,576 bytes) for all others.
-- **Size of an envelope.** The size of a content is the number of bytes of its normal form, where each `"` and `\` of its texts counts as 2 and each control character (U+0000 to U+001F) of its texts as 6. It is at most 64,000. The `ciphertext` of an item or a kept content has at most 72,000 bytes, which holds such a content with its `settles`, and that of a conflict envelope at most 750,000. The server refuses more with 413. "A content that is too large" under "What a device sends" says what a device does with one.
+- **Size of an envelope.** The size of a content is the number of bytes of its normal form, with name and project in the spelling as saved, and of its `lastRotated` and `changedAt`. Each `"` and `\` of its texts counts as 2 and each control character (U+0000 to U+001F) as 6. The size is at most 64,000. The `ciphertext` of an item or a kept content has at most 72,000 bytes, which holds such a content with its `settles`, and that of a conflict envelope at most 750,000. The server refuses more with 413. "A content that is too large" under "What a device sends" says what a device does with one.
 - **Room of a device.** For each device ID the server stores at most 100,000,000 bytes of envelopes and at most 1,000 new items, which are envelopes stored with `expectedRevision` 0. It counts every envelope that came with the token of that ID and is still stored, as JSON text. Beyond either number it answers 507 and stores nothing of the request. What a device stores takes no room of another. A pick stores what only an open conflict envelope holds in the room of the device on which it is made. Lists, stops, invites and health reports need no room.
 - **Pages.** `GET /v2/items`, `GET /v2/items/:itemId/history` and `GET /v2/conflicts` answer in pages. A page ends with the entry that brings it to 1,000,000 bytes or more. Its `next` is null on the last page, and else a text that gives the page after it when it is sent back as `?after=<next>`. The entries stand in a fixed order: by item ID, by entry number, and by item ID and then device ID. What the server does not hold is known only when the last page was read. When a page with a `next` has no entry, or a `next` comes twice, the run ends.
 - **Answers.** A client reads at most 4 MB of an answer. A longer one counts as no answer.
@@ -269,8 +269,8 @@ An item, and a content that is only kept:
 - A removal is a **tombstone**: `deleted` is true, and `value` and `notes` are missing.
 - `recordId` names the change record that made the revision. In a payload of kind `kept` it is null, because a kept content is no accepted change.
 - `settles` is empty but for a revision that decides a conflict. In a payload of kind `kept` it is always empty.
-- `usedBy` is a list of texts, `rotationDays` a whole number, the other notes are texts. Any of them may be null or missing.
-- `lastRotated` and `changedAt` are shown to people and play no part in any decision. Either may be null.
+- `usedBy` is a list of texts, none of them empty, `rotationDays` a whole number, the other notes are texts. Any of them may be null or missing. A sender leaves out the empty entries that its device holds.
+- `lastRotated` and `changedAt` are texts of at most 40 characters, whose form a reader does not check. They are shown to people and play no part in any decision. Either may be null, and a sender gives null for a longer one.
 
 In the JSON of a payload only `"`, `\` and the characters U+0000 to U+001F are escaped, and no blanks stand between its parts.
 
@@ -715,7 +715,7 @@ Statuses: 200, 400, 401, 403, 429, 500, 503.
 - Before a new change, the write of the newest open record is finished when the device holds what a stop between its steps leaves: the content before, or the new value with no notes in the vault or the new ones, or no value after a removal, each beside the manifest entry from before. Where no value was there before, that entry is missing or the new one. Anything else was written past Strongbox, stays, and is the content before the new change.
 - On a device that has not joined, a record is done when the vault and the manifest hold it, unless an open record of the item waits.
 
-**A content that is too large** is refused when it is saved, before its record is made. The device can hold one all the same, such as a value written past Strongbox. It names the item and shows that content, whether it stands in the vault, in a record or in a conflict. Until a person discards it, the device sends no revision and no kept envelope of this item, and its conflict envelope leaves the content out. Discarding takes this content away and nothing else. When a record goes with it, the record after it takes over what that one was based on, and every other value in it is known or kept in a conflict first. The vault then gets what belongs there.
+**A content that is too large** is refused when it is saved, before its record is made. The device can hold one all the same, such as a value written past Strongbox. It names the item and shows that content, whether it stands in the vault, in a record or in a conflict. Until a person discards it, the device sends no revision and no kept envelope of this item, and its conflict envelope leaves the content out. Discarding takes this content away and nothing else. While the item has an open conflict, its sets and removals join that first. When a record goes with it, the record after it takes over what that one was based on, every other value in it is known or kept in a conflict, and the vault gets what belongs there, all in one step with a plan.
 
 **Every run compares every item.** A device fetches all envelopes, and the history of each item that is not as last seen, has an open record or conflict, or is held on the device otherwise than the server has it.
 
@@ -740,10 +740,10 @@ A record is a set, a removal or a **pick**, which decides a conflict. It is base
 | Action | Meaning |
 |---|---|
 | `none` | Nothing is sent, and nothing new is taken |
-| `take` | The server's content goes to the device, and then its revision becomes the last seen |
+| `take` | The server's content goes to the device, and its revision becomes the last seen |
 | `send` | `PUT` with the next revision. A 409 is an ordinary answer: the device reads the history of the item again, and the table is asked with the envelope that the answer holds. After three of them for one item in a run its records wait for the next run |
 | `equal` | Both sides agree. The server's revision becomes the last seen, and nothing is sent. Where the server has nothing, the last seen becomes 0 |
-| `conflict` | Both contents are kept, and a person picks. On a rewound item the server's revision then becomes the last seen |
+| `conflict` | Both contents are kept, and a person picks. On a rewound item the server's revision becomes the last seen |
 | `ask-again` | The pick is not sent. Its values stay an open conflict, and the person is asked again |
 
 - While an item has an open conflict, a set or a removal joins it and is not sent.
@@ -753,7 +753,7 @@ A record is a set, a removal or a **pick**, which decides a conflict. It is base
 
 **Known contents.** A content is known when it stands among the revisions this device took or sent whose envelopes the server's history holds now, in the server's history, in an open record or in the item's open conflict. Its value is known when its `valueBase` stands there. In the history that needs an envelope that opens, whether or not it counts. A revision whose envelope the history lacks stays on the device's own list, because the server may only hide it, and makes nothing known until it is there again.
 
-**What goes along.** Before a record is dropped or a content is written over, each value in it is known apart from that record, or is kept in a conflict. Therefore:
+**What goes along.** When a record is dropped or a content is written over, each value in it is known apart from that record, or is kept in a conflict. Therefore:
 
 - A record remembers what the device held before the change. If that is not known otherwise, it goes along in `alsoKeep`.
 - An unknown value that was written past Strongbox is not sent as a revision. It becomes an open conflict.
@@ -762,17 +762,18 @@ A record is a set, a removal or a **pick**, which decides a conflict. It is base
 **What a device holds in the end.** After its records and conflicts, each item is made equal, notes and manifest entry included, to what belongs on the device: the content of its newest open record, else the kept value that is in force, else the server's content.
 
 - A known content is written over. An item that vanished is put back. A removed one that is there again is removed.
-- An unknown content goes where "What goes along" says before it is written over.
+- An unknown content goes where "What goes along" says.
 - Where the server has nothing under the name and no kept value is in force, the device keeps what it holds.
-- **The vault is written before the last seen.** A run that breaks off between the two finds the newer content again, and a change saved meanwhile meets it as a `conflict`. In the other order that change would be based on a content that the device never held, and would replace it without a question.
 
-**A stop at any point does no harm.** A device handles one item in steps, and each step can be done twice. A value is kept or in the history before it is written over, and a record is deleted last.
+**One step for one item.** What a run changes on the device for one item, up to the next revision that it has to send, is one step: the vault entry with its notes and its manifest entry, the last seen, the conflict and the records that are done. Kept envelopes that the step needs are sent first, and when they cannot be, nothing of it happens. Then, under the lock that every change of the vault takes, and in which no request is made, the device checks that the item is as the run read it, and else looks at it anew. It writes a **plan** with each part as it was and as it becomes, carries it out, the last seen last, and removes it.
+
+Whoever takes the lock next, for a save, a pick, a run, a new list, joining, leaving or discarding, first finishes a plan that is there. Doing it twice gives the same. When a part is neither as it was nor as it becomes, nor a vault entry written in part, a writer past Strongbox or a backup changed it. Then only the kept values in the plan join the conflict, and the next run looks at the item anew. A plan names its vault, and it is kept and encrypted like the change records. A save needs none, because its record is one.
 
 ## Conflicts
 
 A device stores each of its open conflicts with `PUT /v2/conflicts/:itemId` and clears it with `DELETE` once it is closed. After each run the server holds the same conflicts of this device as the device itself. Before choice 0 is replaced, a value in it that the history of the item does not hold in an envelope that opens becomes a kept value.
 
-**In force** on a device is the server's content, but for two cases: the content that the action `conflict` kept, and a value written past Strongbox where the server has nothing under the name. When that kept value closes, the server's content is in force again.
+**In force** on a device is the server's content, or the newest of these kept values: the content that the action `conflict` kept, a set or a removal that joined the conflict, a value written past Strongbox where the server has nothing under the name, and after leaving the content of that server when it was in force. When that kept value closes, the server's content is in force again.
 
 When not all choices find a place in the envelope, the oldest kept values are left out. They stay open on their device, which says how many there are, and they are shown once the others are settled. There too a pick settles only what was shown.
 
@@ -793,10 +794,10 @@ Any valid token can store an envelope that no device can open, and it stays the 
   1. this device's own side: the content of its newest open record, a removal included, else the value it holds, else a removal if it last saw a tombstone
   2. the content of the highest revision in the history that opens and counts, whatever this device last saw, with its maker and its `updatedAt`. When a lying server let two have that number, both
   3. the choices of this device's open conflict of the item
-  4. what opens and does not count: the current envelope, then every other revision in the history that is not below that of 2, the earliest first. Each is marked as written by a removed device, and none is the default. When nothing else is there, a removal comes before them, and it is not the default either.
+  4. what opens and does not count: the current envelope, then every other revision in the history that is not below that of 2, the earliest first. Each is marked as written by a removed device, and none is the default. That holds for a content of 1 to 3 too when it stands here, also when this device holds it. When nothing else is there, a removal comes before them, and it is not the default either.
 - At most 100 choices are shown, and the device says how many more there are. Those of 3 stay open, and those of 4 stand in the history.
 - Without any of these the device offers no choice. The item is listed by its item ID, and a person can set it aside. It then leaves the conflict list of this device and is no fault. Nothing is sent, the envelope stays on the server, and the item comes back when another envelope takes its place, when it opens, or when there is something to choose, such as a value saved since. The device remembers the `envelopeHash` for this.
-- A pick writes the chosen content as an ordinary revision, with `settles` and `alsoKeep` as above and `expectedRevision` set to the revision that is shown this way. The table under "What a device sends" is not asked for it. After a 409 nothing is stored and the person is asked again. That envelope stays in the history, so a device that has its key can still open it there.
+- A pick writes the chosen content as an ordinary revision, with `settles` and `alsoKeep` as above and `expectedRevision` set to the revision that is shown this way. The table under "What a device sends" is not asked for it. Once stored, it is taken like any newer value, in one step. After a 409 nothing is stored and the person is asked again. That envelope stays in the history, so a device that has its key can still open it there.
 - Without a pick nothing is sent.
 - Each device finds this by itself. It is not stored as a conflict envelope.
 
@@ -804,7 +805,7 @@ Any valid token can store an envelope that no device can open, and it stays the 
 
 A device that has joined makes a record based on nothing for each item in its vault that has no open record, and the table above does the rest: the same content is `equal`, and another content or a tombstone is a `conflict`. So an item that was removed while a device was away is never sent again by itself. All these records are there before any item is sent: a run that broke off among them goes on with them first.
 
-A device that leaves asks the server nothing. It keeps its vault, its open records, which are then based on nothing, and its conflicts. The server's content in such a conflict becomes one of the kept values, a removal only when it was in force, and it stays in force when it was. The mark up to which the device has looked for picks is cleared. Its token, its keys and its list serve no longer. A cleared mark closes nothing by picks, and the first comparison after joining sets it to the server's revision. A new join gives a new device ID and new key pairs. The old ID stays a member until a list removes it. When no member is left that can add the device, it begins a new vault. When the device joins another vault, its items have other IDs there, and so do its conflicts.
+A device that leaves asks the server nothing. It keeps its vault, its open records, which are then based on nothing, and its conflicts. The server's content in such a conflict becomes one of the kept values, a removal only when it was in force, and it stays in force when it was. The mark up to which the device has looked for picks is cleared. Its token, its keys and its list serve no longer. They go last, so a leaving that broke off is done again. A cleared mark closes nothing by picks, and the first comparison after joining sets it to the server's revision. A new join gives a new device ID and new key pairs. The old ID stays a member until a list removes it. When no member is left that can add the device, it begins a new vault. When the device joins another vault, its items have other IDs there, and so do its conflicts.
 
 The history does not come along into a new vault, and a device that has left holds no key to the old one. Values, open records and conflicts do come along. So a person brings back what they want from the history before the last device leaves.
 
@@ -838,7 +839,7 @@ The history does not come along into a new vault, and a device that has left hol
 | A pick, whoever made it, closes no value that the history lacks | "Conflicts" |
 | A pick replaces no value that the device can read without showing it, or saying how many it left out | "Conflicts"; "An envelope that does not open" |
 | A change that was not sent yet is not overwritten | "What a device sends", the table and known contents |
-| Nothing is overwritten silently, as long as the server is honest | "Revisions and history", compare and store; "What a device sends", the table and what a device holds in the end |
+| Nothing is overwritten silently, as long as the server is honest | "Revisions and history", compare and store; "What a device sends", the table and one step for one item |
 | A removal of an item is remembered, and no revision number is used twice | "Revisions and history", compare and store |
 | The server and the proxy cannot read names, projects or values of secrets | "Item ID", "Envelope" |
 | Stored data offers no passphrase to guess, because every key is random | "Keys" |
@@ -878,7 +879,7 @@ What an honest device can miss:
 - A device that slept through a removal, or from which the server withholds it, goes on trusting the removed device until it gets the list.
 - A removal is forgotten when the server was restored to before it and no device names it any more, neither in its list nor among its former members, or only one that the list that counts does not know. After a restore the owner looks at the members and removes again whom they miss there.
 - A device that has used up its own room stores nothing more. Its records and conflicts stay open on it. The way out is one list, made on another member, that removes it and adds it anew, with a new ID. When there is no other member, another device joins first.
-- When a part of a device is put back from a backup, what only that part held since is lost: an open record, a kept value, or a vault key whose list stands nowhere else. A change that is saved there before the next run can replace a newer content of the server without a question. That content stands in the history.
+- When a part of a device is put back from a backup, what only that part held since is lost: an open record, a kept value, the plan of a step that broke off, or a vault key whose list stands nowhere else. A change that is saved there before the next run can replace a newer content of the server without a question. That content stands in the history. A plan that is put back alone replaces nothing newer, but a value that was settled can be asked about again.
 - A content that is too large is not synced. It stays on its device, and the later changes of its item wait there with it, until a person discards it.
 - An item whose current envelope no device can open, and for which no device has a side of its own, stays on the server. A person sets it aside on each device.
 
