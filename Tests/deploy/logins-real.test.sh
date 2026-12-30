@@ -10,11 +10,11 @@ set=$(readlink -e "$HOME/.local/state/strongbox-lapis/vaultwarden/current") ||
     { echo '  install.sh vaultwarden has not run here'; exit 1; }
 
 work=$(mktemp -d) || exit 1
-trap 'rm -rf "${work:?}"' EXIT
-mkdir "$work/tools" "$work/run"
-chmod 700 "$work/run"
+run=$(mktemp -d -p /dev/shm) || { rm -rf "${work:?}"; exit 1; }
+trap 'rm -rf "${work:?}" "${run:?}"' EXIT
+mkdir "$work/tools"
 cp -r "$source" "$work/lapis"
-export HOME=$work/home XDG_RUNTIME_DIR=$work/run
+export HOME=$work/home XDG_RUNTIME_DIR=$run
 state=$HOME/.local/state/strongbox-lapis/vaultwarden
 mkdir -p "$state" "$HOME/.config/strongbox-lapis"
 ln -s "$set" "$state/current"
@@ -159,24 +159,36 @@ def api(path, body=None, token=None, form=None, method=None, port=PORT, address=
         return text
 
 
-def keys_from(master):
+def keys_from(master, email=EMAIL):
     """The hash that signs in, and the key that wraps the key of the vault."""
-    key = hashlib.pbkdf2_hmac("sha256", master.encode(), EMAIL.encode(), 600000)
+    key = hashlib.pbkdf2_hmac("sha256", master.encode(), email.encode(), 600000)
     stretched = b"".join(hmac.new(key, word + b"\x01", hashlib.sha256).digest() for word in (b"enc", b"mac"))
     return b64(hashlib.pbkdf2_hmac("sha256", key, master.encode(), 1)), stretched
 
 
-def password_sign_in(master_hash, address="198.51.100.9", **more):
+def password_sign_in(master_hash, address="198.51.100.9", email=EMAIL, **more):
     return api("/identity/connect/token", address=address, form={
-        "username": EMAIL, "password": master_hash, "grant_type": "password", "client_id": "web",
+        "username": email, "password": master_hash, "grant_type": "password", "client_id": "web",
         "scope": "api offline_access", "device_identifier": "00000000-0000-4000-8000-000000000001",
         "device_name": "made-up", "device_type": "9", **more})["access_token"]
 
 
-def body_of(login):
-    return {"type": 1, "name": encrypt(user_key, login["name"]), "notes": encrypt(user_key, login.get("notes")),
+def body_of(login, key=None):
+    key = key or user_key
+    return {"type": 1, "name": encrypt(key, login["name"]), "notes": encrypt(key, login.get("notes")),
             "favorite": False, "reprompt": 0,
-            "login": {part: encrypt(user_key, login.get(part)) for part in ("username", "password", "totp")}}
+            "login": {part: encrypt(key, login.get(part)) for part in ("username", "password", "totp")}}
+
+
+def register(email, master_hash, wrapping, key, port):
+    private = openssl("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048")
+    public_der = openssl("pkey", "-pubout", "-outform", "DER", given=private)
+    private_der = openssl("pkcs8", "-topk8", "-nocrypt", "-outform", "DER", given=private)
+    proof = api("/identity/accounts/register/send-verification-email", {"email": email, "name": "Made Up"}, port=port)
+    api("/identity/accounts/register/finish", {
+        "email": email, "emailVerificationToken": proof, "kdf": 0, "kdfIterations": 600000,
+        "masterPasswordHash": master_hash, "key": encrypt(wrapping, key),
+        "keys": {"publicKey": b64(public_der), "encryptedPrivateKey": encrypt(key, private_der)}}, port=port)
 
 
 def change(login):
@@ -203,14 +215,7 @@ stop_server()
 opened, open_port = start_server(open_signups=True)
 master_hash, wrapping = keys_from(MASTER)
 user_key = os.urandom(64)
-private = openssl("genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048")
-public_der = openssl("pkey", "-pubout", "-outform", "DER", given=private)
-private_der = openssl("pkcs8", "-topk8", "-nocrypt", "-outform", "DER", given=private)
-register = api("/identity/accounts/register/send-verification-email", {"email": EMAIL, "name": "Made Up"}, port=open_port)
-api("/identity/accounts/register/finish", {
-    "email": EMAIL, "emailVerificationToken": register, "kdf": 0, "kdfIterations": 600000,
-    "masterPasswordHash": master_hash, "key": encrypt(wrapping, user_key),
-    "keys": {"publicKey": b64(public_der), "encryptedPrivateKey": encrypt(user_key, private_der)}}, port=open_port)
+register(EMAIL, master_hash, wrapping, user_key, open_port)
 opened.wait(60)
 server = start_server()[0]
 token = password_sign_in(master_hash)
@@ -222,7 +227,7 @@ for number in range(1, 201):
     if number % 4 == 1:
         login["totp"] = base64.b32encode(os.urandom(20)).decode()
     logins.append(login)
-target, longer, one_twin, other_twin, dashed, noted, bare, gone, odd = logins[0], *logins[1:9]
+target, longer, one_twin, other_twin, dashed, noted, bare, gone, odd, cut = logins[0], *logins[1:10]
 longer["name"] = target["name"] + " old"
 one_twin["name"] = other_twin["name"] = "made-up-twin"
 dashed["name"] = "--field"
@@ -230,6 +235,7 @@ noted["notes"] = "made-up-ghost"
 bare["password"] = bare["username"] = None
 bare.pop("totp", None)
 odd["name"] = "it's; a \"name\" \u00fc"
+cut["password"] = "made-up\0" + secrets.token_hex(10)
 odd["password"] += " \\n %s \"'$x` \u00fc\u20ac\U0001f511\t\n"
 for login in logins:
     hidden += [login[part] for part in ("username", "password", "totp") if login.get(part)]
@@ -345,6 +351,8 @@ answer = Answer("get", "--fresh", target["name"])
 check("without the session file", answer.gives(target["password"]), answer)
 answer = Answer("get", odd["name"])
 check("a value with signs, letters outside ASCII and a line break at its end", answer.gives(odd["password"]), answer)
+answer = Answer("get", cut["name"])
+check("a value with a zero byte is not cut off", answer.ends(1, "zero byte"), answer)
 answer = Answer("get", target["id"].upper())
 check("an ID", answer.gives(target["password"]), answer)
 answer = Answer("get", "--", dashed["name"])
@@ -400,9 +408,11 @@ answer = Answer("get", "--fresh", target["name"])
 check("and with --fresh", answer.ends(4, "does not answer"), answer)
 
 # The same as a unit, whose stderr goes to the journal.
+UNIT = "made-up-logins-%s" % secrets.token_hex(4)
 real = {"PATH": os.environ["PATH"], "XDG_RUNTIME_DIR": "/run/user/%d" % os.getuid()}
-unit = subprocess.run(["systemd-run", "--user", "--wait", "--collect", "--quiet", "-p", "StandardOutput=null",
-                       f"--setenv=HOME={HOME}", f"--setenv=XDG_RUNTIME_DIR={RUNTIME}", LANE / "logins", "get", target["name"]],
+unit = subprocess.run(["systemd-run", "--user", "--wait", "--collect", "--quiet", "--unit", UNIT,
+                       # stderr goes where stdout goes, unless it is told otherwise.
+                       "-p", "StandardOutput=null", "-p", "StandardError=journal", f"--setenv=HOME={HOME}", f"--setenv=XDG_RUNTIME_DIR={RUNTIME}", LANE / "logins", "get", target["name"]],
                       env=real, capture_output=True, text=True)
 check("a unit reads too", unit.returncode == 0, unit.stderr)
 
@@ -431,9 +441,93 @@ check("a wrong API key was tried once: %d of 5 left" % left, refused and left ==
 seal("bw-client-secret", client_secret)
 restart_server()
 
-# A new master password. The server ends every sign-in with it.
 answer = Answer("get", target["name"])
 check("sealed again it reads", answer.gives(target["password"]), answer)
+
+# The API key is changed on the server while a copy made with the old one is kept.
+client_secret = api("/api/accounts/rotate-api-key", {"masterPasswordHash": master_hash}, token)["apiKey"]
+hidden.append(client_secret)
+before = target["password"]
+change(target)
+answer = Answer("get", target["name"])
+check("a changed API key that is not sealed yet", answer.old(before, "refuses the API key"), answer)
+seal("bw-client-secret", client_secret)
+answer = Answer("get", target["name"])
+check("sealed, it gives the new value with no other step", answer.gives(target["password"]), answer)
+answer = Answer("get", "--fresh", target["name"])
+check("also with --fresh", answer.gives(target["password"]), answer)
+seal("bw-client-secret", "made-up-wrong")
+answer = Answer("get", target["name"])
+check("a wrong one in its place: the copy with a warning", answer.old(target["password"], "refuses the API key"), answer)
+seal("bw-client-secret", client_secret)
+restart_server()
+
+# Another account, while the first one is still there.
+other_email = "made-up-%s@example.com" % secrets.token_hex(4)
+other_master = "made-up-master-" + secrets.token_hex(12)
+other_hash, other_wrapping = keys_from(other_master, other_email)
+other_key = os.urandom(64)
+hidden += [other_email, other_master]
+# Sign-ups open only where there is no account, so it is made in a data folder of its own.
+stop_server()
+DATA, first_data, other_data = [HOME / ".local/share/strongbox-lapis" / name for name in ("vaultwarden", "first", "other")]
+DATA.rename(first_data)
+opened, open_port = start_server(open_signups=True)
+register(other_email, other_hash, other_wrapping, other_key, open_port)
+opened.wait(60)
+DATA.rename(other_data)
+first_data.rename(DATA)
+subprocess.run([SET + "/bin/sqlite3", "-batch", "-init", "/dev/null", DATA / "db.sqlite3", f"ATTACH '{other_data}/db.sqlite3' AS other",
+                "INSERT INTO users SELECT * FROM other.users"], check=True)
+shutil.rmtree(other_data)
+server = start_server()[0]
+other_token = password_sign_in(other_hash, email=other_email)
+other_login = {"name": target["name"], "username": None, "password": "made-up-password-" + secrets.token_hex(10)}
+api("/api/ciphers", body_of(other_login, other_key), other_token)
+other_id = "user." + api("/api/accounts/profile", token=other_token)["id"]
+other_secret = api("/api/accounts/api-key", {"masterPasswordHash": other_hash}, other_token)["apiKey"]
+hidden += [other_login["password"], other_id, other_secret]
+answer = Answer("get", target["name"])
+check("the first account", answer.gives(target["password"]), answer)
+seal("bw-client-id", other_id)
+answer = Answer("get", target["name"])
+check("half of another account: nothing of the first", answer.ends(1, "refuses the API key"), answer)
+seal("bw-client-secret", other_secret)
+seal("bw-master-password", other_master)
+answer = Answer("get", target["name"])
+check("another account gives its own value", answer.gives(other_login["password"]), answer)
+seal("bw-client-id", client_id)
+seal("bw-client-secret", client_secret)
+seal("bw-master-password", MASTER)
+restart_server()
+answer = Answer("get", target["name"])
+check("and back", answer.gives(target["password"]), answer)
+
+# The state that a clock leaves which was an hour ahead at the last sync and is then set back. The
+# clock of this machine stays as it is: the time that bw keeps is moved, and the mark of `logins`.
+def move_last_sync():
+    file = SESSION / "data/data.json"
+    data = json.loads(file.read_text())
+    keys = [key for key in data if key.endswith("_sync_lastSync") and data[key]]
+    for key in keys:
+        data[key] = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() + 3600))
+    file.write_text(json.dumps(data))
+    return len(keys)
+
+
+moved = move_last_sync()
+check("bw keeps the time of its last sync", moved == 1, moved)
+before = target["password"]
+change(target)
+answer = Answer("get", target["name"])
+check("bw alone does not see a change after the clock was set back", answer.gives(before), answer)
+move_last_sync()
+mark = SESSION / "clock"
+mark.write_text("%d\n" % (int(mark.read_text()) + 360000))
+answer = Answer("get", target["name"])
+check("logins sees it and gives the new value", answer.gives(target["password"]), answer)
+
+# A new master password. The server ends every sign-in with it.
 restart_server()
 new_master = "made-up-second-" + secrets.token_hex(12)
 new_hash, new_wrapping = keys_from(new_master)
@@ -488,7 +582,10 @@ check("what it said holds no value", not any(value in text.encode() for text in 
 if subprocess.run(["sudo", "-n", "journalctl", "--sync"], capture_output=True).returncode == 0:
     journal = subprocess.run(["sudo", "-n", "journalctl", "-a", "--no-pager", f"--since=@{int(BEGAN)}"],
                              capture_output=True).stdout
-    check("the journal has the warning of the unit", b"may be old, last read" in journal)
+    of_unit = subprocess.run(["sudo", "-n", "journalctl", "-a", "--no-pager", f"_SYSTEMD_USER_UNIT={UNIT}.service", "+",
+                              f"USER_UNIT={UNIT}.service"], capture_output=True, text=True, errors="replace")
+    check("the journal has the warning of the unit", b"may be old, last read" in journal
+          and "may be old, last read" in of_unit.stdout, "; it has: " + of_unit.stdout[-2000:] + of_unit.stderr[-500:])
     check("and no value", not any(value in journal for value in patterns))
 else:
     print("  the journal was not searched: this user may not read all of it")

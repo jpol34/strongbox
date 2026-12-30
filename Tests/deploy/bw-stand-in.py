@@ -1,8 +1,9 @@
 #!/usr/bin/python3
 # Stands in for bw 2026.11.2 and the Vaultwarden behind it. It lies in <work>/set/bin, and the server
 # is the file <work>/server.json. The texts and exit codes are those that the real ones gave in the
-# proof of T0.6. What bw must never be given is written to <work>/complaints.
-import base64, fcntl, hashlib, json, os, pathlib, sys, time
+# proof of T0.6. What bw must never be given is written to <work>/complaints. <work>/clock holds how many
+# seconds the clock of this device is ahead. The server has it too, and a second account in "second".
+import base64, fcntl, hashlib, json, os, pathlib, resource, sys, time
 
 work = pathlib.Path(__file__).resolve().parents[2]
 arguments, environment = sys.argv[1:], dict(os.environ)
@@ -44,6 +45,9 @@ if not folder.is_relative_to(environment["XDG_RUNTIME_DIR"]):
 data_file = folder / "data.json"
 server_file = work / "server.json"
 server = json.loads(server_file.read_text())
+now = time.time() + int((work / "clock").read_text())
+if resource.getrlimit(resource.RLIMIT_CORE) != (0, 0):
+    complain("a crash of bw would leave its memory in a file")
 time.sleep(server.get("slow", 0))
 
 
@@ -81,12 +85,18 @@ def reach(path):
     """Ends when the server gives no answer to anything."""
     if server["state"] == "hangs":
         time.sleep(1000)
-    if server["state"] == "down" or data.get("server") != server["address"]:
+    down = server["state"] == "down" or server["state"] == "down after the sign-in" and "token" not in path
+    if down or data.get("server") != server["address"]:
         address = data.get("server", "https://vault.bitwarden.com")
         failed = f"FetchError: request to {address}{path} failed, reason: \n"
         end(1, error=(f"Unable to fetch ServerConfig from {address}/api " + failed if "token" in path else "Syncing failed: ") + failed)
-    if not os.access(environment.get("NODE_EXTRA_CA_CERTS", ""), os.R_OK):
-        end(1, error="unable to verify the first certificate")
+    if server["state"] == "certificate" or not os.access(environment.get("NODE_EXTRA_CA_CERTS", ""), os.R_OK):
+        end(1, error=f"FetchError: request to {data['server']}{path} failed, reason: unable to verify the first certificate")
+
+
+def account_of(client_id):
+    second = server.get("second", {})
+    return second if client_id == second.get("client_id") else server
 
 
 def sign_in(client_id, client_secret, refresh=False):
@@ -100,13 +110,16 @@ def sign_in(client_id, client_secret, refresh=False):
     server_file.write_text(json.dumps(server))
     if not client_id.startswith("user"):
         end(1, error="Invalid API Key; Organization API Key currently not supported")
-    if client_id != server["client_id"] or client_secret != server["client_secret"]:
+    account = account_of(client_id)
+    if client_id != account["client_id"] or client_secret != account["client_secret"]:
         end(1, error=(begin % 400 if begin else "") + "Incorrect client_secret")
+    if server["state"] == "hangs after the sign-in":
+        time.sleep(1000)
 
 
-def fetch():
-    data.update(revision=server["revision"], master=hashed(server["master"]), stamp=hashed(server["master"]),
-                logins=lock_up(server["master"], server["logins"]))
+def fetch(account):
+    data.update(last_sync=now, master=hashed(account["master"]), stamp=hashed(account["master"]),
+                logins=lock_up(account["master"], account["logins"]))
     data["wrapped"] = None
 
 
@@ -140,30 +153,37 @@ elif arguments == ["login", "--apikey"]:
         end(1, error="You are already logged in as made-up@example.com.")
     reach("/identity/connect/token")
     sign_in(environment["BW_CLIENTID"], environment["BW_CLIENTSECRET"])
-    fetch()
+    fetch(account_of(environment["BW_CLIENTID"]))
     data.update(client_id=environment["BW_CLIENTID"], client_secret=environment["BW_CLIENTSECRET"])
     if server["state"] == "brings no logins":
-        data.update(revision=None, logins=lock_up(server["master"], []))
+        data.update(last_sync=0, logins=lock_up(server["master"], []))
     save()
     end(0, "You are logged in!\n\nTo unlock your vault, use the `unlock` command. ex:\n$ bw unlock")
-elif command == "sync" and len(arguments) == 1:
+elif arguments in (["sync"], ["sync", "--force"]):
     answer_signed_in()
     reach("/api/accounts/revision-date")
     if server["state"] == "brings no logins":
         end(1, error="Syncing failed: An error has occurred.")
-    if data["revision"] != server["revision"]:
+    account = account_of(data["client_id"])
+    # bw compares the time of the last change with its own clock at the last sync.
+    if account["changed"] > data["last_sync"] or "--force" in arguments:
         sign_in(data["client_id"], data["client_secret"], refresh=True)
-        if data["stamp"] != hashed(server["master"]):
+        if data["stamp"] != hashed(account["master"]):
             data = {"server": data["server"]}
             save()
             end(1, error="Syncing failed: Error: " + server.get("signs_out_with", "Stamp has changed"))
         wrapped = data["wrapped"]
-        fetch()
+        fetch(account)
         data["wrapped"] = wrapped
-        save()
+    data["last_sync"] = now
+    save()
+    if server["state"] == "hangs after the sync":
+        time.sleep(1000)
     end(0, "Syncing complete.")
 elif arguments == ["unlock", "--passwordenv", "BW_PASSWORD", "--raw"]:
     answer_signed_in()
+    if server["state"] == "broken":
+        end(1, error="An unexpected error")
     if hashed(environment["BW_PASSWORD"]) != data["master"]:
         end(1, error="ERROR bitwarden_crypto::keys::master_key: error=The decryption operation failed\n"
                      "Cryptography error, The decryption operation failed")

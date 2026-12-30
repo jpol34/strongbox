@@ -6,20 +6,23 @@ source=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../deploy/lapis" && pwd) || exit 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd) || exit 1
 
 work=$(mktemp -d) || exit 1
+run=$(mktemp -d -p /dev/shm) || { rm -rf "${work:?}"; exit 1; }
 watcher=''
 clean_up() {
     [ -z "$watcher" ] || kill "$watcher" 2>/dev/null
-    rm -rf "${work:?}"
+    rm -rf "${work:?}" "${run:?}"
 }
 trap clean_up EXIT
-mkdir -p "$work/checkout" "$work/set/bin" "$work/run" "$work/found"
-chmod 700 "$work/run"
+mkdir -p "$work/checkout" "$work/set/bin" "$work/found"
 cp -r "$source" "$work/checkout/lapis"
 lane=$work/checkout/lapis/vaultwarden
 chmod +x "$lane/logins" "$lane/../shared/open-secret"
 # Shorter waits, so that a server that hangs does not take minutes here.
 sed -i 's/^wait_for_others=.*/wait_for_others=20/; s/^answers_within=.*/answers_within=3/' "$lane/logins"
-export HOME=$work/home XDG_RUNTIME_DIR=$work/run
+# The clock of the device is <work>/clock seconds ahead, for bw and the server too.
+echo 0 >"$work/clock"
+sed -i "s|\$EPOCHREALTIME|\$((\${EPOCHREALTIME/./} + \$(<'$work/clock') * 1000000))|" "$lane/logins"
+export HOME=$work/home XDG_RUNTIME_DIR=$run
 sealed=$HOME/.config/strongbox-lapis/sealed
 tls=$HOME/.local/share/strongbox-lapis/tls
 session=$XDG_RUNTIME_DIR/strongbox-logins
@@ -50,9 +53,11 @@ not() { ! "$@"; }
 # <Python> Changes the server, which is `s`.
 server() {
     python3 - "$work/server.json" "$1" <<'PY'
-import json, os, sys
+import json, os, pathlib, sys, time
 path = sys.argv[1]
 s = json.load(open(path)) if os.path.exists(path) else {}
+def changed(account=s):
+    account["changed"] = time.time() + int(pathlib.Path(path).with_name("clock").read_text())
 def login(name):
     return next(one for one in s["logins"] if one["name"] == name)
 exec(sys.argv[2])
@@ -67,7 +72,8 @@ new_server() {
 def add(number, name, password=None, username=None, totp=None, **more):
     s["logins"].append({"object": "item", "id": "00000000-0000-4000-8000-%012d" % number, "type": 1, "name": name,
         "notes": None, "login": {"username": username, "password": password, "totp": totp}, "deletedDate": None, **more})
-s.update(state="up", allowed=5, revision=1, master="made-up master, \"quoted\" \u00fc", client_id="user.made-up-client",
+changed()
+s.update(state="up", allowed=5, master="made-up master, \"quoted\" \u00fc", client_id="user.made-up-client",
     client_secret="made-up-client-secret", code="314159", logins=[])
 s["address"] = "https://localhost:'"$(cat "$lane/port")"'"
 add(1, "mail", "made-up-word-1", "made-up-user-1", "MADEUPKEY1")
@@ -118,8 +124,15 @@ old() {
 }
 calls() { grep -c "^$1" "$work/calls"; }
 forget() { rm -rf "${session:?}"; : >"$work/calls"; }
-# As if a minute had passed since a refusal.
+# As if the wait after a refusal were over.
 later() { sed -i 's/^[0-9]*/0/' "$session/refused"; }
+# <seconds> <seconds> Whether the wait after the last refusal is between these two.
+waits() {
+    local until up
+    read -r until _ <"$session/refused" && read -r up _ </proc/uptime || return
+    up=$((until / 100 - ${up%.*}))
+    [ "$up" -ge "$1" ] && [ "$up" -le "$2" ] || { echo "  $up seconds"; return 1; }
+}
 
 # How it is called.
 new_server
@@ -138,6 +151,14 @@ mv "$tls/ca.pem" "$tls/away"
 check "no CA" ends 1 'ca.pem is missing' get mail
 mv "$tls/away" "$tls/ca.pem"
 XDG_RUNTIME_DIR=$work/none check "no run-time folder" ends 1 'no run-time folder' get mail
+mkdir -m 700 "$work/on-disk"
+case $(stat -f -c %T "$work/on-disk") in
+    tmpfs) echo '  not tested: a run-time folder on a disk, because /tmp is in memory here' ;;
+    *)
+        XDG_RUNTIME_DIR=$work/on-disk check "a run-time folder on a disk" ends 1 'not in memory' get mail
+        check "gets no file" [ -z "$(find "$work/on-disk" -type f)" ]
+        ;;
+esac
 server 's["state"] = "down"'
 check "the server is down and nothing is kept" ends 1 'does not answer' get mail
 check "and no value that was opened stays" [ ! -e "$session/new" ]
@@ -195,9 +216,9 @@ check "without control characters in a name" grep -qxF "$(id 11)"$'\tline break 
 check "and without a value" not grep -q made-up "$work/out"
 
 # Changes on the server.
-server 's["revision"] = 2; login("mail")["login"]["password"] = "made-up-word-new"'
+server 'changed(); login("mail")["login"]["password"] = "made-up-word-new"'
 check "a changed login gives the new value" gives made-up-word-new get mail
-server 's["revision"] = 3; login("mail")["login"]["password"] = "made-up-word-newer"; s["allowed"] = 0'
+server 'changed(); login("mail")["login"]["password"] = "made-up-word-newer"; s["allowed"] = 0'
 signed_in=$(asked signed_in)
 check "at the limit it gives the old one and says so" old made-up-word-new 'no more sign-ins' get mail
 : >"$work/calls"
@@ -214,13 +235,18 @@ check "with one sign-in" [ "$(asked signed_in)" = $((signed_in + 1)) ]
 check "sync alone" gives '' sync
 
 # The server is away, as in an update or a restart.
-server 's["state"] = "down"; s["revision"] = 4; login("mail")["login"]["password"] = "made-up-word-4th"; s["allowed"] = 5'
+server 's["state"] = "down"; changed(); login("mail")["login"]["password"] = "made-up-word-4th"; s["allowed"] = 5'
 check "a server that is down" old made-up-word-newer 'does not answer' get mail
 check "with --fresh" ends 4 'does not answer' get --fresh mail
 rm "$session/key"
 check "without the session file" old made-up-word-newer 'does not answer' get mail
 server 's["state"] = "hangs"'
 check "a server that hangs" old made-up-word-newer 'does not answer' get mail
+: >"$work/calls"
+check "again" old made-up-word-newer 'does not answer' get mail
+check "is not asked within a minute, because a sign-in may have counted" [ "$(calls sync)" = 0 ]
+check "but after it" waits 50 60
+later
 began=$SECONDS
 pids=()
 for number in 1 2 3 4 5; do
@@ -230,6 +256,10 @@ done
 for pid in "${pids[@]}"; do wait "$pid"; done
 check "five at once share one wait: $((SECONDS - began)) s" [ $((SECONDS - began)) -le 9 ]
 check "and all have the value" [ "$(cat "$work"/hang-* | grep -o made-up-word-newer | wc -l)" = 5 ]
+later
+server 's["state"] = "certificate"'
+check "a certificate that does not fit" old made-up-word-newer 'certificate of the password server' get mail
+check "has nothing to wait for" not waits 1 99999
 server 's["state"] = "error"'
 check "a server with an error" old made-up-word-newer 'gives an error' get mail
 later
@@ -237,7 +267,7 @@ server 's["state"] = "up"'
 check "once it is back, at once the new value" gives made-up-word-4th get mail
 
 # A new master password, API key and copy.
-server 's["revision"] = 5; s["master"] = "made-up master 2"; s["allowed"] = 5; s["signed_in"] = 0'
+server 'changed(); s["master"] = "made-up master 2"; s["allowed"] = 5; s["signed_in"] = 0'
 check "a new master password" ends 1 'must be sealed again (bw-master-password)' get mail
 check "one new sign-in, after the sync that found it" [ "$(asked signed_in)" = 2 ]
 for _ in 1 2 3 4 5; do check "again" ends 1 'must be sealed again (bw-master-password)' get mail; done
@@ -246,10 +276,10 @@ seal bw-master-password 'made-up master 2'
 check "sealed again, it reads at once" gives made-up-word-4th get mail
 check "without a sign-in" [ "$(asked signed_in)" = 2 ]
 
-server 's["master"] = "made-up master 3"; s["revision"] = 6; s["signs_out_with"] = "something else"; s["allowed"] = 5'
+server 's["master"] = "made-up master 3"; changed(); s["signs_out_with"] = "something else"; s["allowed"] = 5'
 seal bw-master-password 'made-up master 3'
 check "changed on both sides, it reads, whatever bw says as it signs out" gives made-up-word-4th get mail
-server 's["master"] = "made-up master 2"; s["revision"] = 7'
+server 's["master"] = "made-up master 2"; changed()'
 seal bw-master-password 'made-up master 2'
 
 forget
@@ -257,22 +287,184 @@ seal bw-client-secret made-up-wrong
 server 's["allowed"] = 5; s["signed_in"] = 0'
 for _ in 1 2 3; do check "a wrong API key" ends 1 'refuses the API key' get mail; done
 check "is tried once" [ "$(asked signed_in)" = 1 ]
+check "in two hours" waits 7100 7200
 seal bw-client-secret made-up-client-secret
 check "sealed again, it signs in at once" gives made-up-word-4th get mail
-server 's["client_secret"] = "made-up-client-secret-2"; s["revision"] = 8; s["signed_in"] = 0'
+server 's["client_secret"] = "made-up-client-secret-2"; changed(); s["signed_in"] = 0'
 for _ in 1 2 3; do check "an API key that was changed" old made-up-word-4th 'refuses the API key' get mail; done
 check "is tried once too" [ "$(asked signed_in)" = 1 ]
 seal bw-client-secret made-up-client-secret-2
+server 's["allowed"] = 5; changed(); login("mail")["login"]["password"] = "made-up-word-5th"'
+check "sealed again, it reads the new value with no other step" gives made-up-word-5th get mail
+check "with --fresh too" gives made-up-word-5th get --fresh mail
+server 's["signed_in"] = 0'
+seal bw-client-secret made-up-wrong
+for _ in 1 2 3; do check "a wrong secret for the same account" old made-up-word-5th 'refuses the API key' get mail; done
+check "is tried once as well" [ "$(asked signed_in)" = 1 ]
+check "in two hours too" waits 7100 7200
+check "and --fresh gives nothing" ends 4 'refuses the API key' get --fresh mail
+check "nor sync" ends 4 'refuses the API key' sync
+rm "$session/key"
+check "also without the session file" old made-up-word-5th 'refuses the API key' get mail
+echo made-up-old-key >"$session/key"
+check "and with a session that has ended" old made-up-word-5th 'refuses the API key' get mail
+check "still one try" [ "$(asked signed_in)" = 1 ]
+server 's["state"] = "down"'
+seal bw-client-id user.made-up-client
+seal bw-client-secret made-up-client-secret-2
+check "both sealed again while the server is down" old made-up-word-5th 'does not answer' get mail
+server 's["state"] = "up"; s["allowed"] = 0'
+check "and at the limit" old made-up-word-5th 'no more sign-ins' get mail
+later
+server 's["allowed"] = 5; s["signed_in"] = 0; changed(); login("mail")["login"]["password"] = "made-up-word-4th"'
+check "and then" gives made-up-word-4th get mail
+check "with one sign-in" [ "$(asked signed_in)" = 1 ]
+
+# A sealed master password alone. The session key opens the copy until the server changes too.
+server 's["signed_in"] = 0; s["allowed"] = 5'
+seal bw-master-password made-up-other
+check "a new master password alone changes nothing while the session is good" gives made-up-word-4th get mail
+check "and needs no sign-in" [ "$(asked signed_in)" = 0 ]
+rm "$session/key"
+for _ in 1 2 3; do check "without the session file it must fit" ends 1 'must be sealed again (bw-master-password)' get mail; done
+check "with one sign-in for all" [ "$(asked signed_in)" = 1 ]
+check "the next in two hours" waits 7100 7200
+seal bw-master-password 'made-up master 2'
+check "sealed right, it reads" gives made-up-word-4th get mail
+
+# Another account, while the first one is still there and its API key still works.
+server 's["allowed"] = 5
+s["second"] = {"client_id": "user.made-up-second", "client_secret": "made-up-second-secret", "master": "made-up second master",
+    "logins": [dict(login("mail"), login={"username": None, "password": "made-up-word-second", "totp": None})]}
+changed(s["second"])'
+seal bw-client-id user.made-up-second
+check "half of the sealing: nothing from the first account" ends 1 'refuses the API key' get mail
+check "its copy is gone" [ ! -e "$session/data" ]
+seal bw-client-secret made-up-second-secret
+check "another account whose master password is not sealed yet" ends 1 'must be sealed again (bw-master-password)' get mail
+seal bw-master-password 'made-up second master'
+check "another account gives its own value" gives made-up-word-second get mail
+check "and has only its own logins" ends 3 'no login has this name' get Bank
+seal bw-client-id user.made-up-client
+server 's["state"] = "down"; s["allowed"] = 5'
+check "back while the server is down: no value of the other account" ends 1 'does not answer' get mail
+check "nor with a second call" ends 1 'does not answer' get mail
+server 's["state"] = "up"'
+seal bw-client-secret made-up-client-secret-2
+seal bw-master-password 'made-up master 2'
+check "back" gives made-up-word-4th get mail
+rm "$sealed/bw-client-id.plain"
+check "without a sealed value nothing is read" ends 1 'no value named bw-client-id' get mail
+seal bw-client-id user.made-up-client
+check "sealed again" gives made-up-word-4th get mail
+
+# The API key is sealed again just after a call has opened the old one.
+mv "$lane/../shared/open-secret" "$lane/../shared/open-secret-itself"
+cat >"$lane/../shared/open-secret" <<STUB
+#!/usr/bin/env bash
+"\$(dirname "\$0")/open-secret-itself" "\$@" || exit
+[ "\$1" != bw-client-secret ] || [ ! -e "$work/next" ] || mv "$work/next" "$sealed/bw-client-secret.plain"
+STUB
+chmod +x "$lane/../shared/open-secret"
 server 's["allowed"] = 5'
+seal bw-client-secret made-up-client-secret-2
+echo made-up-client-secret-3 >"$work/next"
+check "a call reads with the key it has opened" gives made-up-word-4th get mail
+check "while another one is sealed" [ ! -e "$work/next" ]
+mv "$lane/../shared/open-secret-itself" "$lane/../shared/open-secret"
+server 's["client_secret"] = "made-up-client-secret-3"; changed(); login("mail")["login"]["password"] = "made-up-word-9th"'
+check "the next call takes the new one" gives made-up-word-9th get mail
+server 's["client_secret"] = "made-up-client-secret-2"; changed(); login("mail")["login"]["password"] = "made-up-word-4th"'
+seal bw-client-secret made-up-client-secret-2
+check "and back" gives made-up-word-4th get mail
+
+# The clock was ahead at the last sync and is set back. bw then sees nothing new.
+server 's["allowed"] = 5; s["signed_in"] = 0'
+echo 3600 >"$work/clock"
+check "a clock that is ahead" gives made-up-word-4th get mail
+echo 0 >"$work/clock"
+server 'changed(); login("mail")["login"]["password"] = "made-up-word-6th"; s["allowed"] = 0'
+check "set back, at the limit: the old value with the warning" old made-up-word-4th 'no more sign-ins' get mail
+later
+server 's["allowed"] = 5'
+check "set back, it still gives the new value" gives made-up-word-6th get mail
+check "with one sign-in" [ "$(asked signed_in)" = 1 ]
+check "and later calls need none" gives made-up-word-6th get --fresh mail
+check "none" [ "$(asked signed_in)" = 1 ]
+echo 3600 >"$work/clock"
+server 's["signed_in"] = 0; s["allowed"] = 5'
+: >"$session/data/data.json"
+server 's["state"] = "down after the sign-in"'
+check "a sign-in with a clock that is ahead, and no sync after it" ends 1 'no logins are kept here yet' get mail
+echo 0 >"$work/clock"
+server 's["state"] = "up"; changed(); login("mail")["login"]["password"] = "made-up-word-4th"'
+check "set back before the first sync" gives made-up-word-4th get mail
+echo 2 >"$work/clock"
+check "two seconds ahead" gives made-up-word-4th get mail
+echo 0 >"$work/clock"
+server 'changed(); login("mail")["login"]["password"] = "made-up-word-7th"; s["allowed"] = 5'
+check "two seconds back" gives made-up-word-7th get mail
+echo 3600 >"$work/clock"
+: >"$work/calls"
+check "a clock that is set forward needs no sign-in" gives made-up-word-7th get mail
+check "none" not grep -q force "$work/calls"
+echo 0 >"$work/clock"
+server 'changed(); login("mail")["login"]["password"] = "made-up-word-4th"; s["allowed"] = 5'
+check "back again" gives made-up-word-4th get mail
+
+echo 3600 >"$work/clock"
+server 's["state"] = "hangs after the sync"'
+check "a sync that is cut off with a clock that is ahead" old made-up-word-4th 'does not answer' get mail
+later
+echo 0 >"$work/clock"
+server 's["state"] = "up"; changed(); login("mail")["login"]["password"] = "made-up-word-10th"'
+check "set back after it" gives made-up-word-10th get mail
+server 'changed(); login("mail")["login"]["password"] = "made-up-word-4th"; s["allowed"] = 5'
+check "and the next change" gives made-up-word-4th get mail
+
+# Marks of a run-time folder that outlived a restart lie in the future of the new uptime.
+server 'changed(); login("mail")["login"]["password"] = "made-up-word-8th"'
+echo "99999999999 1" >"$session/synced"
+echo "99999999999 away" >"$session/failed"
+check "a sync before a restart does not count" gives made-up-word-8th get mail
+server 'changed(); login("mail")["login"]["password"] = "made-up-word-4th"; s["allowed"] = 5'
+check "and the next one" gives made-up-word-4th get mail
+
+# bw fails for a reason that no sealing repairs.
+server 's["state"] = "broken"; s["allowed"] = 5'
+rm "$session/key"
+check "bw fails twice" ends 1 'gives an error' get mail
+check "it waits a minute, not two hours" waits 50 60
+later
+server 's["state"] = "up"; s["allowed"] = 5'
+check "then it reads" gives made-up-word-4th get mail
+
+# A zero byte cannot stand in what a program gets as text.
+server 'changed(); login("mail old")["login"].update(password="made-up\0cut", totp="A\0B"); login("mail old")["name"] = "mail\0old"'
+check "a value with a zero byte is not cut off" ends 1 'zero byte' get "$(id 2)"
+check "nor a key of codes" ends 1 'zero byte' get --field totp "$(id 2)"
+check "a list with such a name" logins list
+check "shows all of it" grep -qxF "$(id 2)"$'\tmail old' "$work/out"
+server 'changed(); s["allowed"] = 5
+s["logins"][1].update(name="mail old", login={"username": "made-up-user-2", "password": "made-up-word-2", "totp": None})'
+
+# A copy that is damaged.
 : >"$session/data/data.json"
 check "a copy that a killed bw left empty is made anew" gives made-up-word-4th get mail
 echo '{"server": "x"}' >"$session/data/data.json"
 check "and one that is signed out" gives made-up-word-4th get mail
 forget
 server 's["allowed"] = 0'
-check "the limit at the first sign-in" ends 1 'Try again in a minute' get mail
-check "is not asked for again" ends 1 'Try again in a minute' get mail
-check "in the same minute" [ "$(calls login)" = 1 ]
+check "the limit at the first sign-in" ends 1 'Try again in five minutes' get mail
+check "is not asked for again" ends 1 'Try again in five minutes' get mail
+check "before it is over" [ "$(calls login)" = 1 ]
+check "which takes five minutes" waits 290 300
+forget
+server 's["allowed"] = 5; s["signed_in"] = 0; s["state"] = "hangs after the sign-in"'
+for _ in 1 2 3; do check "a sign-in that is cut off" ends 1 'does not answer' get mail; done
+check "counts, so it is sent once" [ "$(asked signed_in)" = 1 ]
+check "in a minute" waits 45 60
+server 's["state"] = "up"'
 server 's["allowed"] = 5; s["signed_in"] = 0'
 
 # Many at once, as after a restart of the device.
@@ -315,7 +507,15 @@ export LOGINS_SESSION=$XDG_RUNTIME_DIR/check
 cp "$work/server.json" "$work/kept.json"
 server 's["address"] = "https://localhost:20999"; login("mail")["login"]["password"] = "made-up-word-copy"'
 check "it reads the other server" gives made-up-word-copy get mail
-server 's["logins"] = []; s["revision"] = 9'
+# The same folder for two addresses.
+cp "$work/server.json" "$work/copy.json"
+cp "$work/kept.json" "$work/server.json"
+server 's["address"] = "https://localhost:20998"; s["allowed"] = 5'
+LOGINS_SERVER=https://localhost:20998 check "a second address in the same folder gives its own value" gives made-up-word-4th get mail
+server 's["state"] = "down"'
+check "and nothing of it for the first" ends 1 'does not answer' get mail
+cp "$work/copy.json" "$work/server.json"
+server 's["logins"] = []; changed(); s["allowed"] = 5'
 check "a server with an empty vault has no such login" ends 3 'no login has this name' get --fresh mail
 LOGINS_SERVER=https://example.com check "no server outside of this device" ends 64 LOGINS_SERVER get mail
 unset LOGINS_SERVER LOGINS_SESSION
@@ -378,7 +578,7 @@ check "nothing else has a secret: $(grep -v '^environ [01] .*set/bin/bw' "$work/
 cp "$work/sessions" "$work/patterns"
 cat "$work/secrets" >>"$work/patterns"
 printf '%s\n' made-up-word made-up-user >>"$work/patterns"
-search() { grep -rlFf "$work/patterns" "$HOME" "$work/checkout" "$work/all-said" "$work/calls" /tmp/logins* 2>/dev/null | grep -v '/sealed/bw-[a-z-]*\.plain$'; }
+search() { grep -rlFf "$work/patterns" "$HOME" "$work/checkout" "$work/on-disk" "$work/all-said" "$work/calls" /tmp/logins* 2>/dev/null | grep -v '/sealed/bw-[a-z-]*\.plain$'; }
 echo made-up-word-1 >"$HOME/planted"
 check "the search finds a value in a file" [ "$(search)" = "$HOME/planted" ]
 rm "$HOME/planted"

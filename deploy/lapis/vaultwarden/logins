@@ -15,7 +15,8 @@
 # LOGINS_SERVER=https://localhost:<port> reads another Vaultwarden of this device. It needs
 # LOGINS_SESSION, a folder of its own in the run-time folder, which the caller makes and removes.
 #
-# The kept copy of bw holds the API key in plain text, so everything lies in the run-time folder.
+# The kept copy of bw holds the API key in plain text, so everything lies in the run-time folder,
+# which must be in memory. The copy is read only while the sealed client ID is that of its account.
 # Secrets are in variables that are not exported, in pipes, and in the environment of bw alone.
 set +ax
 set -uo pipefail
@@ -30,6 +31,7 @@ ulimit -c 0
 wait_for_others=120 # seconds until a call gives up its place in the queue
 answers_within=30   # seconds that bw has for one step
 soon=60             # seconds until the server allows one more sign-in
+refill=300          # seconds until it allows five at once again
 # Seconds until a sealed value that did not fit is tried again, if nobody seals a new one before.
 # 12 tries a day stay below the 20 at which checks/sign-ins turns bad.
 much_later=7200
@@ -102,10 +104,13 @@ fi
 # What lies in $session:
 #   data      the folder of bw, whose copy of the logins is encrypted
 #   server    the address that data belongs to
+#   made-with the marks of the sealed API key that made it, then the client ID
+#   clock     the highest value that "time of day minus uptime" can have had at the last sync of bw
 #   key       the session key that opens the copy
 #   synced    when the last good sync began: the uptime, then the time of day
 #   failed    when the last failed sync began and why it failed
-#   refused   until when nothing that counts as a sign-in is sent, why, and the sealed files then
+#   refused   until when nothing that counts as a sign-in is sent, why, and the address and the
+#             sealed files then
 
 # Hundredths of a second since the device started. The clock can be set, this cannot.
 uptime() {
@@ -115,9 +120,21 @@ uptime() {
 }
 uptime
 began=$now
+# Leaves in $low and $high the bounds of "time of day minus uptime". Only setting the clock changes it.
+clock() {
+    local time before
+    for _ in 1 2 3 4 5; do
+        uptime
+        before=$now time=$EPOCHREALTIME
+        uptime
+        time=$((${time/./} / 10000)) low=$((time - now)) high=$((time - before))
+        [ $((high - low)) -gt 2 ] || return 0
+    done
+}
 
-mkdir -p "$session" && chmod 700 "$session" && exec {lock}>"$session/lock" ||
-    fail 1 'the run-time folder cannot be written'
+mkdir -p "$session" && chmod 700 "$session" || fail 1 'the run-time folder cannot be written'
+[ "$(stat -f -c %T "$session")" = tmpfs ] || fail 1 "$session is not in memory (tmpfs)"
+exec {lock}>"$session/lock" || fail 1 'the run-time folder cannot be written'
 # bw inherits the lock, so that a killed call lets go of it only when its bw has ended too.
 flock -w "$wait_for_others" "$lock" || fail 1 "another call is still at work after $wait_for_others seconds"
 
@@ -150,6 +167,7 @@ why() {
         *'Vault is locked'*) reason=locked ;;
         *client_secret* | *client_id* | *'Invalid API Key'*) reason=api-key ;;
         *'decryption operation failed'* | *'nvalid master password'*) reason=master-password ;;
+        *certificate* | *CERT_*) reason=certificate ;;
         *FetchError* | *ECONNREFUSED* | *ECONNRESET*) reason=away ;;
         *) reason=other ;;
     esac
@@ -157,19 +175,29 @@ why() {
 in_words() {
     case $1 in
         away) echo 'the password server does not answer' ;;
-        limit) echo 'the password server allows no more sign-ins for now. Try again in a minute' ;;
+        limit) echo 'the password server allows no more sign-ins for now. Try again in five minutes' ;;
+        certificate) echo 'the certificate of the password server is not valid on this device' ;;
         api-key) echo 'the password server refuses the API key. bw-client-id and bw-client-secret must be sealed again' ;;
         master-password | locked | signed-out) echo 'the master password must be sealed again (bw-master-password)' ;;
         *) echo 'the password server or bw gives an error' ;;
     esac
 }
 
-sealed_files() { stat -c %i.%s.%Z "$sealed"/bw-{client-id,client-secret,master-password}{,.plain} 2>/dev/null | tr '\n' ,; }
-# <reason> [seconds]
+# <name>... Changes with each sealing of one of these values.
+marks() {
+    local name files=()
+    for name in "$@"; do files+=("$sealed/$name" "$sealed/$name.plain"); done
+    TZ=UTC0 stat -c '%i.%s.%z' "${files[@]}" 2>/dev/null | tr ' \n' _,
+}
+# <reason>
 refuse() {
-    local seconds=${2-$soon}
-    [ "$1" != away ] || return # nothing was counted
-    [ "$1" != api-key ] || seconds=$much_later
+    local seconds=$soon
+    case $1 in
+        # Nothing was counted when bw did not reach the server. One that was cut off may have.
+        away | certificate) [[ $code == @(124|137) ]] || return ;;
+        api-key | master-password) seconds=$much_later ;;
+        limit) seconds=$refill ;;
+    esac
     uptime
     echo "$((now + seconds * 100)) $1 $files" >"$session/refused"
 }
@@ -183,13 +211,19 @@ refused() {
     reason=$why
 }
 
-# The old copy stays until the new one is there.
+# Fails with the $reason. An old copy of the same account stays until the new one is there.
 sign_in() {
-    local id secret new=$session/new
-    ! refused || fail 1 "$(in_words "$reason")"
-    id=$("$here/../shared/open-secret" bw-client-id | tr -d '\0') &&
-        secret=$("$here/../shared/open-secret" bw-client-secret | tr -d '\0') || exit 1
+    local id secret made_with account='' highest new=$session/new
+    made_with=$(marks bw-client-id bw-client-secret) # before the values are opened
+    id=$("$here/../shared/open-secret" bw-client-id | tr -d '\0') || exit 1
+    { read -r _ && read -r account; } 2>/dev/null <"$session/made-with"
+    [ "$account" = "$id" ] || rm -rf "$session"/{data,key,synced,failed,server,made-with,clock} ||
+        fail 1 'the run-time folder cannot be written'
+    ! refused || return
+    secret=$("$here/../shared/open-secret" bw-client-secret | tr -d '\0') || exit 1
     rm -rf "${new:?}" && mkdir "$new" || fail 1 'the run-time folder cannot be written'
+    clock
+    highest=$high
     run_bw "$new" -- config server "$server"
     if [ "$code" -eq 0 ]; then
         run_bw "$new" "BW_CLIENTID=$id" "BW_CLIENTSECRET=$secret" -- login --apikey
@@ -198,19 +232,24 @@ sign_in() {
         why
         refuse "$reason"
         rm -rf "${new:?}"
-        fail 1 "$(in_words "$reason")"
+        return 1
     fi
-    rm -rf "$session"/{key,synced,failed,refused,server,data} && mv "$new" "$session/data" &&
+    clock
+    rm -rf "$session"/{key,synced,failed,refused,server,made-with,clock,data} && mv "$new" "$session/data" &&
+        echo $((high > highest ? high : highest)) >"$session/clock" &&
+        printf '%s\n' "$made_with" "$id" >"$session/made-with" &&
         echo "$server" >"$session/server" || fail 1 'the run-time folder cannot be written'
 }
 
 # Leaves in $stale why the copy may be old, or nothing. Fails when bw is signed out.
 bring_up_to_date() {
-    local at rest
+    local at rest highest force=()
     stale=''
-    # What another call asked for after this one began is new enough.
-    if read -r at rest 2>/dev/null <"$session/synced" && [[ $at =~ ^[0-9]+$ && $at -gt $began ]]; then return; fi
-    if read -r at rest 2>/dev/null <"$session/failed" && [[ $at =~ ^[0-9]+$ && $at -gt $began ]]; then
+    uptime
+    # What another call asked for after this one began is new enough. A time to come is from before a
+    # restart.
+    if read -r at rest 2>/dev/null <"$session/synced" && [[ $at =~ ^[0-9]+$ && $at -gt $began && $at -le $now ]]; then return; fi
+    if read -r at rest 2>/dev/null <"$session/failed" && [[ $at =~ ^[0-9]+$ && $at -gt $began && $at -le $now ]]; then
         stale=$rest
         return
     fi
@@ -218,10 +257,23 @@ bring_up_to_date() {
         stale=$reason
         return
     fi
+    # bw fetches only what the server changed after bw's last sync, by the time of day of both. Once
+    # the clock was set back it would miss changes, so it has to fetch all, which is a sign-in.
+    # A clock that was set back and forward again since the last call is not noticed.
+    clock
+    if ! read -r highest 2>/dev/null <"$session/clock" || [[ ! $highest =~ ^-?[0-9]+$ || $low -lt $((highest - 5)) ]]; then
+        force=(--force)
+    elif [ "$high" -gt "$highest" ]; then
+        # Before the sync, because one that is cut off may have kept the new time already.
+        echo "$high" >"$session/clock"
+    fi
+    highest=$high
     uptime
     at=$now rest=$EPOCHSECONDS
-    run_bw "$session/data" -- sync
+    run_bw "$session/data" -- sync ${force[@]+"${force[@]}"}
     if [ "$code" -eq 0 ]; then
+        clock
+        echo $((high > highest ? high : highest)) >"$session/clock"
         echo "$at $rest" >"$session/synced"
         rm -f "$session/failed" "$session/refused"
         return
@@ -251,26 +303,37 @@ unlock() {
     return 1
 }
 
-# At most one new sign-in in a call. When that did not help either, a sealed value is wrong.
+# At most one new sign-in in a call. When that did not help either, a sealed value is wrong, or bw
+# fails for a reason that may pass.
 renew() {
-    if [ -n "$renewed" ]; then
-        refuse "$reason" "$much_later"
-        fail 1 "$(in_words "$reason")"
-    fi
-    sign_in
-    renewed=1
+    [ "$renewed" != yes ] || refuse "$reason"
+    [ "$renewed" != failed ] || [ "$reason" = master-password ] || reason=$stale
+    [ -z "$renewed" ] && sign_in || fail 1 "$(in_words "$reason")"
+    renewed=yes
 }
 too_slow() { fail 1 "bw cannot read the logins: it took over $answers_within seconds, or $(in_words away)"; }
 # Leaves the logins in $answer, as bw lists them: without deleted and archived ones.
 read_logins() {
-    local reopened=''
+    local reopened='' made_with
     renewed=''
     if [ ! -s "$session/key" ] && refused && [[ $reason == @(master-password|locked|signed-out) ]]; then
         fail 1 "$(in_words "$reason")"
     fi
-    [ -s "$session/data/data.json" ] && [ "$(cat "$session/server" 2>/dev/null)" = "$server" ] || renew
+    if [ ! -s "$session/data/data.json" ] || [ "$(cat "$session/server" 2>/dev/null)" != "$server" ]; then
+        renew
+    elif ! read -r made_with 2>/dev/null <"$session/made-with" ||
+        [ "$made_with" != "$(marks bw-client-id bw-client-secret)" ]; then
+        # The API key was sealed again. The copy of the same account may still be read when the new
+        # key does not work, but bw would bring it up to date with the old key.
+        if sign_in; then
+            renewed=yes
+        else
+            [ -e "$session/data" ] || fail 1 "$(in_words "$reason")"
+            renewed=failed stale=$reason
+        fi
+    fi
     while :; do
-        bring_up_to_date || {
+        [ "$renewed" = failed ] || bring_up_to_date || {
             renew
             continue
         }
@@ -298,11 +361,17 @@ read_logins() {
     done
 }
 
-# <hex> Leaves the text in $text, also one that ends with a line break.
+# <hex> Leaves the text in $text, also one that ends with a line break. Fails when it holds a zero
+# byte, which bash cannot keep, and puts a space there.
 from_hex() {
-    local at escaped=''
-    for ((at = 0; at < ${#1}; at += 2)); do escaped+="\\x${1:at:2}"; done
+    local at pair whole=0 escaped=''
+    for ((at = 0; at < ${#1}; at += 2)); do
+        pair=${1:at:2}
+        [ "$pair" != 00 ] || pair=20 whole=1
+        escaped+="\\x$pair"
+    done
     printf -v text %b "$escaped"
+    return "$whole"
 }
 # Writes the ID and the name of each row that comes in, with control characters taken out.
 show() {
@@ -325,8 +394,7 @@ ask() {
         $1" 2>/dev/null || fail 1 'the answer of bw cannot be read'
 }
 
-files=$(sealed_files)
-files=${files:--}
+files=$server,$(marks bw-client-id bw-client-secret bw-master-password)
 read_logins
 [ "$task" != sync ] || exit 0
 logins=$answer
@@ -370,7 +438,7 @@ if [ "$kind" = 4 ]; then
     exit 3
 fi
 [ -n "$value" ] || fail 1 "this login has no $field"
-from_hex "$value"
+from_hex "$value" || fail 1 "the $field of this login holds a zero byte, so it is not given"
 if [ "$field" = totp ]; then
     from_hex "$login"
     run_bw "$session/data" "BW_SESSION=$(<"$session/key")" -- get totp "$text" --raw
