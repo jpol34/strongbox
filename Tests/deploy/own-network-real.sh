@@ -390,12 +390,15 @@ def named(kind, *where):
         client.setsockopt(socket.SOL_SOCKET, 25, b"own0")
         try:
             client.connect(where)
-            client.send(b"named")
-            return "reached" if client.recv(100) == b"made-up" else "sent"
+            # The server closes without reading, so over TCP a sent text can turn its answer into a reset.
+            if kind == socket.SOCK_DGRAM:
+                client.send(b"named")
+            answer = client.recv(100)
+            return "reached" if answer == b"made-up" else f"not reached: {answer}"
         except PermissionError:
             return "refused"
-        except OSError:
-            return "sent"
+        except OSError as error:
+            return f"not reached: {type(error).__name__}"
 if reached("127.0.0.1", $one):
     say("port")
 if not reached("198.41.192.7", 7844):
