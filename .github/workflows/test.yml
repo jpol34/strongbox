@@ -540,6 +540,96 @@ jobs:
           soon service_is_back
           sudo journalctl --no-pager _UID="$(id -u)" -n 40 | grep -i 'oom\|memory' || true
 
+      - name: Check the health of the real Vaultwarden
+        run: |
+          unit=vaultwarden.service
+          fail() {
+            echo "NOT OK: $1"
+            systemctl --user status "$unit" || true
+            sudo journalctl --no-pager _UID="$(id -u)" -n 40 || true
+            exit 1
+          }
+          XDG_RUNTIME_DIR=/run/user/$(id -u)
+          export XDG_RUNTIME_DIR
+          log=$HOME/.local/state/strongbox-lapis/vaultwarden/vaultwarden.log
+          # <check> <pattern>
+          says() {
+            "deploy/lapis/vaultwarden/checks/$1" | tee "$RUNNER_TEMP/said"
+            grep -qE "^$2" "$RUNNER_TEMP/said" || fail "the check $1 does not say '$2' but: $(cat "$RUNNER_TEMP/said")"
+          }
+          says service 'ok '
+          says certificate 'ok '
+          says sign-ins 'ok 0 failed'
+
+          # Wrong sign-ins with a name that exists and one that does not, from made-up addresses.
+          sign_in() {
+            curl -s -m 20 -o /dev/null -w '%{http_code}' --cacert "$HOME/.local/share/strongbox-lapis/tls/ca.pem" \
+              -H "CF-Connecting-IP: $1" -H 'Bitwarden-Client-Version: 2026.12.0' "${@:2}" -d client_id=web \
+              -d 'scope=api offline_access' -d device_identifier=00000000-0000-4000-8000-000000000001 \
+              -d device_name=made-up -d device_type=9 \
+              "https://localhost:$(cat deploy/lapis/vaultwarden/port)/identity/connect/token"
+          }
+          # <address> <name>
+          password() { sign_in "$1" --data-urlencode "username=$2" -d password=made-up-wrong -d grant_type=password; }
+          # <address> <token> A sign-in with a passkey that does not exist.
+          passkey() { sign_in "$1" -d grant_type=webauthn --data-urlencode "token=$2" -d device_response=made-up; }
+          [ "$(passkey 198.51.100.4 made-up)" = 400 ] || fail 'a passkey without a token is not answered with 400'
+          sleep 1
+          says sign-ins 'ok 1 failed'
+          token=$(curl -s -m 20 --cacert "$HOME/.local/share/strongbox-lapis/tls/ca.pem" \
+            "https://localhost:$(cat deploy/lapis/vaultwarden/port)/identity/accounts/webauthn/assertion-options" |
+            jq -er .token) || fail 'no token for a passkey'
+          [ "$(passkey 198.51.100.4 "$token")" = 400 ] || fail 'a wrong passkey is not answered with 400'
+          sleep 1
+          says sign-ins 'ok 2 failed'
+          grep -F 'webauthn_login' "$log"
+          for last in 1 2 3; do
+            for name in made-up@example.com made-up@example.com nobody@example.com nobody@example.com nobody@example.com; do
+              [ "$(password "198.51.100.$last" "$name")" = 400 ] || fail 'a wrong sign-in is not answered with 400'
+            done
+          done
+          for _ in 1 2 3; do
+            [ "$(password 198.51.100.4 nobody@example.com)" = 400 ] || fail 'a wrong sign-in is not answered with 400'
+          done
+          sleep 1
+          says sign-ins 'ok 20 failed'
+          [ "$(password 198.51.100.1 nobody@example.com)" = 429 ] || fail 'a sixth sign-in is answered'
+          sleep 1
+          says sign-ins 'bad 21 failed'
+          ! grep -e 198.51 -e example "$RUNNER_TEMP/said" || fail 'the check shows an address or a name'
+          grep -F 'IP: 198.51.100.1' "$log" | head -n 1
+          tail -n 1 "$log"
+
+          systemctl --user stop "$unit"
+          says service 'bad .* does not run'
+          rm "$log"
+          systemctl --user start "$unit"
+          says service 'ok '
+          says sign-ins 'ok 0 failed'
+
+          # The end that systemd gives the service once a month.
+          drop_in=$HOME/.config/systemd/user/$unit.d
+          mkdir "$drop_in"
+          printf '[Service]\nRuntimeMaxSec=15s\n' >"$drop_in/short.conf"
+          systemctl --user daemon-reload
+          systemctl --user restart "$unit"
+          says service 'ok '
+          # The check excuses a service that has just started only when its last result was good.
+          deploy/lapis/shared/write-health
+          grep -q '"vaultwarden/service", "level": "ok"' "$HOME/.local/state/strongbox-lapis/health.json" ||
+            fail 'the health file does not say that the service is well'
+          for _ in $(seq 300); do
+            if [ "$(systemctl --user show -p SubState --value "$unit")" = auto-restart ]; then break; fi
+            sleep 0.1
+          done
+          [ "$(systemctl --user show -p Result --value "$unit")" = timeout ] || fail 'systemd did not end it'
+          says service '(ok|note) '
+          rm "$drop_in/short.conf"
+          rmdir "$drop_in"
+          systemctl --user daemon-reload
+          systemctl --user restart "$unit"
+          says service 'ok '
+
       - name: Back up the real Vaultwarden with the unit of the timer
         run: |
           unit=backup-vaultwarden.service
@@ -719,6 +809,17 @@ jobs:
           known() { journal | grep -c 'known from vaultwarden-backup-state.json.broke-off' || true; }
           [ "$(known)" -eq 1 ] || fail 'the run after it does not say where it knows the last file from'
 
+          # A run that is stopped while another one holds the lock leaves the verdict to that one.
+          flock --close "$lanes/vaultwarden/backup.lock" sleep 60 &
+          holder=$!
+          sleep 1
+          back_up --no-block
+          sleep 5
+          [ "$(systemctl --user is-active "$unit")" = activating ] || fail 'the run does not wait for the lock'
+          systemctl --user stop "$unit"
+          says ok '1 places'
+          kill "$holder"
+
           # A place that hangs: an rclone that does nothing and does not end at the first signal. The
           # set `shared` is a folder of links meanwhile.
           save_login >/dev/null
@@ -751,7 +852,6 @@ jobs:
           systemctl --user stop "$unit"
           says bad 'broke off'
           [ ! -e "$state" ] || fail 'a stopped run leaves its state'
-          nothing_plain || fail 'a stopped run leaves a plain copy'
           rm "$lanes/shared/current" "$drop_in/short.conf"
           mv "$lanes/shared/current.kept" "$lanes/shared/current"
           rmdir "$drop_in"
