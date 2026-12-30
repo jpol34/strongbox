@@ -9,8 +9,8 @@ function Save-StrongboxSyncRevision {
     .SYNOPSIS
         Makes an envelope the current one of its item when the stored revision is the expected one.
     .DESCRIPTION
-        Returns Result (stored, conflict or no-room), UpdatedAt and, for a conflict, Stored: the
-        envelope that is there, or null where there is none.
+        Returns Result (stored, no-member, conflict or no-room), UpdatedAt and, for a conflict, Stored:
+        the envelope that is there, or null where there is none.
     #>
     param(
         [Parameter(Mandatory)][string] $DbPath,
@@ -32,6 +32,7 @@ function Save-StrongboxSyncRevision {
 
     Invoke-StrongboxSyncTransaction -DbPath $DbPath -Do {
         param($Connection)
+        if (-not (Test-StrongboxSyncMember -Connection $Connection -DeviceId $DeviceId)) { return [pscustomobject]@{ Result = 'no-member'; UpdatedAt = $null; Stored = $null } }
         $stored = Invoke-SqliteQuery -SQLiteConnection $Connection -Query 'SELECT * FROM items WHERE item_id = @item_id' -SqlParameters @{ item_id = $row.item_id }
         $revision = $stored ? [long]$stored.revision : 0L
         if ($revision -ne $ExpectedRevision) {
@@ -52,7 +53,7 @@ function Save-StrongboxSyncRevision {
 function Add-StrongboxSyncKept {
     <#
     .SYNOPSIS
-        Adds kept envelopes to the history of an item. Returns Result (stored or no-room) and Entries.
+        Adds kept envelopes to the history of an item. Returns Result (stored, no-member or no-room) and Entries.
     #>
     param(
         [Parameter(Mandatory)][string] $DbPath,
@@ -68,6 +69,7 @@ function Add-StrongboxSyncKept {
 
     Invoke-StrongboxSyncTransaction -DbPath $DbPath -Do {
         param($Connection)
+        if (-not (Test-StrongboxSyncMember -Connection $Connection -DeviceId $DeviceId)) { return [pscustomobject]@{ Result = 'no-member'; Entries = [long[]]@() } }
         if (-not (Add-StrongboxSyncRoom -Connection $Connection -DeviceId $DeviceId -Bytes $bytes -RoomBytes $RoomBytes)) {
             return [pscustomobject]@{ Result = 'no-room'; Entries = [long[]]@() }
         }
@@ -79,7 +81,8 @@ function Add-StrongboxSyncKept {
 function Save-StrongboxSyncConflict {
     <#
     .SYNOPSIS
-        Stores a device's open conflict of an item in place of its last one. Returns Result (stored or no-room).
+        Stores a device's open conflict of an item in place of its last one. Returns Result (stored,
+        no-member or no-room).
     #>
     param(
         [Parameter(Mandatory)][string] $DbPath,
@@ -92,6 +95,7 @@ function Save-StrongboxSyncConflict {
 
     Invoke-StrongboxSyncTransaction -DbPath $DbPath -Do {
         param($Connection)
+        if (-not (Test-StrongboxSyncMember -Connection $Connection -DeviceId $DeviceId)) { return [pscustomobject]@{ Result = 'no-member' } }
         $last = Get-StrongboxSyncConflictSize -Connection $Connection -DeviceId $DeviceId -ItemId $row.item_id
         if (-not (Add-StrongboxSyncRoom -Connection $Connection -DeviceId $DeviceId -Bytes ($row.bytes - $last) -RoomBytes $RoomBytes)) {
             return [pscustomobject]@{ Result = 'no-room' }
@@ -232,10 +236,11 @@ function Read-StrongboxSyncRoom {
 }
 
 function Add-StrongboxSyncRoom {
-    # Takes room for a device, or returns false and takes none when it has too little.
+    # Takes room for a device, or returns false and takes none when it has too little. Only a request that
+    # adds to a number can meet its limit, because an operator can lower a limit below what is used.
     param($Connection, [string] $DeviceId, [long] $Bytes, [long] $NewItems = 0, [long] $RoomBytes, [long] $RoomItems = [long]::MaxValue)
     $used = Read-StrongboxSyncRoom -Connection $Connection -DeviceId $DeviceId
-    if ($used.Bytes + $Bytes -gt $RoomBytes -or $used.NewItems + $NewItems -gt $RoomItems) { return $false }
+    if (($Bytes -gt 0 -and $used.Bytes + $Bytes -gt $RoomBytes) -or ($NewItems -gt 0 -and $used.NewItems + $NewItems -gt $RoomItems)) { return $false }
     Invoke-SqliteQuery -SQLiteConnection $Connection -SqlParameters @{ device_id = $DeviceId; bytes = $Bytes; new_items = $NewItems } -Query @'
 INSERT INTO room (device_id, bytes, new_items) VALUES (@device_id, @bytes, @new_items)
 ON CONFLICT (device_id) DO UPDATE SET bytes = bytes + excluded.bytes, new_items = new_items + excluded.new_items

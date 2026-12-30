@@ -6,6 +6,7 @@
 BeforeDiscovery {
     . (Join-Path $PSScriptRoot 'fixtures' 'SyncStore.ps1')
     $changeNames = foreach ($name in $changes.Keys) { @{ Name = $name } }
+    $lastWriteNames = foreach ($name in $lastWrites.Keys) { @{ Name = $name } }
 }
 
 BeforeAll {
@@ -224,7 +225,7 @@ Describe 'Save-StrongboxSyncRevision' {
         (Get-Page $db items).Entries.revision | Should -Be 3
     }
     It 'lets one of 20 writers at once win' {
-        $db = New-Store
+        $db = New-Store @(1..20)
         $write = {
             param($Db, $Side)
             1..10 | ForEach-Object -ThrottleLimit 10 -Parallel {
@@ -395,8 +396,12 @@ Describe 'Room' {
         $text = [System.IO.File]::ReadAllText((Join-Path $repoRoot 'docs' 'SYNC-API.md')).Replace("`r", '')
         $item, $kept = [regex]::Matches($text, '(?ms)^```json\n(\{\n  "itemId".*?)^```') | Select-Object -First 2 | ForEach-Object { ConvertFrom-Json $_.Groups[1].Value }
         $kept.revision | Should -Be 0
-        $db = New-Store
+        $db = New-DbPath
+        Initialize-StrongboxSyncStore -DbPath $db
         $device = 'd1' * 16
+        $list = New-List 1 1
+        $list.Members[0].deviceId = $device
+        Save-StrongboxSyncFirstList -DbPath $db @list | Out-Null
         Save-StrongboxSyncRevision -DbPath $db -DeviceId $device -Envelope $item -ExpectedRevision 0 -AlsoKeep $kept -Now $clock @roomy | Out-Null
         $room = Get-StrongboxSyncRoom -DbPath $db -DeviceId $device
         $room.Bytes | Should -Be 2096
@@ -440,6 +445,22 @@ Describe 'Room' {
         Get-Dump $db | Should -BeExactly $before
         (Save-Revision $db 1 2 2 $limit).Result | Should -Be 'stored'
         (Save-Revision $db 2 3 1 $limit).Result | Should -Be 'stored'
+    }
+    It 'takes what needs no more of a limit that was lowered below what is used' {
+        $db = New-Store
+        Save-Revision $db 1 1 1 | Out-Null
+        Save-Revision $db 1 2 1 | Out-Null
+        Save-Conflict $db 1 1 'four' | Out-Null
+        (Save-Revision $db 1 1 2 @{ RoomItems = 1 }).Result | Should -Be 'stored'
+        (Save-Conflict $db 1 1 'five' 1).Result | Should -Be 'stored'
+        (Save-Conflict $db 1 1 'six' 1).Result | Should -Be 'stored'
+        (Add-StrongboxSyncKept -DbPath $db -DeviceId (New-Id 1) -ItemId (New-Id 1 64) -Envelopes @() -Now $clock -RoomBytes 1).Result | Should -Be 'stored'
+        (Get-Page $db conflicts).Entries.envelope.ciphertext | Should -Be 'six'
+        $before = Get-Dump $db
+        (Save-Conflict $db 1 1 'four' 1).Result | Should -Be 'no-room'
+        (Save-Revision $db 1 1 3 @{ RoomBytes = 1 }).Result | Should -Be 'no-room'
+        (Save-Revision $db 1 3 1 @{ RoomItems = 1 }).Result | Should -Be 'no-room'
+        Get-Dump $db | Should -BeExactly $before
     }
     It 'names a conflict before it names missing room' {
         $db = New-Store
@@ -500,7 +521,8 @@ Describe 'Open conflicts' {
     }
     It 'does not show that of a device that is no member' {
         $db = New-Store
-        Save-Conflict $db 9 1 | Out-Null
+        Save-Conflict $db 1 1 | Out-Null
+        Get-Row $db "UPDATE conflicts SET device_id = '$(New-Id 9)'"
         (Get-Page $db conflicts).Entries.Count | Should -Be 0
     }
 }
@@ -583,6 +605,38 @@ Describe 'The list' {
         Get-StrongboxSyncJoinState -DbPath $db -InviteId (New-Id 3) -Now $clock | Should -BeNullOrEmpty
         (Get-Row $db 'SELECT invite_id FROM invites ORDER BY invite_id').invite_id | Should -Be (New-Id 1), (New-Id 2), (New-Id 4)
         (Get-Row $db 'SELECT invite_id FROM joins ORDER BY invite_id').invite_id | Should -Be (New-Id 1), (New-Id 2)
+    }
+}
+
+Describe 'A device that is no member' {
+    BeforeEach { Assert-Library }
+    It 'stores nothing after the list that removes it: <Name>' -ForEach $lastWriteNames {
+        $db = New-DbPath
+        New-FullStore $db
+        Remove-Device3 $db | Should -Be 'stored'
+        $before = Get-Dump $db
+        & $lastWrites[$Name] $db | Should -BeExactly 'no-member'
+        Get-Dump $db | Should -BeExactly $before
+    }
+    It 'stores nothing before the first list: <Name>' -ForEach $lastWriteNames {
+        $db = New-DbPath
+        Initialize-StrongboxSyncStore -DbPath $db
+        $before = Get-Dump $db
+        & $lastWrites[$Name] $db | Should -BeExactly 'no-member'
+        Get-Dump $db | Should -BeExactly $before
+    }
+    It 'gets this result before any other' {
+        $db = New-DbPath
+        New-FullStore $db
+        $before = Get-Dump $db
+        $answer = Save-Revision $db 9 1 1 @{ RoomBytes = 1 }
+        ConvertTo-Json $answer -Compress | Should -BeExactly '{"Result":"no-member","UpdatedAt":null,"Stored":null}'
+        $answer = Add-StrongboxSyncKept -DbPath $db -DeviceId (New-Id 9) -ItemId (New-Id 1 64) -Envelopes (New-Envelope 1 0) -Now $clock -RoomBytes 1
+        ConvertTo-Json $answer -Compress | Should -BeExactly '{"Result":"no-member","Entries":[]}'
+        ConvertTo-Json (Save-Conflict $db 9 1 'conflict' 1) -Compress | Should -BeExactly '{"Result":"no-member"}'
+        # The ID is taken, and an hour later the invites that stand there have expired.
+        foreach ($now in $clock, $clock.AddHours(1)) { Add-StrongboxSyncInvite -DbPath $db -InviteId (New-Id 1) -DeviceId (New-Id 9) -Now $now | Should -BeExactly 'no-member' }
+        Get-Dump $db | Should -BeExactly $before
     }
 }
 
@@ -679,9 +733,10 @@ Describe 'Health reports' {
         @(Get-StrongboxSyncReports -DbPath $db).Count | Should -Be 0
         $text = '{"deviceId":"' + (New-Id 2) + '","name":"caf\u00e9 \u0000 1","at":"2030-01-05T09:35:00Z","recoveryFingerprint":null,"checks":[{"name":"backup","level":"ok","since":"2030-01-04T02:00:00Z","text":"made-up"}]}'
         $report = ConvertFrom-Json $text
-        Save-StrongboxSyncReport -DbPath $db -DeviceId (New-Id 2) -Report ([pscustomobject]@{ deviceId = 'old' })
-        Save-StrongboxSyncReport -DbPath $db -DeviceId (New-Id 2) -Report $report
-        Save-StrongboxSyncReport -DbPath $db -DeviceId (New-Id 9) -Report $report
+        Save-StrongboxSyncReport -DbPath $db -DeviceId (New-Id 3) -Report $report | Should -BeExactly 'stored'
+        Get-Row $db "UPDATE health SET device_id = '$(New-Id 9)'"
+        Save-StrongboxSyncReport -DbPath $db -DeviceId (New-Id 2) -Report ([pscustomobject]@{ deviceId = 'old' }) | Should -BeExactly 'stored'
+        Save-StrongboxSyncReport -DbPath $db -DeviceId (New-Id 2) -Report $report | Should -BeExactly 'stored'
         $reports = @(Get-StrongboxSyncReports -DbPath $db)
         $reports.Count | Should -Be 1
         ConvertTo-Json $reports[0] -Compress -Depth 5 | Should -BeExactly (ConvertTo-Json $report -Compress -Depth 5)
@@ -857,7 +912,7 @@ Describe 'Two processes at once' {
     BeforeEach { Assert-Library }
     BeforeAll {
         if (-not $noLibrary) {
-            $db = New-Store @(@(1..3) + @(50..90))
+            $db = New-Store @(@(1..3) + @(50..90) + @(101..115) + @(201..215) + @(302..331))
             foreach ($round in $rounds) {
                 foreach ($number in 1..9) { Add-StrongboxSyncInvite -DbPath $db -InviteId (New-Id (1000 + 20 * $round + $number)) -DeviceId (New-Id (70 + $round)) -Now $clock | Out-Null }
                 Add-StrongboxSyncInvite -DbPath $db -InviteId (New-Id (800 + $round)) -DeviceId (New-Id (50 + $round)) -Now $clock | Out-Null
@@ -868,28 +923,46 @@ Describe 'Two processes at once' {
             Initialize-StrongboxSyncStore -DbPath $empty
             foreach ($round in $rounds) {
                 Copy-Item -LiteralPath $empty -Destination "$db-empty-$round"
-                foreach ($kind in 'two', 'tie', 'made', 'gone', 'stop') { Copy-Item -LiteralPath $start -Destination "$db-$kind-$round" }
+                foreach ($kind in @('two', 'tie', 'made', 'stop') + @($lastWrites.Keys)) { Copy-Item -LiteralPath $start -Destination "$db-$kind-$round" }
             }
             $run = {
-                param($Db, $Side, $Start)
+                param($Db, $Side)
                 # What is loaded at the first call is loaded before the first round.
                 Get-StrongboxSyncList -DbPath $Db | Out-Null
-                $results = [ordered]@{}
-                foreach ($name in $races.Keys) {
+                $results = [ordered]@{ times = [ordered]@{} }
+                foreach ($name in @($races.Keys) + @($lastWrites.Keys | ForEach-Object { "removed $_" })) {
+                    $times = [System.Collections.Generic.List[object]]::new()
                     $results[$name] = @(foreach ($round in $rounds) {
-                        Wait-Round $Start
-                        , @(& $races[$name] $Db $Side $round)
+                        # The write comes up to 8 ms late, so in some rounds the list is first.
+                        Wait-Round $Db $Side (-not $Side -and -not $races.Contains($name) ? 2 * ($round % 5) : 0)
+                        $began = [datetime]::UtcNow.Ticks
+                        if ($races.Contains($name)) { $answer = @(& $races[$name] $Db $Side $round) }
+                        else {
+                            $write = $name.Substring(8)
+                            $answer = @(if ($Side) { Remove-Device3 "$Db-$write-$round" } else { & $lastWrites[$write] "$Db-$write-$round" })
+                        }
+                        $times.Add(@($began, [datetime]::UtcNow.Ticks))
+                        , $answer
                     })
+                    $results.times[$name] = $times
                 }
                 ConvertTo-Json $results -Depth 5 -Compress
             }
-            $at = [datetime]::UtcNow.AddSeconds(8).Ticks
-            $sides = foreach ($child in (Start-Child $run $db, 0, $at), (Start-Child $run $db, 1, $at)) {
-                $ended = Wait-Child $child
-                if ($ended.ExitCode) { throw $ended.Error }
-                ConvertFrom-Json $ended.Out -AsHashtable
-            }
+            $children = (Start-Child $run $db, 0), (Start-Child $run $db, 1)
+            $ended = foreach ($child in $children) { Wait-Child $child }
+            if ($ended.ExitCode -ne 0) { throw $ended.Error -join "`n" }
+            $sides = foreach ($one in $ended) { ConvertFrom-Json $one.Out -AsHashtable }
             function Get-Both([string] $Race, [int] $Round) { @($sides[0][$Race][$Round - 1]) + @($sides[1][$Race][$Round - 1]) }
+        }
+    }
+    It 'do overlap in each race' {
+        $sides[0].times.Count | Should -Be ($races.Count + $lastWrites.Count)
+        foreach ($race in $sides[0].times.Keys) {
+            $together = foreach ($round in $rounds) {
+                $one, $other = $sides[0].times[$race][$round - 1], $sides[1].times[$race][$round - 1]
+                if ($one[0] -lt $other[1] -and $other[0] -lt $one[1]) { $round }
+            }
+            @($together).Count | Should -BeGreaterThan 0 -Because "the calls of '$race' have to run at the same time in some round"
         }
     }
     It 'let one win: <Race>' -ForEach @(
@@ -916,15 +989,18 @@ Describe 'Two processes at once' {
             (Get-StrongboxSyncList -DbPath "$db-tie-$round").ListHash | Should -BeExactly ('b' * 64)
         }
     }
-    It 'lose no conflict of a device that a list removes' {
+    It 'store the last write of a device before the list that removes it, or not at all: <Name>' -ForEach $lastWriteNames {
+        # The list moves a conflict of device 3 into the history, so the entry numbers show which came first.
+        $alone, $after = (New-DbPath), (New-DbPath)
+        foreach ($one in $alone, $after) { Copy-Item -LiteralPath $start -Destination $one }
+        & $lastWrites[$Name] $after | Should -BeExactly 'stored'
+        foreach ($one in $alone, $after) { Remove-Device3 $one | Should -Be 'stored' }
+        $states = @{ 'no-member' = Get-Dump $alone; 'stored' = Get-Dump $after }
         foreach ($round in $rounds) {
-            $one = "$db-gone-$round"
-            Get-Both 'conflict' $round | Should -Be 'stored', 'stored'
-            (Get-Page $one conflicts).Entries.deviceId | Should -Not -Contain (New-Id 3)
-            $next = New-List 3 1, 2
-            Save-StrongboxSyncNextList -DbPath $one @next | Out-Null
-            @((Get-Page $one history @{ ItemId = New-Id 7 64 }).Entries).Count | Should -Be 1
-            (Get-Row $one 'SELECT count(*) AS n FROM conflicts WHERE device_id NOT IN (SELECT device_id FROM members)').n | Should -Be 0
+            $sides[1]["removed $Name"][$round - 1] | Should -Be 'stored'
+            $answer = @($sides[0]["removed $Name"][$round - 1])[0]
+            $answer | Should -BeIn 'stored', 'no-member'
+            Get-Dump "$db-$Name-$round" | Should -BeExactly $states[$answer] -Because "round $round answered $answer"
         }
     }
     It 'leave no stop by a device that a list removes' {
@@ -945,7 +1021,7 @@ Describe 'Two processes at once' {
         foreach ($round in $rounds) { @((Get-Both 'failures' $round) -eq $false).Count | Should -Be 10 }
     }
     It 'leave a room that fits what is stored' {
-        foreach ($file in @($db) + @(foreach ($round in $rounds) { "$db-gone-$round" })) {
+        foreach ($file in @($db) + @(foreach ($round in $rounds) { "$db-conflict-$round" })) {
             $stored = @{}
             foreach ($row in Get-Row $file 'SELECT device_id, sum(bytes) AS bytes FROM (SELECT device_id, bytes FROM history UNION ALL SELECT device_id, bytes FROM conflicts) GROUP BY device_id') { $stored[$row.device_id] = $row.bytes }
             foreach ($row in Get-Row $file 'SELECT device_id, bytes FROM room') { $row.bytes | Should -Be $stored[$row.device_id] }

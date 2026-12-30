@@ -53,7 +53,7 @@ function New-FullStore([string] $Db) {
     Save-Revision $Db 1 1 1 | Out-Null
     foreach ($device in 1, 2, 3) {
         Save-Conflict $Db $device 1 | Out-Null
-        Save-StrongboxSyncReport -DbPath $Db -DeviceId (New-Id $device) -Report ([pscustomobject]@{ deviceId = New-Id $device })
+        Save-StrongboxSyncReport -DbPath $Db -DeviceId (New-Id $device) -Report ([pscustomobject]@{ deviceId = New-Id $device }) | Out-Null
         Add-StrongboxSyncInvite -DbPath $Db -InviteId (New-Id $device) -DeviceId (New-Id $device) -Now $clock | Out-Null
         Save-StrongboxSyncJoin -DbPath $Db -Join (New-Join $device ($device + 10)) -Now $clock | Out-Null
     }
@@ -82,6 +82,16 @@ $changes = [ordered]@{
     'failure'          = { param($Db) Add-StrongboxSyncFailure -DbPath $Db -Address '192.0.2.1' -Now $clock.AddMinutes(10) }
 }
 
+# What device 3 can store while a list removes it, on a full store. Each returns its result.
+$lastWrites = [ordered]@{
+    'revision' = { param($Db) (Save-Revision $Db 3 1 2 @{ AlsoKeep = @(New-Envelope 1 0 'kept') }).Result }
+    'kept'     = { param($Db) (Add-StrongboxSyncKept -DbPath $Db -DeviceId (New-Id 3) -ItemId (New-Id 1 64) -Envelopes (New-Envelope 1 0) -Now $clock -RoomBytes 100000).Result }
+    'conflict' = { param($Db) (Save-Conflict $Db 3 7).Result }
+    'invite'   = { param($Db) Add-StrongboxSyncInvite -DbPath $Db -InviteId (New-Id 9) -DeviceId (New-Id 3) -Now $clock }
+    'report'   = { param($Db) Save-StrongboxSyncReport -DbPath $Db -DeviceId (New-Id 3) -Report ([pscustomobject]@{ deviceId = 'new' }) }
+}
+function Remove-Device3([string] $Db) { $list = New-List 2 1, 2; (Save-StrongboxSyncNextList -DbPath $Db @list).Result }
+
 function Set-KillPoint([int] $At) {
     # Counts the statements that write, and kills this process in place of number $At.
     & (Get-Module StrongboxSync) {
@@ -105,10 +115,14 @@ function Set-KillPoint([int] $At) {
 }
 function Get-WriteCount { & (Get-Module StrongboxSync) { $script:writes } }
 
-function Wait-Round([long] $Start) {
-    # Two processes meet here at the same moment. Each round is 80 ms after the one before.
+function Wait-Round([string] $Db, [int] $Side, [int] $LateMs = 0) {
+    # Two processes meet here before each round, by a file that each makes for the other. One can go on late.
     $script:round++
-    while ([datetime]::UtcNow.Ticks -lt $Start + $script:round * 800000) { }
+    [System.IO.File]::WriteAllText("$Db.round-$($script:round)-$Side", '')
+    $other = "$Db.round-$($script:round)-$(1 - $Side)"
+    while (-not [System.IO.File]::Exists($other)) { }
+    $until = [datetime]::UtcNow.AddMilliseconds($LateMs)
+    while ([datetime]::UtcNow -lt $until) { }
 }
 $rounds = 1..15
 # What two processes do at once. $Side is 0 or 1.
@@ -120,11 +134,6 @@ $races = [ordered]@{
     'two lists'   = { param($Db, $Side, $Round) $list = New-List (3 - $Side) 1; (Save-StrongboxSyncNextList -DbPath "$Db-two-$Round" @list).Result }
     'one version' = { param($Db, $Side, $Round) $list = New-List 2 1 (('a', 'b')[$Side] * 64); (Save-StrongboxSyncNextList -DbPath "$Db-tie-$Round" @list).Result }
     'made from'   = { param($Db, $Side, $Round) $list = New-List (2 + $Side) 1; (Save-StrongboxSyncNextList -DbPath "$Db-made-$Round" @list -MadeFrom (New-Id 1 64)).Result }
-    'conflict'    = {
-        param($Db, $Side, $Round)
-        $list = New-List 2 1, 2
-        if ($Side) { (Save-StrongboxSyncNextList -DbPath "$Db-gone-$Round" @list).Result } else { (Save-Conflict "$Db-gone-$Round" 3 7).Result }
-    }
     'stop'        = {
         param($Db, $Side, $Round)
         $list = New-List 2 1, 2

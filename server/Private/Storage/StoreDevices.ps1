@@ -57,8 +57,6 @@ function Save-StrongboxSyncNextList {
         }
 
         Set-StrongboxSyncList -Connection $Connection -List $List -Signature $Signature -ListHash $ListHash -Version $Version -Members $Members
-        # A removed device can have stored something after its token was checked, so this asks who is a
-        # member now and not who left with this list.
         $columns = $script:StrongboxSyncEnvelopeColumns
         foreach ($query in @(
                 'DELETE FROM stops WHERE device_id NOT IN (SELECT device_id FROM members) OR stopped_by NOT IN (SELECT device_id FROM members)'
@@ -83,6 +81,13 @@ function Set-StrongboxSyncList {
         Invoke-SqliteQuery -SQLiteConnection $Connection -SqlParameters @{ device_id = $member.deviceId; token_hash = $member.tokenHash } -Query `
             'INSERT INTO members (device_id, token_hash) VALUES (@device_id, @token_hash)'
     }
+}
+
+function Test-StrongboxSyncMember {
+    # A list can remove a device after its token was checked, so each write of a device asks this inside
+    # its transaction. Before the first list no device is a member.
+    param($Connection, [string] $DeviceId)
+    [bool](Invoke-SqliteQuery -SQLiteConnection $Connection -Query 'SELECT device_id FROM members WHERE device_id = @device_id' -SqlParameters @{ device_id = $DeviceId })
 }
 
 function Get-StrongboxSyncList {
@@ -139,7 +144,7 @@ ON CONFLICT DO NOTHING
 function Add-StrongboxSyncInvite {
     <#
     .SYNOPSIS
-        Announces an invite. Returns stored, conflict for an ID that is taken, or too-many.
+        Announces an invite. Returns stored, no-member, conflict for an ID that is taken, or too-many.
     #>
     param(
         [Parameter(Mandatory)][string] $DbPath,
@@ -150,6 +155,7 @@ function Add-StrongboxSyncInvite {
     $invite = @{ invite_id = $InviteId; device_id = $DeviceId; expires_at = ConvertTo-StrongboxSyncTime $Now.AddMinutes($script:StrongboxSyncInviteMinutes) }
     Invoke-StrongboxSyncTransaction -DbPath $DbPath -Do {
         param($Connection)
+        if (-not (Test-StrongboxSyncMember -Connection $Connection -DeviceId $DeviceId)) { return 'no-member' }
         Remove-StrongboxSyncOldInvite -Connection $Connection -Now $Now
         if (Invoke-SqliteQuery -SQLiteConnection $Connection -Query 'SELECT invite_id FROM invites WHERE invite_id = @invite_id' -SqlParameters @{ invite_id = $InviteId }) {
             return 'conflict'
@@ -257,7 +263,7 @@ ORDER BY j.asked_at, j.invite_id
 function Save-StrongboxSyncReport {
     <#
     .SYNOPSIS
-        Stores a device's health report in place of its last one.
+        Stores a device's health report in place of its last one. Returns stored or no-member.
     #>
     param(
         [Parameter(Mandatory)][string] $DbPath,
@@ -267,7 +273,9 @@ function Save-StrongboxSyncReport {
     $row = @{ device_id = $DeviceId; report = ConvertTo-Json -InputObject $Report -Depth 100 -Compress }
     Invoke-StrongboxSyncTransaction -DbPath $DbPath -Do {
         param($Connection)
+        if (-not (Test-StrongboxSyncMember -Connection $Connection -DeviceId $DeviceId)) { return 'no-member' }
         Invoke-SqliteQuery -SQLiteConnection $Connection -SqlParameters $row -Query 'INSERT OR REPLACE INTO health (device_id, report) VALUES (@device_id, @report)'
+        'stored'
     }
 }
 
