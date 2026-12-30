@@ -211,7 +211,11 @@ def api(path, body=None, token=None, form=None, method=None, port=PORT):
             text = response.read().decode()
     except urllib.error.HTTPError as error:
         raise RuntimeError("%s gives %s: %s" % (path, error.code, scrub(error.read().decode()[:1000])))
-    return json.loads(text) if text else None
+    # The token for a sign-up comes as plain text.
+    try:
+        return json.loads(text) if text else None
+    except ValueError:
+        return text
 
 
 account = {}
