@@ -407,6 +407,19 @@ Describe 'A place' {
         Get-SumOf (Read-FromPlace (New-Place ssh) 'strongbox-1.age') | Should -BeExactly (Get-Sum $file)
     }
 
+    It 'over ssh takes a known host key only, in every call' {
+        Copy-ToPlace (New-Place ssh) (New-Backup 'strongbox-1.age')
+        $null = Get-List (New-Place ssh)
+        $null = Read-FromPlace (New-Place ssh) 'strongbox-1.age'
+        $calls = @(Get-Log 'calls')
+        $calls | Should -BeExactly 'put', 'list', 'get'
+        $seen = @(Get-Log 'seen')
+        foreach ($option in 'BatchMode=yes', 'StrictHostKeyChecking=yes', 'UpdateHostKeys=no', 'ClearAllForwardings=yes', 'ForwardAgent=no') {
+            @($seen -ceq $option) | Should -HaveCount $calls.Count -Because $option
+        }
+        @($seen -like 'StrictHostKeyChecking=*') | Should -HaveCount $calls.Count
+    }
+
     It 'gives only files with the name of a backup, not <_>' -ForEach '../strongbox-1.age', 'strongbox-1.age/../x', 'notes.txt', "strongbox-1.age`n", 'strongbox-$(x).age' {
         $name = $_
         (Get-Failure { Read-FromPlace (New-Place ssh) $name }).Id | Should -BeExactly 'StrongboxFileRefused'

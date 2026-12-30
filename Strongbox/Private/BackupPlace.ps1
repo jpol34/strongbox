@@ -191,8 +191,13 @@ function Invoke-StrongboxPlaceScript {
         [byte[]] $InputBytes
     )
     $values = @($Place.folder, $Name, $Hash | ForEach-Object { "'$($_.Replace("'", "'\''"))'" }) -join ' '
+    # These win over the user's ssh settings, which could accept an unknown host key.
     # ServerAliveInterval ends a call whose connection died; without it the call would wait on.
-    $arguments = '-T', '-o', 'ServerAliveInterval=15', $Place.target, "sh -c '$($script:StrongboxPlaceScripts[$Script])' strongbox $values"
+    $arguments = @(
+        '-T', '-o', 'StrictHostKeyChecking=yes', '-o', 'UpdateHostKeys=no', '-o', 'ServerAliveInterval=15'
+        '-o', 'ClearAllForwardings=yes', '-o', 'ForwardAgent=no', $Place.target
+        "sh -c '$($script:StrongboxPlaceScripts[$Script])' strongbox $values"
+    )
     $result = Invoke-StrongboxTool -Tool ssh -Arguments $arguments -InputBytes $InputBytes -InputIsEncrypted -Environment @{ LD_LIBRARY_PATH = $null }
     if ($result.ExitCode -ne 0) {
         throw (New-StrongboxError -Id 'StrongboxPlaceFailed' -Category ConnectionError -Message "$(Get-StrongboxPlaceLabel $Place) did not do what was asked: ssh ended with exit code $($result.ExitCode). $($result.ErrorText)".Trim())

@@ -4,7 +4,9 @@ function Set-StrongboxBackupPlace {
         Adds a place that backups are copied to, or with -FetchOnly one they are only read from.
     .DESCRIPTION
         For ssh the target is a host that ssh knows, for rclone the name of a remote. The folder is
-        a path on it. For rclone the settings, the text of an rclone.conf, are read from stdin and
+        a path on it. This command does not connect to the place. Every later call to an ssh place
+        takes only a host key that is in known_hosts already, so connect to the host once with ssh
+        and check its key before you use the place, on each device that uses it. For rclone the settings, the text of an rclone.conf, are read from stdin and
         kept as a device secret. They replace the earlier ones, so they must hold the remote of
         every rclone place. The same kind, target and folder again changes that place.
     .EXAMPLE
