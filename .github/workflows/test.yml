@@ -394,6 +394,9 @@ jobs:
       - name: Read logins with the real bw, server and 200 made-up logins
         run: HOME=$RUNNER_TEMP/home bash Tests/deploy/logins-real.test.sh
 
+      - name: Update a real Vaultwarden, and take back a version that fails
+        run: bash Tests/deploy/update-lane-real.test.sh
+
       - name: Run Vaultwarden with the real systemd
         run: |
           fail() {

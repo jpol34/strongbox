@@ -1,0 +1,626 @@
+#!/usr/bin/env bash
+# update-lane <shared|strongbox|vaultwarden>
+# update-lane --settle <lane>
+# update-lane --back <lane>
+# Takes the newest programs of a lane, checks them and keeps a way back. The device's own lock file,
+# <lane>/flake.lock in ~/.local/state/strongbox-lapis, names what is installed; the checkout stays as
+# it is. No program is ever replaced by an older version.
+#
+# Vaultwarden's new programs meet only copies of the data until they have passed: once while the
+# service runs, and once, on a copy of what is there, after it was stopped. Each time the old programs
+# run on the copy first, and the new ones must show the same. Then the service starts with the new
+# programs. If it does not get well, the old ones come back.
+#
+# The programs before the update stay as <lane>/previous for 7 days, and the data as
+# vaultwarden.before-update beside the data. --back returns to them. Where the old programs can read
+# the data as it is, nothing else changes. Where they cannot, the data from before the update comes
+# back, and only if no login was changed since.
+#
+# At each moment, a start of the service finds programs and data that fit each other. A run that was
+# killed leaves <lane>/updating, and --settle or the next run brings it to its end.
+#
+# <lane>/update says how the last run ended, for the lane's check: a line "<level> <time> <time of the
+# last good run>" and a line of text. No text holds a login, an address or what a program printed.
+set +ax
+set -uo pipefail
+unset LD_LIBRARY_PATH LD_PRELOAD BASH_ENV shown old_shown list value
+export LC_ALL=C
+umask 077
+ulimit -c 0
+
+keep_days=7
+stopped_for=900 # seconds that an update may stop the service; checks/service allows a minute more
+get_well=120    # seconds until a started service must be well
+# Tables whose rows are logins or lead to them. backup.ps1 knows the same ones by name, so an update
+# that renames one has to wait until both do.
+tables='ciphers folders folders_ciphers attachments sends users twofactor'
+
+fail() {
+    echo "update-lane: $1" >&2
+    exit "${2:-1}"
+}
+usage() { fail 'usage: update-lane [--settle | --back] <shared|strongbox|vaultwarden>' 2; }
+task=update
+case "${1-}" in --settle | --back) task=${1#--}; shift ;; esac
+[[ $# -eq 1 && $1 =~ ^(shared|strongbox|vaultwarden)$ ]] || usage
+lane=$1
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P) || exit 1
+lapis=${here%/*}
+root=${HOME:?}/.local/state/strongbox-lapis
+state=$root/$lane
+updating=$state/updating
+runtime=$(readlink -e "${XDG_RUNTIME_DIR:-/run/user/$UID}") || fail 'this user has no run-time folder'
+export XDG_RUNTIME_DIR=$runtime
+# In memory, because the check of the logins keeps its copy there.
+room=$runtime/strongbox-update-$lane
+checked=$runtime/strongbox-vaultwarden-check
+service=vaultwarden.service
+data=$HOME/.local/share/strongbox-lapis/vaultwarden
+copy=$data.update-check
+aside=$data.before-update
+put_back=$data.put-back
+undone=$data.after-update
+mark=$state/update-mark
+ca=$HOME/.local/share/strongbox-lapis/tls/ca.pem
+# systemd starts user units without the folders that a login shell adds.
+export PATH=$PATH:$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin
+
+say() { echo "update-lane: $1"; }
+flakes() { nix --extra-experimental-features 'nix-command flakes' "$@"; }
+is_vaultwarden() { [ "$lane" = vaultwarden ]; }
+
+[ -d "$state" ] || fail "$lane is not installed. Run install.sh $lane first"
+# Held together with install.sh and `restore`, also by each program that this run starts.
+exec {running}<"$root" && flock -w 120 "$running" ||
+    fail 'another update, install.sh or a restore is at work. Nothing was changed'
+
+# How the run ended.
+
+last_good=0
+{ read -r _ _ last_good <"$state/update"; } 2>/dev/null
+[[ $last_good =~ ^[0-9]{1,12}$ ]] || last_good=0
+# <level> <text>
+keep_result() {
+    [ "$1" != ok ] || last_good=$EPOCHSECONDS
+    printf '%s %s %s\n%s\n' "$1" "$EPOCHSECONDS" "$last_good" "$2" >"$state/update.new" &&
+        mv -fT "$state/update.new" "$state/update" || say 'the result cannot be written'
+}
+finish() {
+    keep_result "$1" "$2"
+    say "$2"
+    [ "$1" != bad ]
+    exit
+}
+
+server='' stage='' interrupted='' reason=''
+clean_up() {
+    trap '' HUP INT TERM
+    [ -z "$server" ] || { kill "$server"; wait "$server"; } 2>/dev/null
+    [ -z "$stage" ] || rm -rf "${stage:?}"
+    rm -rf "${room:?}"
+    ! is_vaultwarden || rm -rf "${checked:?}" "${copy:?}" "${copy:?}.new" "${aside:?}.new" "${aside:?}.old"
+    [ -z "$interrupted" ] || [ ! -e "$updating" ] || settle
+}
+trap clean_up EXIT
+trap 'interrupted=1; exit 129' HUP
+trap 'interrupted=1; exit 130' INT
+trap 'interrupted=1; exit 143' TERM
+
+# The programs.
+
+versions_of() { cat "$1/share/strongbox-lapis/versions" 2>/dev/null; }
+# <versions> <versions> Prints the programs that are older in the second.
+older_programs() {
+    local name version other
+    while read -r name version; do
+        other=$(awk -v name="$name" '$1 == name { print $2 }' <<<"$2")
+        [ -n "$other" ] || continue
+        [ "$(printf '%s\n' "$version" "$other" | sort -V | tail -n 1)" = "$other" ] ||
+            printf '%s %s is older than the running %s\n' "$name" "$other" "$version"
+    done <<<"$1"
+}
+# <versions> <versions> Prints on one line what the second has and the first has not.
+new_versions() {
+    local text
+    text=$(grep -vxFf <(echo "$1") <<<"$2" | paste -sd , -)
+    echo "${text:-the same versions, built again}"
+}
+# <set> GNU ln replaces a link in one rename. Nix has recorded the place of this one.
+make_current() { ln -sfnT "$1" "$state/current"; }
+# <file> <lock file of the lane's folder> Puts a whole file into its place.
+put_lock() { cp "$1" "$state/$2.new" && sync "$state/$2.new" && mv -fT "$state/$2.new" "$state/$2"; }
+# Before the first update the lane has no lock file of its own.
+lock_back() {
+    if [ -e "$state/flake.lock.previous" ]; then
+        put_lock "$state/flake.lock.previous" flake.lock
+    else
+        rm -f "$state/flake.lock"
+    fi
+}
+
+# <program> [argument]...
+runs() {
+    env -i HOME="$room" PATH=/usr/bin:/bin BITWARDENCLI_APPDATA_DIR="$room" \
+        timeout -k 5 60 "$new/bin/$1" "${@:2}" </dev/null >/dev/null 2>&1 || {
+        fault="$1 does not run"
+        return 1
+    }
+}
+all_run() {
+    local program programs
+    case $lane in
+        shared) programs='age age-keygen rclone cloudflared pasta bwrap' ;;
+        strongbox) programs='sqlite3' ;;
+        vaultwarden) programs='vaultwarden bw sqlite3 age' ;;
+    esac
+    rm -rf "${room:?}"
+    mkdir "$room" || { fault='the run-time folder cannot be written'; return 1; }
+    for program in $programs; do runs "$program" --version || return; done
+    [ "$lane" != shared ] || runs ssh -V || return
+    ! is_vaultwarden || runs openssl version || return
+    # The settings file keeps pwsh out of the journal.
+    is_vaultwarden || runs pwsh -NoProfile -NonInteractive \
+        -SettingsFile "$lapis/vaultwarden/powershell.config.json" -Command 'exit 0'
+}
+
+# The services.
+
+is() { [ "$(systemctl --user is-active "$1" 2>/dev/null)" = "$2" ]; }
+systemd_answers() { systemctl --user show -p Version --value >/dev/null 2>&1; }
+stopped() { is "$service" inactive || is "$service" failed; }
+set_mark() {
+    ! is_vaultwarden || { echo $((EPOCHSECONDS + stopped_for)) >"$mark.new" && mv -fT "$mark.new" "$mark"; }
+}
+# Seconds until the end in the mark, or four minutes while the service runs.
+left() {
+    local end
+    if ! read -r end 2>/dev/null <"$mark"; then
+        echo 240
+    elif [ "$end" -gt "$EPOCHSECONDS" ]; then
+        echo $((end - EPOCHSECONDS))
+    else
+        echo 1
+    fi
+}
+
+# Prints the running services that take programs from this lane. Those of `shared` are named in the
+# start scripts of other lanes.
+services() {
+    local unit folder
+    for unit in "$lapis"/*/units/*.service; do
+        folder=${unit%/units/*}
+        grep -qs '^Restart=' "$unit" || continue
+        [ "${folder##*/}" = "$lane" ] || { [ "$lane" = shared ] && grep -qsF shared/current "$folder"/start*; } || continue
+        ! is "${unit##*/}" active || echo "${unit##*/} $folder"
+    done
+}
+# Prints the checks of these services that are bad.
+bad_checks() {
+    local folder check
+    while read -r _ folder; do
+        for check in "$folder"/checks/*; do
+            [ -x "$check" ] || continue
+            [[ $(timeout -k 2 30 "$check" 2>/dev/null) != 'bad '* ]] || echo "${check#"$lapis/"}"
+        done
+    done <<<"$used" | sort -u
+}
+used='' bad_before=''
+# Starts what uses the lane's programs, and says whether it gets well.
+gets_well() {
+    local end=$((SECONDS + get_well)) name said worse
+    if is_vaultwarden; then
+        systemctl --user start "$service"
+    elif [ -n "$used" ]; then
+        while read -r name _; do systemctl --user restart "$name"; done <<<"$used"
+    else
+        return 0
+    fi
+    while :; do
+        if is_vaultwarden; then
+            said=$("$lapis/vaultwarden/checks/service" 2>/dev/null)
+            [[ $said != 'ok '* ]] || return 0
+        else
+            worse=$(bad_checks | grep -vxFf <(echo "$bad_before"))
+            [ -n "$worse" ] || return 0
+            said="bad: ${worse//$'\n'/, }"
+        fi
+        [ "$SECONDS" -lt "$end" ] || break
+        sleep 2
+    done
+    say "not well after $get_well seconds: ${said#* }"
+    return 1
+}
+
+# The data.
+
+sql() { env -i "$old/bin/sqlite3" -batch -init /dev/null "$1/db.sqlite3" "$2" 2>/dev/null; }
+# <data folder> Prints each table with its number of rows. An app that signs in adds a device.
+counts() {
+    local name names query=''
+    names=$(sql "$1" "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite%'
+        AND name NOT IN ('__diesel_schema_migrations', 'devices') ORDER BY name") && [ -n "$names" ] || return 1
+    while read -r name; do
+        [[ $name =~ ^[A-Za-z0-9_]+$ ]] || return 1
+        query+="SELECT '$name ' || count(*) FROM \"$name\"; "
+    done <<<"$names"
+    sql "$1" "$query"
+}
+# <counts> <counts> Prints the tables that lost or gained rows. An empty one may go.
+other_counts() {
+    local name count now
+    while read -r name count; do
+        now=$(awk -v name="$name" '$1 == name { print $2 }' <<<"$2")
+        [ "$now" != "$count" ] || continue
+        [ "$now:$count" != :0 ] || [[ " $tables " == *" $name "* ]] || continue
+        echo "$name"
+    done <<<"$1"
+}
+# <data folder> Prints everything that decides which programs can read it.
+form() {
+    sql "$1" "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY type, name;
+        SELECT version FROM __diesel_schema_migrations ORDER BY version"
+}
+same_form() {
+    local now before
+    now=$(form "$data") && before=$(form "$aside") && [ -n "$now" ] && [ "$now" = "$before" ]
+}
+# Whether the logins are those from before the update, in all that both forms of the data have.
+same_logins() {
+    local table columns other=${aside//\'/\'\'}/db.sqlite3
+    [ -f "$aside/db.sqlite3" ] || return
+    for table in $tables; do
+        columns=$(sql "$data" "ATTACH '$other' AS aside; SELECT group_concat('\"' || a.name || '\"')
+            FROM pragma_table_info('$table', 'main') AS a JOIN pragma_table_info('$table', 'aside') AS b ON a.name = b.name") && [ -n "$columns" ] || return
+        [ "$(sql "$data" "ATTACH '$other' AS aside;
+            SELECT (SELECT count(*) FROM main.\"$table\") = (SELECT count(*) FROM aside.\"$table\")
+                AND NOT EXISTS (SELECT $columns FROM main.\"$table\" EXCEPT SELECT $columns FROM aside.\"$table\")")" = 1 ] || return
+    done
+}
+# <from> <to> Copies a folder that nothing writes to, to <to>.new. The caller gives a whole copy its name.
+copy_whole() {
+    rm -rf "${2:?}.new" && timeout "$(left)" cp -a "$1" "$2.new" && sync -f "$2.new" && touch "$2.new" || {
+        rm -rf "${2:?}.new"
+        return 1
+    }
+}
+
+# Older data makes what `logins` keeps wrong, and bw does not notice.
+# The lock file stays, because a call may wait for it.
+forget_logins() {
+    local session=$runtime/strongbox-logins
+    [ -d "$session" ] || return 0
+    ( exec {kept}>"$session/lock" && flock -w 60 "$kept" &&
+        find "$session" -mindepth 1 -maxdepth 1 ! -name lock -exec rm -rf {} + ) ||
+        say 'the copy that logins keeps cannot be removed'
+}
+
+# The check of a set on a copy of the data.
+
+sealed() {
+    local name
+    for name in bw-client-id bw-client-secret bw-master-password; do
+        [ -e "$HOME/.config/strongbox-lapis/sealed/$name" ] || [ -e "$HOME/.config/strongbox-lapis/sealed/$name.plain" ] || return
+    done
+}
+# <path> [option of curl]... Prints the status and leaves the answer in $room/body.
+ask() {
+    curl -q -s --noproxy '*' --max-time 5 --cacert "$ca" -o "$room/body" -w '%{http_code}' "${@:2}" "https://localhost:$port$1" 2>/dev/null
+}
+# <argument of logins>... What it says on stderr can name logins.
+read_logins() {
+    LOGINS_SERVER=https://localhost:$port LOGINS_SESSION=$room/session LOGINS_PROGRAMS=$set \
+        timeout -k 5 "$(left)" "$lapis/vaultwarden/logins" "$@" 2>/dev/null
+}
+look_at() {
+    local set=$1 port='' end=$((SECONDS + 60)) status
+    while :; do
+        kill -0 "$server" 2>/dev/null || { fault='does not start'; return 1; }
+        if read -r port 2>/dev/null <"$checked/open-port" && [ "$(ask /alive)" = 200 ]; then break; fi
+        [ "$SECONDS" -lt "$end" ] || { fault='does not answer within 60 seconds'; return 1; }
+        sleep 0.2
+    done
+    [ "$(ask /)" = 200 ] && grep -qF '<script' "$room/body" || { fault='does not show its web page'; return 1; }
+    status=$(ask /identity/accounts/register/send-verification-email -H 'Content-Type: application/json' \
+        -d '{"email":"update-check@example.invalid","name":"update check"}')
+    [ "$status" = 400 ] && grep -qF 'Registration not allowed' "$room/body" ||
+        { fault='does not say that sign-ups are closed'; return 1; }
+    sealed || return 0
+    list=$(read_logins list) || { fault="does not give its logins (logins ended with $?)"; return 1; }
+    value=$(read_logins get --fresh update-check)
+    case $? in
+        0) value="is $value" ;;
+        2) value='several' ;;
+        3) value='none' ;;
+        *) fault='does not give the login update-check'; return 1 ;;
+    esac
+    shown=$list$'\n'$value
+}
+# <set> Runs its server on $copy, at a port that only this run knows. Leaves in $shown what an app sees
+# there, or in $fault what is wrong. The server ends with this run, also when that is killed.
+look() {
+    local code
+    shown='' fault=''
+    rm -rf "${room:?}" "${checked:?}"
+    mkdir "$room" || { fault='has no run-time folder'; return 1; }
+    setpriv --pdeathsig TERM "$lapis/vaultwarden/start" --check "$1" "$copy" </dev/null >"$room/said" 2>&1 &
+    server=$!
+    look_at "$1"
+    code=$?
+    kill "$server" 2>/dev/null
+    wait "$server" 2>/dev/null
+    server=''
+    # What `start` says holds no names.
+    [ "$code" -eq 0 ] || tail -n 20 "$room/said" >&2
+    return "$code"
+}
+# Compares the old and the new programs on $copy and uses it up. Fails with $fault, and with $bad_set
+# when the new ones are the cause.
+compare() {
+    local before after
+    bad_set=''
+    look "$old" || { fault="the running version, tried on a copy, $fault"; return 1; }
+    old_shown=$shown
+    before=$(counts "$copy") && [ -n "$before" ] || { fault='the rows of the database cannot be counted'; return 1; }
+    bad_set=1
+    look "$new" || { fault="the new version $fault"; return 1; }
+    after=$(counts "$copy") || { fault='the new version leaves a database that cannot be read'; return 1; }
+    after=$(other_counts "$before" "$after")
+    [ -z "$after" ] || { fault="the new version has other numbers of rows in ${after//$'\n'/, }"; return 1; }
+    [ "${shown%$'\n'*}" = "${old_shown%$'\n'*}" ] || { fault='the new version shows other logins than the running one'; return 1; }
+    [ "$shown" = "$old_shown" ] || { fault='the new version gives another value for the login update-check'; return 1; }
+    case $shown in
+        '') unread='no login was read, because bw-client-id, bw-client-secret or bw-master-password is not sealed' ;;
+        *$'\n''is '*) unread='' ;;
+        *) unread='no password was read, because there is not one login named update-check' ;;
+    esac
+    bad_set='' shown='' old_shown='' list='' value=''
+    rm -rf "${copy:?}"
+}
+
+# The end of an update, from what is on the disk alone.
+
+forget_update() {
+    rm -f "$updating" "$mark" "$state/update-next"
+}
+forget_way_back() {
+    rm -f "$state/previous" "$state/flake.lock.previous"
+    ! is_vaultwarden || rm -rf "${aside:?}"
+}
+accept() {
+    local text
+    text="updated: $(new_versions "$(versions_of "$old")" "$(versions_of "$new")")"
+    ! is_vaultwarden || forget_logins
+    rm -f "$state/update-refused" "$state/flake.lock.next"
+    forget_update
+    [ -z "${unread-}" ] || finish note "$text; $unread"
+    finish ok "$text"
+}
+# Keeps the hourly backup and `restore` away while the data moves.
+hold_backup() {
+    ! is_vaultwarden || [ -n "${backup_held-}" ] ||
+        { exec {backup_held}>>"$state/backup.lock" && flock -w 1800 "$backup_held"; } || { backup_held=''; return 1; }
+}
+let_go_of_backup() {
+    [ -z "${backup_held-}" ] || exec {backup_held}>&-
+    backup_held=''
+}
+# Brings the old programs back, and the data that they can read. Ends with 2 when that would lose logins.
+go_back() {
+    if is_vaultwarden; then
+        hold_backup || return
+        set_mark
+        systemctl --user stop "$service"
+        stopped || return 1
+        if [ -d "$data" ]; then
+            rm -rf "${put_back:?}"
+            if ! same_form; then
+                same_logins || return 2
+                rm -rf "${undone:?}"
+                # From the second move on, `start` finds the data at $put_back.
+                copy_whole "$aside" "$put_back" && mv -T "$put_back.new" "$put_back" && mv -T "$data" "$undone" || return 1
+            fi
+        fi
+    fi
+    make_current "$old" || return 1
+    if is_vaultwarden; then
+        [ -d "$data" ] || mv -T "$put_back" "$data" || return 1
+        forget_logins
+    fi
+}
+# Ends the update that $updating names. $reason says what was wrong with it, if anything.
+settle() {
+    local current text code
+    { read -r old && read -r new; } <"$updating"
+    [ -d "$old" ] && [ -d "$new" ] || {
+        forget_update
+        finish bad 'an update broke off, and its programs are not known any more. Look at the lane yourself'
+    }
+    systemd_answers || finish bad 'systemctl --user does not answer, so the last update was not brought to its end'
+    [ -n "$used" ] || used=$(services)
+    current=$(readlink -e "$state/current")
+    text=${reason:-the last run broke off}
+    set_mark
+    if [ "$current" = "$new" ] && [ -z "$reason" ]; then
+        [ ! -e "$state/flake.lock.next" ] || put_lock "$state/flake.lock.next" flake.lock
+        ! gets_well || accept
+        reason='it does not get well as the service'
+        text=$reason
+    fi
+    if [ "$current" != "$old" ]; then
+        go_back
+        code=$?
+        if [ "$code" -eq 2 ]; then
+            systemctl --user start "$service"
+            forget_update
+            versions_of "$new" >"$state/update-refused"
+            finish bad "the new programs stay although $text: logins were changed since the update, and the old programs cannot read the data"
+        elif [ "$code" -ne 0 ]; then
+            systemctl --user start "$service"
+            finish bad "the way back was cut off ($text). Run update-lane --settle $lane"
+        fi
+    fi
+    lock_back || finish bad "the way back was cut off ($text). Run update-lane --settle $lane"
+    [ -z "$reason" ] || [ -n "${other_cause-}" ] || versions_of "$new" >"$state/update-refused"
+    if gets_well; then
+        forget_way_back
+        ! is_vaultwarden || rm -rf "${undone:?}"
+        forget_update
+        rm -f "$state/flake.lock.next"
+        [ "$task" != back ] || finish note "went back on request to: $(new_versions "$(versions_of "$new")" "$(versions_of "$old")")"
+        finish bad "not updated: $text. The old programs run"
+    fi
+    forget_update
+    finish bad "not updated: $text. The old programs are back and do not get well either"
+}
+
+# What an earlier run left. Nothing here is the only copy of anything.
+remove_leftovers() {
+    local since
+    rm -f "$state"/{flake.lock,flake.lock.previous,flake.lock.next,update,update-mark}.new \
+        "$state/flake.lock.next" "$state/update-next" "$mark"
+    rm -rf "${room:?}"
+    if is_vaultwarden; then
+        rm -rf "${checked:?}" "${copy:?}" "${copy:?}.new" "${aside:?}.new" "${aside:?}.old" "${put_back:?}.new"
+        [ ! -d "$data" ] || rm -rf "${put_back:?}"
+        since=$(stat -c %Y "$aside" 2>/dev/null) || since=$(stat -c %Y "$state/previous" 2>/dev/null)
+    else
+        since=$(stat -c %Y "$state/previous" 2>/dev/null)
+    fi
+    [ -z "$since" ] || [ $((EPOCHSECONDS - since)) -lt $((keep_days * 86400)) ] || {
+        forget_way_back
+        ! is_vaultwarden || rm -rf "${undone:?}"
+        say "removed what was kept from before the last update, $keep_days days ago"
+    }
+}
+
+[ ! -e "$updating" ] || settle
+remove_leftovers
+[ "$task" != settle ] || exit 0
+old=$(readlink -e "$state/current") && [ -n "$(versions_of "$old")" ] ||
+    fail "the programs of $lane are not here, or do not say their versions. Run install.sh $lane first"
+
+if [ "$task" = back ]; then
+    new=$old
+    old=$(readlink -e "$state/previous") && [ "$old" != "$new" ] ||
+        fail "there is nothing to go back to. What was there before an update is kept for $keep_days days"
+    printf '%s\n' "$old" "$new" >"$updating.new" && mv -fT "$updating.new" "$updating" || fail 'the state cannot be written'
+    reason='going back was asked for'
+    settle
+fi
+
+keep_result bad 'the last run broke off'
+
+# Before anything is fetched.
+systemd_answers || finish bad 'not updated: systemctl --user does not answer'
+used=$(services)
+needed=$((3 * 1024 ** 3))
+if is_vaultwarden; then
+    ! is vaultwarden-open-signups.service active || finish note 'not updated: sign-ups for the first account were open'
+    is "$service" active || finish bad 'not updated: Vaultwarden does not run'
+    [ -f "$data/db.sqlite3" ] || finish bad 'not updated: Vaultwarden has no database'
+    size=$(du -s --block-size=1 "$data" | cut -f 1)
+    needed=$((needed + 4 * ${size:-0}))
+else
+    bad_before=$(bad_checks)
+fi
+places=("$HOME")
+[ ! -d /nix/store ] || places+=(/nix/store)
+free=$(df --output=avail -B1 "${places[@]}" | tail -n +2 | sort -n | head -n 1)
+[ "${free:-0}" -ge "$needed" ] || finish bad "not updated: less than $((needed / 1024 ** 3 + 1)) GB of disk space is free"
+
+# The newest set. The other lanes stay as they are in this lock file.
+lock=$state/flake.lock
+[ -e "$lock" ] || lock=$lapis/flake.lock
+stage=$(mktemp -d) && cp "$lapis/flake.nix" "$stage/flake.nix" && cp "$lock" "$stage/flake.lock" ||
+    finish bad 'not updated: no temporary folder can be written'
+flakes flake update "nixpkgs-$lane" --flake "path:$stage" ||
+    finish bad 'not updated: the newest programs cannot be looked up. The network may be away'
+flake=path:$stage#$lane
+new=$(flakes eval --raw --no-update-lock-file "$flake.outPath") && [ -n "$new" ] &&
+    versions=$(flakes eval --raw --no-update-lock-file "$flake.versions") && [ -n "$versions" ] ||
+    finish bad 'not updated: Nix cannot read the newest programs'
+[ "$new" != "$old" ] || finish ok 'the programs are the newest'
+older=$(older_programs "$(versions_of "$old")" "$versions")
+[ -z "$older" ] || finish note "not updated: the newest ${older//$'\n'/, }"
+[ "$(cat "$state/update-refused" 2>/dev/null)" != "$versions" ] ||
+    finish bad "not updated: these versions failed in the service or were taken back, and are not tried again. To try them, remove ~/${state#"$HOME/"}/update-refused"
+if is_vaultwarden; then
+    # nixpkgs builds these programs, which takes hours. The set itself is only links.
+    unbuilt=$(flakes build --dry-run --no-link --no-update-lock-file "$flake" 2>&1 |
+        awk '/ will be built:$/ { on = 1; next } /:$/ { on = 0 }
+            on && sub(/^ *\/nix\/store\/[a-z0-9]+-/, "") { sub(/\.drv$/, ""); print }' |
+        grep -vE '^(strongbox-lapis-vaultwarden|versions)$' | head -n 3 | paste -sd , -)
+    [ -z "$unbuilt" ] || finish note "not updated: waiting until nixpkgs has built $unbuilt"
+fi
+flakes build --no-update-lock-file --out-link "$state/update-next" "$flake" && [ "$(readlink -e "$state/update-next")" = "$new" ] ||
+    finish bad 'not updated: the newest programs cannot be fetched or built'
+all_run || finish bad "not updated: in the newest programs $fault"
+
+# While the service runs.
+if is_vaultwarden; then
+    mkdir "$copy" &&
+        (cd "$copy" && env -i "$old/bin/sqlite3" -batch -init /dev/null "$data/db.sqlite3" \
+            "PRAGMA busy_timeout = 10000; VACUUM INTO 'db.sqlite3'" >/dev/null) &&
+        cp -a "$data"/rsa_key* "$copy/" || finish bad 'not updated: the data cannot be copied'
+    for name in attachments sends; do
+        # One that goes in between was deleted by its owner.
+        [ ! -d "$data/$name" ] || cp -a "$data/$name" "$copy/" 2>/dev/null
+    done
+    compare || finish bad "not updated: $fault"
+
+    backup=backup-vaultwarden.service
+    # A run of the timer may have begun before the last login was saved.
+    ! is "$backup" activating || systemctl --user start "$backup"
+    began=$(date -u +%FT%T)
+    if ! systemctl --user start "$backup"; then
+        code=$(systemctl --user show -p ExecMainStatus --value "$backup" 2>/dev/null)
+        [ "$code" = 20 ] || finish bad 'not updated: the backup before it broke off'
+        # 20 can also mean that this device has its checked file and a place did not take it. The
+        # way back needs no place, and checks/backup shows the trouble.
+        kept=${STRONGBOX_HOME-$HOME/.strongbox}/vaultwarden-backup-state.json
+        verified=$(sed -n 's/^  "lastVerifiedAt": "\([^"]*\)",*$/\1/p' "$kept" 2>/dev/null)
+        grep -qE '^  "error": null,?$' "$kept" 2>/dev/null && [[ $verified > $began ]] ||
+            finish bad 'not updated: the backup before it failed'
+        say 'the backup is good on this device, and a place has no copy of it yet'
+    fi
+fi
+
+# The way back. Nix makes the link itself, because its clean-up spares only links that it has recorded.
+flakes build --out-link "$state/previous" "$old" || finish bad 'not updated: the running programs cannot be kept'
+rm -f "$state/flake.lock.previous"
+{ [ ! -e "$state/flake.lock" ] || put_lock "$state/flake.lock" flake.lock.previous; } &&
+    put_lock "$stage/flake.lock" flake.lock.next || finish bad 'not updated: the lock file cannot be written'
+hold_backup || finish bad 'not updated: a backup did not end within 30 minutes'
+
+# From here on the service may be down, and whatever happens goes through settle.
+set_mark && printf '%s\n' "$old" "$new" >"$updating.new" && mv -fT "$updating.new" "$updating" || {
+    rm -f "$mark"
+    finish bad 'not updated: the state cannot be written'
+}
+# <reason> [when something else than the new programs is the cause]
+undo() {
+    reason=$1 other_cause=${2-}
+    settle
+}
+if is_vaultwarden; then
+    systemctl --user stop "$service"
+    stopped || undo 'the service does not stop' x
+    # The data itself is not touched before the check has passed.
+    copy_whole "$data" "$aside" || undo 'the data cannot be copied' x
+    [ ! -e "$aside" ] || mv -T "$aside" "$aside.old"
+    mv -T "$aside.new" "$aside" || undo 'the data cannot be copied' x
+    rm -rf "${aside:?}.old"
+    copy_whole "$aside" "$copy" && mv -T "$copy.new" "$copy" || undo 'the data cannot be copied' x
+    compare || {
+        [ -n "$bad_set" ] || undo "$fault" x
+        undo "$fault"
+    }
+    [ "$(left)" -gt $((get_well + 60)) ] || undo 'the check took too long' x
+    stopped || undo 'something started the service during the update' x
+fi
+# The lock file goes first: a backup in between names programs that are too new, never too old.
+put_lock "$state/flake.lock.next" flake.lock && make_current "$new" || undo 'the new programs cannot be put in place' x
+gets_well && { let_go_of_backup; accept; }
+systemd_answers || finish bad 'systemctl --user does not answer. Run update-lane --settle '"$lane"
+undo 'it does not get well as the service'

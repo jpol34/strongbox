@@ -449,7 +449,7 @@ run_at $((last + 26 * 3600))
 check "the next run makes it good" eval 'NOW=$((last + 26 * 3600)) says backup ok'
 
 # As a whole.
-for name in backup certificate service sign-ins; do
+for name in backup certificate service sign-ins update; do
     check "$name can be started" [ -x "$source/vaultwarden/checks/$name" ]
 done
 check "every check has said something" [ "$(wc -l <"$work/all-answers")" -gt 100 ]

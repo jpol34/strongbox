@@ -614,6 +614,11 @@ check "also when it failed" has vaultwarden-open-signups.service OnFailure=vault
 hardening() { sed -n '/^# Shared by both units/,/^$/p' "$units/$1"; }
 check "both units have the same limits" [ "$(hardening vaultwarden.service)" = "$(hardening vaultwarden-open-signups.service)" ]
 check "and there are some" [ -n "$(hardening vaultwarden.service)" ]
+check "an update is looked for clear of the nightly work and of the backup" has update-vaultwarden.timer \
+    'OnCalendar=*-*-* 04:25:00 America/Chicago'
+check "a run that was killed is brought to its end" has update-vaultwarden.service \
+    'ExecStopPost=-"%Y/../../shared/update-lane" --settle vaultwarden'
+check "also after a power cut" has settle-vaultwarden.service WantedBy=default.target
 used='22 3000 5432 8317 20241 20660 39766 39883'
 real=$(cat "$source/vaultwarden/port")
 check "the port is free on the device, and below those of outgoing connections" \
