@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Says how the last run of update-lane for Vaultwarden ended, and whether runs still come. The timer
-# starts one every night. As long as the data from before a run is there that has rows which were lost,
-# that comes first, because write-health cuts a long text at its end.
+# starts one every night. As long as a folder with rows that were removed or changed since its run is
+# there, that comes first, because write-health cuts a long text at its end.
 set -uo pipefail
 export LC_ALL=C
 
@@ -29,7 +29,7 @@ for folder in "$updates"/*/; do
     [ -z "$lost" ] || { more=$((more + 1)); continue; }
     folder=${folder%/}
     [[ $tables =~ ^[A-Za-z0-9_,-]+$ ]] || tables=unknown
-    lost="Until $(date -d "@$goes" +%F), ~/${folder#"$HOME/"} holds data that an update changed or removed: $tables"
+    lost="Until $(date -d "@$goes" +%F), ~/${folder#"$HOME/"} holds what was removed or changed since the update: $tables"
 done
 [ "$more" -eq 0 ] || lost+=" (and $more more there)"
 # <level> <text>

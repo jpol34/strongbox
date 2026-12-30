@@ -19,9 +19,11 @@
 #   data               the data from before the run, copied after the service was stopped
 #   key, left          a random key, and with it a hash of each row, and each file of attachments and
 #                      sends, as the new programs had them when they began, before an app signed in
+#   stamps             the same of what changes with everything that a person changes
 #   columns, left-out  a hash of each column, to say where the data differs, and the columns into which
 #                      the new version writes the time or a new ID by itself
 #   after              the data that was moved away when that from before the run was put in its place
+#   services, bad      for the other lanes: what uses the programs, and which of its checks were bad
 #   way                for --back: the number of the run that it goes back to
 #   state              one line: <word> <time when the folder goes> [tables with rows that were lost]
 # The word is `open` from before the service stops until the run ends, then `taken` or `undone`. A
@@ -29,12 +31,14 @@
 # run that was killed is brought to its end by --settle or by the next run, from its state and from
 # which programs `current` leads to.
 #
-# A folder stays for 7 days, whatever became of its run. Where rows from before a run are gone or
-# changed, its state names them, and checks/update tells it as long as the folder is there.
+# A folder stays for 7 days, whatever became of its run and however full the disk is. Where rows from
+# before a run are gone or changed, or data that cannot be read was moved away, its state names it, and
+# checks/update tells it as long as the folder is there.
 #
 # --back undoes the run that last changed Vaultwarden's own version. Where the old programs can read
 # the data as it is, only the programs change. Where they cannot, the data from before comes back, and
-# only if nobody changed anything since: the data must still be what `left` says.
+# only if nobody changed anything since: `stamps` must still be true of the data, or else `left`. Data
+# that cannot be read at all gives way too. A version that fails as the service is undone the same way.
 #
 # At each moment, a start of the service finds programs and data that fit each other.
 #
@@ -55,6 +59,8 @@ get_well=120    # seconds until a started service must be well
 tables='ciphers folders folders_ciphers attachments sends users twofactor'
 # Tables that a sign-in alone writes to, or a visitor of a send with a code.
 sign_ins="'devices', 'twofactor_incomplete', 'twofactor_duo_ctx', 'sso_auth', 'auth_requests', 'sends_otp'"
+# Tables that Vaultwarden 1.38.0 can write to for a person without a new time in users.updated_at.
+unstamped='twofactor webauthn_credentials org_policies groups groups_users collections_groups invitations organization_api_key sso_users'
 
 fail() {
     echo "update-lane: $1" >&2
@@ -216,28 +222,11 @@ free_space() {
     [ ! -d /nix/store ] || places+=(/nix/store)
     df --output=avail -B1 "${places[@]}" | tail -n +2 | sort -n | head -n 1
 }
-# <bytes> Where room is short, the oldest copies go before their time. One with rows that were lost
-# stays, and so does each when all of them would not be enough.
-make_room() {
-    local folder size free could word goes lost list=()
+# <bytes>
+has_room() {
+    local free
     free=$(free_space)
-    could=${free:=0}
-    [ "$free" -lt "$1" ] || return 0
-    while read -r folder; do
-        read_state "$folder"
-        [ -z "$lost" ] && [ "$folder" != "$way" ] || continue
-        size=$(du -s --block-size=1 "$folder" | cut -f 1)
-        could=$((could + ${size:-0}))
-        list=("$folder" "${list[@]}")
-    done < <(folders)
-    [ "$could" -ge "$1" ] || return
-    for folder in "${list[@]}"; do
-        say "removed ~/${folder#"$HOME/"}, because the disk is full"
-        drop "$folder"
-        free=$(free_space)
-        [ "${free:-0}" -lt "$1" ] || return 0
-    done
-    return 1
+    [ "${free:-0}" -ge "$1" ]
 }
 too_full() { echo "less than $(($1 / 1024 ** 3 + 1)) GB of disk space is free"; }
 
@@ -461,19 +450,28 @@ values() {
 }
 # Rows of twofactor from type 1000 on are challenges.
 declare -A only=([twofactor]=' WHERE atype < 1000')
-# <data folder> Prints for each row its table, a hash of it with the key in the file $key and, for a send,
-# when it goes by itself, and then the files.
+# <data folder> [table]... Prints for each row its table, a hash of it with the key in the file $key and,
+# for a send, when it goes by itself, and then the files. With names of tables, only the rows of these.
 rows() {
     local list table column value query='' name ends file=${key//\'/\'\'}
     local -A text=()
     [ -s "$key" ] && list=$(values "$1") || return
     while read -r table column value; do text[$table]+=" || ' $column ' || quote($value)"; done <<<"$list"
     for name in "${!text[@]}"; do
+        [ $# -eq 1 ] || [[ " ${*:2} " == *" $name "* ]] || continue
         ends=''
         [ "$name" != sends ] || ends=" || ' ' || coalesce(strftime('%s', deletion_date), '-')"
         query+="SELECT '$name ' || lower(hex(sha3(readfile('$file') || '$name'${text[$name]})))$ends FROM \"$name\"${only[$name]-}; "
     done
-    { sql "$1" "$query" && files "$1"; } | sort
+    { sql "$1" "$query" && { [ $# -gt 1 ] || files "$1"; }; } | sort
+}
+# <data folder> Prints a hash for each user with the time in updated_at, and the rows that have no part in
+# it. Vaultwarden sets that time with each change of a login, a folder, a send, a collection or the user.
+stamps() {
+    local file=${key//\'/\'\'}
+    # shellcheck disable=SC2086
+    { sql "$1" "SELECT 'users ' || lower(hex(sha3(readfile('$file') || uuid || ' ' || quote(updated_at)))) FROM users" &&
+        rows "$1" $unstamped; } | sort
 }
 # <data folder> Prints for each column a hash of all its values, to tell where two copies differ.
 columns() {
@@ -484,6 +482,8 @@ columns() {
     done <<<"$list"
     sql "$1" "$query" | sort
 }
+# <data folder> Whether every row of the database can be read.
+can_read() { columns "$1" >/dev/null; }
 # <columns> <columns> Prints the names of those that differ.
 other_columns() { comm -3 <(echo "$1") <(echo "$2") | awk 'NF { print $1 }' | sort -u; }
 say_other_columns() {
@@ -505,9 +505,17 @@ tables_gone() {
         echo tables-that-cannot-be-read
     fi
 }
-# <folder of a run> Whether the data is still what the new programs of that run began with.
+# <folder of a run> Whether nobody changed the data since the new programs of that run began with it. Where
+# the stamps are the same, all else that differs is the work of the version itself. Where they are not, an
+# app may only have signed in, so the rows decide. Data without readable stamps and rows holds nothing that
+# the service could show.
 nobody_changed_it() {
     local then now key=$1/key
+    if now=$(stamps "$data"); then
+        [ ! -s "$1/stamps" ] || [ "$now" != "$(<"$1/stamps")" ] || return 0
+    elif ! can_read "$data" && can_read "$1/data"; then
+        return 0
+    fi
     [ -s "$1/left" ] && then=$(<"$1/left") && now=$(rows "$data") && [ -n "$now" ] || return
     [ -n "$(gone "$then" "$now")" ] || [ -n "$(comm -13 <(echo "$then") <(echo "$now"))" ] || return 0
     say_other_columns "$(cat "$1/columns")" "$(columns "$data")"
@@ -520,8 +528,14 @@ copy_whole() {
     return 1
 }
 # <data folder> Puts a copy of it into the place of the data, for programs that can read both. A start of
-# the service between the two moves finds the copy.
-swap_in() { copy_whole "$1" "$put_back" && rm -rf "${run:?}/after" && mv -T "$data" "$run/after" && mv -T "$put_back" "$data"; }
+# the service between the two moves finds the copy. A second time, only an `after` that can be read goes.
+swap_in() {
+    local after=$run/after
+    copy_whole "$1" "$put_back" || return
+    [ ! -d "$after" ] || ! can_read "$after" || rm -rf "${after:?}"
+    while [ -e "$after" ]; do after+=-again; done
+    mv -T "$data" "$after" && mv -T "$put_back" "$data"
+}
 
 # Older data makes what `logins` keeps wrong, and bw does not notice.
 # The lock file stays, because a call may wait for it.
@@ -591,6 +605,8 @@ keep_left() {
     fi
     echo "$now" >"$run/columns" && rows "$copy" >"$run/left" && [ -s "$run/left" ] ||
         { fault='leaves rows that cannot be read'; return 1; }
+    # A version without that column is judged by its rows alone.
+    stamps "$copy" >"$run/stamps" || : >"$run/stamps"
 }
 # <set> [first|again]
 look_at() {
@@ -708,6 +724,7 @@ let_go_of_backup() {
 open_run() {
     flakes build --out-link "$run/old" "$old" || finish bad "$1: the running programs cannot be kept"
     versions_of "$new" >"$run/versions" && { [ ! -e "$state/flake.lock" ] || cp "$state/flake.lock" "$run/old.lock"; } &&
+        { is_vaultwarden || { echo "$used" >"$run/services" && echo "$bad_before" >"$run/bad"; }; } &&
         sync -f "$run" || finish bad "$1: the folder of the update cannot be written"
     hold_backup || finish bad "$1: a backup did not end within 30 minutes"
     set_mark && write_state "$run" open "$(in_7_days)" || {
@@ -729,16 +746,18 @@ stop_and_keep() {
 # Brings back the programs from before the run, and the data where they cannot read what is there. Ends
 # with 2 when that would lose what somebody saved.
 go_back() {
-    local unchanged=''
+    local unchanged='' same=''
+    key=$run/key
     if is_vaultwarden; then
         hold_backup || return
         set_mark
         systemctl --user stop "$service"
         stopped || return 1
-        if ! same_form "$run"; then
-            if nobody_changed_it "$run"; then unchanged=1; fi
+        if same_form "$run"; then same=1; fi
+        if [ -z "$same" ] || ! can_read "$data"; then
+            if nobody_changed_it "$run" && can_read "$run/data"; then unchanged=1; fi
             # The newer programs run while the data changes places, because they read both.
-            [ -n "$unchanged$way" ] || return 2
+            [ -n "$unchanged$way$same" ] || return 2
             [ -z "$unchanged" ] || [ -n "$way" ] || swap_in "$run/data" || return 1
         fi
     fi
@@ -747,7 +766,7 @@ go_back() {
 }
 # <taken|undone> <level> <text>
 conclude() {
-    local before columns found=''
+    local before columns folder found=''
     if is_vaultwarden; then
         forget_logins
         if [ -d "$run/data" ]; then
@@ -759,6 +778,10 @@ conclude() {
             fi
             found=$(tables_gone "$before" "$(rows "$data")")
             [ -z "$found" ] || say_other_columns "$columns" "$(columns "$data")"
+            # Nobody can say whether something was saved in it.
+            for folder in "$run"/after*; do
+                [ ! -d "$folder" ] || can_read "$folder" || found=tables-that-cannot-be-read
+            done
         fi
     fi
     keep_result "$2" "$3"
@@ -788,7 +811,9 @@ accept() {
         # Nothing says who changed a row since the update, so what was there before it stays longer.
         key=$way/key
         found=$(tables_gone "$(rows "$way/data")" "$(rows "$data")")
-        [ -z "$found" ] || write_state "$way" taken "$(in_7_days)" "$found" || say 'the state cannot be written'
+        read_state "$way"
+        [ -z "$found" ] || goes=$(in_7_days)
+        [ -z "$found$lost" ] || write_state "$way" taken "$goes" "$found" || say 'the state cannot be written'
         tell_lost "$way" "$found"
     fi
     conclude taken note "went back on request to: $text"
@@ -802,7 +827,8 @@ settle() {
         finish bad 'an update broke off, and its programs are not known any more. Look at the lane yourself'
     }
     systemd_answers || finish bad 'systemctl --user does not answer, so the last update was not brought to its end'
-    [ -n "$used" ] || used=$(services)
+    # As they were before the run, because now a service may be down with the new programs.
+    is_vaultwarden || { used=$(<"$run/services") bad_before=$(<"$run/bad"); }
     set_mark
     ! is_vaultwarden || [ -d "$data" ] || mv -T "$put_back" "$data" || finish bad "the data cannot be moved from $put_back to its place"
     current=$(readlink -e "$state/current")
@@ -851,8 +877,9 @@ if [ "$task" = back ]; then
     [ -n "$way" ] && new=$(readlink -e "$way/old") && [ "$old" != "$new" ] ||
         fail "there is nothing to go back to. What was there before an update is kept for $keep_days days"
     needed=$((1024 ** 3 + 2 * ${size:-0}))
-    make_room "$needed" || finish bad "not gone back: $(too_full "$needed")"
+    has_room "$needed" || finish bad "not gone back: $(too_full "$needed")"
     used=$(services)
+    is_vaultwarden || bad_before=$(bad_checks)
     new_folder && new_key && flakes build --out-link "$run/new" "$new" && echo "${way##*/}" >"$run/way" &&
         { [ ! -e "$way/old.lock" ] || cp "$way/old.lock" "$run/new.lock"; } &&
         { [ ! -e "$way/left-out" ] || cp "$way/left-out" "$run/left-out"; } ||
@@ -861,12 +888,13 @@ if [ "$task" = back ]; then
     if is_vaultwarden; then
         stop_and_keep
         from=$run/data
-        if ! same_form "$way"; then
+        key=$run/key
+        if ! same_form "$way" || ! can_read "$data"; then
             nobody_changed_it "$way" || undo 'logins were changed since the update, and the old programs cannot read the data'
             from=$way/data
         fi
-        key=$run/key
-        columns "$from" >"$run/columns" && rows "$from" >"$run/left" && [ -s "$run/left" ] && sync "$run/left" || undo 'the rows from before cannot be read'
+        columns "$from" >"$run/columns" && rows "$from" >"$run/left" && [ -s "$run/left" ] && stamps "$from" >"$run/stamps" &&
+            sync "$run/left" "$run/stamps" || undo 'the rows from before cannot be read'
         [ "$from" = "$run/data" ] || swap_in "$from" || undo 'the data cannot be copied'
     fi
     switch_to new || undo 'the programs cannot be put in place'
@@ -880,12 +908,18 @@ keep_result bad 'the last run broke off'
 systemd_answers || finish bad 'not updated: systemctl --user does not answer'
 used=$(services)
 needed=$((3 * 1024 ** 3))
-make_room "$needed" || finish bad "not updated: $(too_full "$needed")"
+has_room "$needed" || finish bad "not updated: $(too_full "$needed")"
 if is_vaultwarden; then
     ! is vaultwarden-open-signups.service active || finish note 'not updated: sign-ups for the first account were open'
     if [ -e "$state/update-stayed" ]; then
         # A later version may take the place of one that had to stay although it is broken.
-        if service_is_well; then rm -f "$state/update-stayed"; else had_to_stay=1; fi
+        if service_is_well; then
+            # Unless another version was refused since.
+            ! cmp -s "$state/update-stayed" "$state/update-refused" || rm -f "$state/update-refused"
+            rm -f "$state/update-stayed"
+        else
+            had_to_stay=1
+        fi
     fi
     [ -n "${had_to_stay-}" ] || is "$service" active || finish bad 'not updated: Vaultwarden does not run'
     [ -f "$data/db.sqlite3" ] || finish bad 'not updated: Vaultwarden has no database'
@@ -923,7 +957,7 @@ if is_vaultwarden; then
 fi
 # At most three more copies of the data and a backup.
 needed=$((needed + 4 * ${size:-0}))
-make_room "$needed" || finish bad "not updated: $(too_full "$needed")"
+has_room "$needed" || finish bad "not updated: $(too_full "$needed")"
 new_folder && new_key || finish bad 'not updated: the folder of the update cannot be written'
 flakes build --no-update-lock-file --out-link "$run/new" "$flake" && [ "$(readlink -e "$run/new")" = "$new" ] &&
     cp "$stage/flake.lock" "$run/new.lock" || finish bad 'not updated: the newest programs cannot be fetched or built'
@@ -970,7 +1004,7 @@ if is_vaultwarden; then
         [ -n "$bad_set" ] && [ "$(left)" -ge 60 ] || undo "$fault" x
         undo "$fault"
     }
-    sync "$run/left" || undo 'the rows cannot be written' x
+    sync "$run/left" "$run/stamps" || undo 'the rows cannot be written' x
     [ "$(left)" -gt $((get_well + 60)) ] || undo 'the check took too long' x
     stopped || undo 'something started the service during the update' x
 fi

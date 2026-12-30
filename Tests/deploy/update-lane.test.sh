@@ -111,6 +111,18 @@ for how in "moves", "removes":
     folder = pathlib.Path(data, "attachments")
     if folder.exists() and (f"{how}-files" in does or f"{how}-files-service" in does and is_service):
         folder.rename(data + "/attachments-2") if how == "moves" else shutil.rmtree(folder)
+if "touches" in does:
+    database.execute("UPDATE users SET updated_at = strftime('%Y-%m-%d %H:%M:%f', 'now')")
+if ("ruins" in does or "ruins-part" in does) and is_service:
+    # The whole database, or only the page with the logins.
+    database.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    page = 1 if "ruins" in does else database.execute("SELECT rootpage FROM sqlite_master WHERE name = 'ciphers'").fetchone()[0]
+    size = database.execute("PRAGMA page_size").fetchone()[0]
+    database.close()
+    with open(data + "/db.sqlite3", "r+b") as file:
+        file.seek((page - 1) * size)
+        file.write(b"x" * size)
+    sys.exit("made-up error")
 if ("dead-eats" in does or "then-ends" in does) and is_service:
     sys.exit("made-up error")
 if "loses" in does:
@@ -120,7 +132,11 @@ if "renames" in does:
 if "drops-empty" in does:
     database.execute("DROP TABLE IF EXISTS made_up_empty")
 
+# Vaultwarden does so with each change by a person.
+def stamp():
+    database.execute("UPDATE users SET updated_at = ?", (datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f"),))
 def save(name):
+    stamp()
     database.execute("INSERT INTO ciphers (uuid, name, password) VALUES (?, ?, ?)", (f"id-{name}", name, "made-up-word-" + name))
 # What Vaultwarden 1.38.0 writes when somebody signs in with a code or a passkey.
 def sign_in():
@@ -140,6 +156,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 save("phone")
                 does.remove("saves")
             if "edits" in does and is_service:
+                stamp()
                 database.execute("UPDATE ciphers SET password = 'made-up-word-new' WHERE uuid = 'id-1'")
             if "signs-in" in does and is_service:
                 sign_in()
@@ -239,7 +256,7 @@ if [[ $installable == path:* ]]; then
     folder=${installable#path:} attribute=${installable#*#}
     folder=${folder%%#*} lane=${attribute%%.*}
     versions=$(sed -n "s/^$lane //p" "$folder/flake.lock") && [ -n "$versions" ] || exit 1
-    path=$WORK/store/$(sha256sum <<<"$lane $versions" | cut -c1-12)-$lane
+    path=$WORK/store/$(sha256sum <<<"$lane $versions $(cat "$WORK/rebuilt" 2>/dev/null)" | cut -c1-12)-$lane
 else
     path=$installable
 fi
@@ -292,7 +309,7 @@ case "$2 $unit" in
         esac
         ;;
     'is-active vaultwarden.service') if runs; then echo active; else echo inactive; exit 3; fi ;;
-    'is-active made-up-'*) echo active ;;
+    'is-active made-up-'*) if [ -e "$WORK/made-up-down" ]; then echo activating; exit 3; else echo active; fi ;;
     'is-active '*) echo inactive; exit 3 ;;
     'stop vaultwarden.service')
         [ ! -e "$WORK/does-not-stop" ] || exit 1
@@ -326,10 +343,7 @@ esac
 STUB
 cat >"$work/tools/df" <<'STUB'
 #!/usr/bin/env bash
-free=$(cat "$WORK/free")
-# The copies of earlier runs take their part of a disk that is this large.
-[ ! -e "$WORK/disk" ] || free=$(($(cat "$WORK/disk") - $(du -s --block-size=1 "$HOME/.local/share/strongbox-lapis/vaultwarden.updates" | cut -f 1)))
-printf ' Avail\n%s\n' "$free"
+printf ' Avail\n%s\n' "$(cat "$WORK/free")"
 STUB
 # A sync takes seconds on some machines, and a kill loses nothing that was written.
 printf '#!/bin/bash\n[ -z "${LANE_RUN-}" ] || echo "- sync $*" >>"$WORK/steps"\n' >"$work/tools/sync"
@@ -343,6 +357,11 @@ for tool in mv cp ln rm systemctl; do
 real=$real tool=$tool copy=$copy
 STUB
     cat >>"$work/tools/$tool" <<'STUB'
+if [ -n "${LANE_RUN-}" ] && [ -s "$WORK/kill-before" ] && [[ "$tool $*" == $(cat "$WORK/kill-before") ]]; then
+    : >"$WORK/kill-before"
+    kill -KILL "$(cat "$WORK/lane-pid")"
+    exit 1
+fi
 if [ -n "${LANE_RUN-}" ] && [[ $tool != systemctl || " $* " == *' start '* || " $* " == *' stop '* ]] &&
     [[ $(tr '\0' ' ' <"/proc/$PPID/cmdline") != *vaultwarden/start* && $* != *"$TMPDIR"* ]]; then
     count=$(($(cat "$WORK/count") + 1))
@@ -385,7 +404,7 @@ end_service() {
 }
 fresh() {
     end_service
-    rm -f "$work/"{wrong,starts,steps,offline,not-built,build-fails,no-systemctl,disk,does-not-stop,bw-is-broken,logins-code,logins-calls,nix.log,systemctl.log,restarts,behaviour/*}
+    rm -f "$work/"{wrong,starts,steps,offline,not-built,build-fails,no-systemctl,rebuilt,kill-before,made-up-down,other-bad,does-not-stop,bw-is-broken,logins-code,logins-calls,nix.log,systemctl.log,restarts,behaviour/*}
     : >"$work/starts"
     echo 0 >"$work/count"
     echo 0 >"$work/backup-code"
@@ -417,6 +436,7 @@ database.executescript("""
     CREATE TABLE folders (uuid TEXT); CREATE TABLE folders_ciphers (uuid TEXT); CREATE TABLE sends (uuid TEXT, deletion_date DATETIME);
     CREATE TABLE twofactor (uuid TEXT PRIMARY KEY, user_uuid TEXT, atype INTEGER, enabled BOOLEAN, data TEXT, last_used INTEGER);
     CREATE TABLE attachments (id TEXT, cipher_uuid TEXT); CREATE TABLE made_up_empty (uuid TEXT); CREATE TABLE collections (uuid TEXT);
+    CREATE TABLE org_policies (uuid TEXT);
     CREATE TABLE __diesel_schema_migrations (version TEXT); INSERT INTO __diesel_schema_migrations VALUES ('1');
     INSERT INTO users (uuid, email, updated_at, password_hash) VALUES ('user-1', 'made-up@mail.example', '2026-01-01 00:00:00', 'made-up-hash');
     INSERT INTO twofactor VALUES ('second-1', 'user-1', 0, 1, 'made-up code', 1), ('second-2', 'user-1', 4, 1, '"made-up key"', 0),
@@ -497,8 +517,8 @@ tidy() {
     [ -z "$found" ] || { echo "  left: $found"; return 1; }
     for folder in "$data.updates/"*; do
         [ -e "$folder" ] || continue
-        found=$(state_of "$folder"):$(ls -A "$folder" | grep -vxE 'after|left-out|old|old\.lock|way' | paste -sd ' ')
-        [[ $found == @(taken|undone):'columns data key left state versions' || $found == undone:'data key state versions' ]] ||
+        found=$(state_of "$folder"):$(ls -A "$folder" | grep -vxE 'after(-again)*|left-out|old|old\.lock|way' | paste -sd ' ')
+        [[ $found == @(taken|undone):'columns data key left stamps state versions' || $found == undone:'data key state versions' ]] ||
             { echo "  $folder: $found"; return 1; }
         version=$(old_version "$folder")
         if [ -e "$folder/old.lock" ]; then grep -qxF "vaultwarden vaultwarden $version" "$folder/old.lock"; else [ "$version" = 1.38.0 ]; fi ||
@@ -515,7 +535,7 @@ tells_loss() {
     local said
     said=$(health update)
     [[ $said != ok* && $(cut -d ' ' -f 2- <<<"$said" | cut -c 1-197) == \
-        "Until $(date -d "@$(cut -d ' ' -f 2 "$1/state")" +%F), ~/${1#"$HOME/"} holds data that an update changed or removed: $2"* ]] ||
+        "Until $(date -d "@$(cut -d ' ' -f 2 "$1/state")" +%F), ~/${1#"$HOME/"} holds what was removed or changed since the update: $2"* ]] ||
         { echo "  $said"; return 1; }
 }
 no_loss() { ! grep -hE '^[a-z]+ [0-9]+ +[^ ]' "$data.updates/"*/state 2>/dev/null; }
@@ -657,6 +677,8 @@ check "and the refusal is forgotten" [ ! -e "$state/update-refused" ]
 # ---- versions that fail as the service ----
 
 for behaviour in 'migrates dead-service' 'dead-service' 'migrates no-page-service' 'migrates rewrites no-page-service signs-in' \
+    'migrates touches no-page-service' 'migrates eats no-page-service' 'migrates removes-files-service then-ends' \
+    'migrates stamps points no-page-service' 'migrates stamps noise no-page-service' \
     'migrates stamps no-page-service' 'migrates stamps rewrites then-ends'; do
     fresh
     newest 1.39.0
@@ -676,17 +698,49 @@ for behaviour in 'migrates dead-service' 'dead-service' 'migrates no-page-servic
 done
 check "what the version makes anew each time is said" grep -qF 'into ciphers.moved_at,marks.uuid, which is left out' "$work/out"
 check "the data that it had is kept too" value_is "$(folder_of undone)/after" 'SELECT max(version) FROM __diesel_schema_migrations' 2
-# A person's change is seen beside them. A text or an ID of another row that is made anew is taken for one.
-for behaviour in 'migrates stamps no-page-service edits' 'migrates stamps points no-page-service' 'migrates stamps noise no-page-service'; do
+# A person's change is seen beside them. After a sign-in, a login that is gone, and a text or an ID of another
+# row that is made anew, are taken for one.
+for behaviour in 'migrates stamps no-page-service edits' 'migrates eats no-page-service signs-in' \
+    'migrates stamps points no-page-service signs-in' 'migrates stamps noise no-page-service signs-in'; do
     fresh
     newest 1.39.0
     does 1.39.0 $behaviour
     run vaultwarden
     check "$behaviour: the new programs stay" version_is 1.39.0
     check "$behaviour: that is told" result bad 'logins were changed since the update'
-    check "$behaviour: with the columns" grep -q 'other values in \(ciphers.password\|ciphers.folder_uuid\|users.password_hint\)$' "$work/out"
+    check "$behaviour: with the columns" grep -q 'other values in \(ciphers.*\|users.password_hint\)$' "$work/out"
 done
 check "$behaviour: it is said before" grep -qF 'writes another value each time into users.password_hint' "$work/out"
+
+# Data that cannot be read any more is moved away, and told. The logins from before come back.
+nobody_can_read() { [ -s "$1/db.sqlite3" ] && not value "$1" 'SELECT group_concat(name) FROM ciphers' 2>/dev/null; }
+for behaviour in 'migrates ruins' ruins 'migrates ruins-part' ruins-part; do
+    fresh
+    newest 1.39.0
+    does 1.39.0 $behaviour
+    save before
+    run vaultwarden
+    stays_at 1.38.0 "$behaviour"
+    check "$behaviour: the reason is told" result bad 'does not get well as the service'
+    check "$behaviour: what cannot be read is kept" nobody_can_read "$(folder_of undone)/after"
+    check "$behaviour: and told" tells_loss "$(folder_of undone)" tables-that-cannot-be-read
+done
+fresh
+newest 1.39.0
+does 1.39.0 migrates ruins
+echo "ln *$(readlink "$state/current") */current" >"$work/kill-before"
+run vaultwarden
+check "killed on that way back" [ "$code" -eq 137 ]
+systemctl --user start vaultwarden.service
+sleep 1
+run --settle vaultwarden
+check "data that is ruined twice: the old version runs" version_is 1.38.0
+check "data that is ruined twice: with every login" all_there
+kept=$(folder_of undone)
+check "data that is ruined twice: both are kept" eval 'nobody_can_read "$kept/after" && nobody_can_read "$kept/after-again"'
+check "data that is ruined twice: that is told" tells_loss "$kept" tables-that-cannot-be-read
+check "data that is ruined twice: nothing else is left" tidy
+
 fresh
 newest 1.39.0
 does 1.39.0 no-page-service saves
@@ -713,6 +767,7 @@ does 1.39.0 migrates no-page-service edits
 run vaultwarden
 check "a changed login keeps the new programs too" version_is 1.39.0
 check "with the change" value_is "$data" "SELECT password FROM ciphers WHERE uuid = 'id-1'" made-up-word-new
+check "which is told as one since the update" tells_loss "$(folder_of taken)" ciphers
 check "the next night has nothing newer" not run vaultwarden
 check "and does not say that all is well" result bad 'the running version does not get well'
 does 1.39.0 migrates dead
@@ -732,6 +787,34 @@ check "and runs" version_is 1.39.3
 check "with every login" all_there
 check "nothing is left" tidy
 check "nor a note of the broken one" [ ! -e "$state/update-stayed" ]
+
+# A version that had to stay and gets well.
+fresh
+newest 1.39.0
+does 1.39.0 migrates no-page-service edits
+run vaultwarden
+check "a version that had to stay is refused" grep -qx 'vaultwarden 1.39.0' "$state/update-refused"
+systemctl --user stop vaultwarden.service
+does 1.39.0 migrates
+boot
+echo 1 >"$work/rebuilt"
+check "well again, and built again, it is taken" run vaultwarden
+check "and that is told" result ok 'the same versions, built again'
+check "nothing is refused" [ ! -e "$state/update-refused" ]
+fresh
+newest 1.39.0
+does 1.39.0 migrates no-page-service edits
+run vaultwarden
+newest 1.39.1
+does 1.39.1 migrates dead-second
+run vaultwarden
+check "a version after it is refused too" grep -qx 'vaultwarden 1.39.1' "$state/update-refused"
+systemctl --user stop vaultwarden.service
+does 1.39.0 migrates
+boot
+run vaultwarden
+check "and stays so when the first is well again" result bad 'are not tried again'
+check "which is not named any more" [ ! -e "$state/update-stayed" ]
 
 # A version that removes a login or files as the service, and ends or runs on. It is told as long as the
 # data from before is there.
@@ -781,35 +864,22 @@ check "which is still told" tells_loss "$kept" ciphers
 cp -a "$kept" "$data.updates/9000000000"
 check "a second loss is counted" tells_loss "$kept" 'ciphers (and 1 more there)'
 
-# When room is short.
+# When room is short, at the first look and at the second. Each copy stays its 7 days.
 fresh
 newest 1.39.0
 does 1.39.0 migrates
 run vaultwarden
-for number in 1000000001 1000000002 1000000003 1000000004; do
-    cp -a "$(folder_of taken)" "$data.updates/$number"
-    sed -i 's/^taken/undone/' "$data.updates/$number/state"
-    head -c 50000000 /dev/zero >"$data.updates/$number/data/made-up"
+cp -a "$(folder_of taken)" "$data.updates/1000000001"
+sed -i 's/^taken/undone/' "$data.updates/1000000001/state"
+for free in $((3 * 1024 ** 3 - 1)) $((3 * 1024 ** 3)); do
+    [ "$free" -lt $((3 * 1024 ** 3)) ] || newest 1.40.0
+    echo "$free" >"$work/free"
+    check "with $free bytes free nothing is updated" not run vaultwarden
+    check "with $free bytes free: that is told" result bad 'not updated: less than 4 GB of disk space is free'
+    check "with $free bytes free: each copy stays" [ "$(copies)" = 2 ]
 done
-sed -i 's/$/ciphers/' "$data.updates/1000000001/state"
-newest 1.40.0
-does 1.40.0 migrates dead
-# <millions of bytes that are missing> <the copies that are left> Runs an update.
-short_of() {
-    local used size found
-    used=$(du -s --block-size=1 "$data.updates" | cut -f 1) size=$(du -s --block-size=1 "$data" | cut -f 1)
-    echo $((3 * 1024 ** 3 + 4 * size + used - $1 * 1000000)) >"$work/disk"
-    run vaultwarden
-    rm "$work/disk"
-    found=$(ls "$data.updates" | grep -x '10*[1-4]' | cut -c 10 | paste -sd '' -)
-    [ "$found" = "$2" ] || { echo "  $found"; return 1; }
-}
-check "with room, each copy stays" short_of -10 1234
-check "where all of them are not enough, too" short_of 900 1234
-check "and that is told" result bad 'not updated: less than 4 GB of disk space is free'
-check "the oldest without a loss goes first" short_of 40 134
-check "and the update goes on" result bad 'the new version does not start'
-check "one with a loss does not go" short_of 80 1
+echo 90000000000 >"$work/free"
+check "and the way back leads on" run --back vaultwarden
 
 # A server of the check that does not end when it is told to.
 fresh
@@ -880,7 +950,7 @@ for behaviour in '' migrates; do
 done
 for change in 'a new file' 'a file that is gone' "INSERT INTO ciphers (uuid, name) VALUES ('id-9', 'after')" "UPDATE ciphers SET password = 'made-up-word-new' WHERE uuid = 'id-1'" \
     "DELETE FROM ciphers WHERE uuid = 'id-1'" "INSERT INTO collections VALUES ('made-up')" "DELETE FROM sends WHERE uuid = 'send-2'" \
-    "UPDATE twofactor SET data = json_insert(data, '\$[1]', json('{\"name\":\"another\"}')) WHERE atype = 7"; do
+    "INSERT INTO org_policies VALUES ('made-up')" "UPDATE twofactor SET data = json_insert(data, '\$[1]', json('{\"name\":\"another\"}')) WHERE atype = 7"; do
     fresh
     newest 1.39.0
     does 1.39.0 migrates
@@ -890,6 +960,7 @@ for change in 'a new file' 'a file that is gone' "INSERT INTO ciphers (uuid, nam
         'a file that is gone') rm "$data/sends/send-2/file-3" ;;
         *) change "$change" ;;
     esac
+    [[ $change == *twofactor* || $change == *org_policies* ]] || change "UPDATE users SET updated_at = '2026-02-02 00:00:00'"
     check "back past '$change' is refused" not run --back vaultwarden
     check "and that is told" result bad 'logins were changed since the update'
     check "the new version runs" version_is 1.39.0
@@ -908,6 +979,33 @@ check "the change stays" value_is "$data" "SELECT password FROM ciphers WHERE uu
 check "and so does the data from before the update, which is named" tells_loss "$kept" ciphers
 check "for 7 days from now on" [ "$(cut -d ' ' -f 2 "$kept/state")" -gt $((EPOCHSECONDS + 7 * 86400 - 60)) ]
 check "with what was there" value_is "$kept/data" "SELECT password FROM ciphers WHERE uuid = 'id-1'" made-up-word-1
+
+# What the version did by itself does not hinder --back.
+fresh
+newest 1.39.0
+does 1.39.0 migrates eats
+run vaultwarden
+check "back from a version that removed a login" run --back vaultwarden
+check "it runs" version_is 1.38.0
+check "with that login" all_there
+check "which is not told as lost any more" no_loss
+# Nor does data that cannot be read any more.
+for behaviour in '' dead-service; do
+    fresh
+    newest 1.39.0
+    does 1.39.0 migrates
+    run vaultwarden
+    systemctl --user stop vaultwarden.service
+    echo made-up >"$data/db.sqlite3"
+    rm -f "$data/db.sqlite3-"*
+    does 1.38.0 $behaviour
+    run --back vaultwarden
+    [ -z "$behaviour" ] && now=1.38.0 word=taken || now=1.39.0 word=undone
+    check "back from ruined data '$behaviour': $now runs" version_is $now
+    check "back from ruined data '$behaviour': with every login" all_there
+    check "back from ruined data '$behaviour': the other is kept" grep -qx made-up "$(folder_of $word)/after/db.sqlite3"
+    check "back from ruined data '$behaviour': and told" tells_loss "$(folder_of $word)" tables-that-cannot-be-read
+done
 
 # Older programs that do not get well when --back brings them.
 for behaviour in '' migrates; do
@@ -1146,18 +1244,24 @@ else
     echo 'ok made up'
 fi
 STUB
-chmod +x "$lapis/made-up/checks/service"
+# Has nothing to do with the programs.
+printf '#!/bin/bash\n[ -e "$WORK/other-bad" ] && echo "bad made up" || echo "ok made up"\n' >"$lapis/made-up/checks/other"
+chmod +x "$lapis/made-up/checks/"*
 for program in age-keygen rclone cloudflared pasta bwrap ssh pwsh; do cp "$work/parts/age" "$work/parts/$program"; done
 shared_age() { sed -n 's/^age //p' "$state/../shared/current/share/strongbox-lapis/versions"; }
 age_is() { [ "$(shared_age)" = "$1" ] || { echo "  $(shared_age)"; return 1; }; }
-for bad in never 1.5.0; do
+# <the version of age with which the service is not well>
+fresh_shared() {
     fresh
     mkdir "$state/../shared"
     nix --extra-experimental-features x build --out-link "$state/../shared/current" "path:$lapis#shared"
     first=$(readlink "$state/../shared/current")
     updates=${data%/*}/shared.updates
     sed 's/age 1.4.0/age 1.5.0/' "$lapis/flake.lock" >"$work/newest.lock"
-    echo "age $bad" >"$work/bad-age"
+    echo "age $1" >"$work/bad-age"
+}
+for bad in never 1.5.0; do
+    fresh_shared $bad
     if [ $bad = never ]; then
         check "shared: a good set" run shared
         check "shared: is there" age_is 1.5.0
@@ -1176,6 +1280,24 @@ for bad in never 1.5.0; do
     fi
     check "shared: Vaultwarden is left alone" not was_stopped
     check "shared: nothing is open" not grep -qs '^open' "$updates/"*/state
+done
+# Beside a check that is bad for another reason.
+fresh_shared never
+touch "$work/other-bad"
+check "shared: a set is taken beside a check that was bad before" run shared
+check "shared: and --back works beside it" run --back shared
+check "shared: to the first set" age_is 1.4.0
+# A run that was killed is judged by what it knew.
+for bad in never 1.5.0; do
+    fresh_shared $bad
+    if [ $bad = never ]; then touch "$work/other-bad"; now=1.5.0; else now=1.4.0; fi
+    echo '* restart made-up-*' >"$work/kill-before"
+    run shared
+    check "shared, killed: with the new set" age_is 1.5.0
+    [ $bad = never ] || touch "$work/made-up-down"
+    run --settle shared
+    check "shared, killed: $now stays" age_is $now
+    check "shared, killed: nothing is open" not grep -qs '^open' "$updates/"*/state
 done
 rm -r "$lapis/made-up"
 
