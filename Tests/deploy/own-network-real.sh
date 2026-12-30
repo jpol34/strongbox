@@ -365,7 +365,7 @@ for address in 198.41.192.7 198.41.200.13; do
     ip link set "net\${address##*.}" up
     python3 "$work/serve.py" \$address:7844 1.1.1.1:53 8.8.8.8:53 >>"$work/later-edge" &
     edge=\$!
-    for _ in \$(seq 900); do ! grep -qxF \$address "$work/later" || break; sleep 0.1; done
+    for _ in \$(seq 100); do ! grep -qxF \$address "$work/later" || break; sleep 0.1; done
     ip link delete "net\${address##*.}"
     kill \$edge
 done
@@ -384,13 +384,14 @@ def reached(*where):
         return False
 def say(text):
     print(text, flush=True)
-def named(kind, *where, talk=False):
+def named(kind, *where):
     with socket.socket(socket.AF_INET, kind) as client:
         client.settimeout(1)
         client.setsockopt(socket.SOL_SOCKET, 25, b"own0")
         try:
             client.connect(where)
-            if kind == socket.SOCK_DGRAM or talk:
+            # The server closes without reading, so over TCP a sent text can turn its answer into a reset.
+            if kind == socket.SOCK_DGRAM:
                 client.send(b"named")
             answer = client.recv(100)
             return "reached" if answer == b"made-up" else f"not reached: {answer}"
@@ -409,9 +410,6 @@ for address in ("198.41.192.7", "198.41.200.13"):
     for place in ("1.1.1.1", 53), ("8.8.8.8", 53), (address, 7844):
         say(f"{address}: {place[0]} over TCP {named(socket.SOCK_STREAM, *place)}")
         say(f"{address}: {place[0]} over UDP {named(socket.SOCK_DGRAM, *place)}")
-    for talk in True, False:
-        found = [named(socket.SOCK_STREAM, address, 7844, talk=talk) for _ in range(300)]
-        say(f"measured talk={talk} { {one: found.count(one) for one in set(found)} }")
     say(address)
 while True:
     time.sleep(1)
@@ -432,7 +430,7 @@ for address in 198.41.192.7 198.41.200.13; do
 done
 check 'the receiver tells of the allowed datagrams' line "$work/later-edge" 'got named 1.1.1.1:53'
 check 'and got no other' not line "$work/later-edge" 'got named 8.8.8.8:53'
-cat "$work/later"
+[ "$failed" -eq 0 ] || cat "$work/later"
 
 echo 'cloudflared:'
 "$tunnel/own-network" --port "$one" -- "$programs/cloudflared" --version
