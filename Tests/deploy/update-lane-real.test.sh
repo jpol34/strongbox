@@ -183,7 +183,11 @@ def api(path, body=None, form=None, port=PORT):
             text = response.read().decode()
     except urllib.error.HTTPError as error:
         raise RuntimeError("%s gives %s: %s" % (path, error.code, scrub(error.read().decode()[:1000])))
-    return json.loads(text) if text else None
+    # The token of a sign-up comes as plain text.
+    try:
+        return json.loads(text) if text else None
+    except ValueError:
+        return text
 
 
 def until_it_answers(port_of):
