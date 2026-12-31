@@ -40,7 +40,7 @@ function Test-StrongboxList {
         Fault is null or one fixed word. not-base64, too-large, unreadable and not-signed leave Signed false. Any other
         one comes with Signed true, unless the owner key inside was needed and is no key.
         Content is null for a list that is not signed. For one that is signed and not right it holds the version alone,
-        which is null when that is what is wrong, so that nobody uses the rest.
+        so that nobody uses the rest. The version is null when it is itself what is wrong, or stands twice.
     #>
     param(
         [Parameter(Mandatory)][AllowNull()][AllowEmptyString()][AllowEmptyCollection()][object] $List,
@@ -210,7 +210,10 @@ function New-StrongboxListContent {
         Add are those of a member that has to go, no-version-left, or a word of Test-StrongboxList for what Add holds.
     .PARAMETER Item
         The items of sync-state.json. Of each it takes envelopeHash, maker and updatedAt of the envelope last seen, seen
-        and vouchedThere. It has to be given when Remove takes a member away.
+        and vouchedThere. It has to be given when a member goes, also one that is former here and still on the list.
+    .PARAMETER Kept
+        What the device keeps. It has to hold all that the list brings, so Resolve-StrongboxTrust is called first. This
+        function throws when a device or the vault key of the list itself is missing, and does not see an older key.
     .PARAMETER Add
         The device to add, with deviceId, name, publicKey, signingKey and tokenHash.
     #>
@@ -260,6 +263,8 @@ function New-StrongboxListContent {
         if ($null -ne $known[$Add.deviceId]) { $result.Fault = 'device-twice'; return $result }
     }
     if ($Content.version -eq [long]::MaxValue) { $result.Fault = 'no-version-left'; return $result }
+    # Each list brings a vault key of its version. Without it the new list would drop that key.
+    if ($Kept.keys.epoch -notcontains $Content.version) { throw (New-StrongboxListError 'Kept.keys lacks the vault key of the list, which has to be taken again first.') }
 
     $members = @(
         foreach ($member in $Content.members) {
@@ -269,8 +274,8 @@ function New-StrongboxListContent {
     )
     $before = New-StrongboxListSet $Content.members.deviceId
     $after = New-StrongboxListSet $members.deviceId
-    foreach ($id in $Remove) {
-        if ($before[$id] -and -not $PSBoundParameters.ContainsKey('Item')) { throw (New-StrongboxListError 'Item is missing. What the removed device wrote could not be vouched for.') }
+    foreach ($id in $before.Keys) {
+        if (-not $after[$id] -and -not $PSBoundParameters.ContainsKey('Item')) { throw (New-StrongboxListError 'Item is missing. What the removed device wrote could not be vouched for.') }
     }
     $places = Get-StrongboxListVouched -Vouched $Kept.vouched -Item $Item -Before $before -After $after
     $next = [pscustomobject]@{
@@ -340,6 +345,10 @@ function Read-StrongboxListForm {
     # Fills Read and returns the word for the first sentence on the form that the list breaks, or nothing.
     param([Parameter(Mandatory)][System.Text.Json.JsonElement] $Root, [Parameter(Mandatory)][object] $Read)
     $top = Read-StrongboxListEntry -Entries (, $Root) -Count 1 -Part list -NoObject 'unreadable'
+    if ([string]::Equals($top.Fault, 'field-twice', [System.StringComparison]::Ordinal)) {
+        $versions = @(foreach ($property in $Root.EnumerateObject()) { if ([string]::Equals($property.Name, 'version', [System.StringComparison]::Ordinal)) { $property.Value } })
+        if ($versions.Count -eq 1) { $Read.Version = Read-StrongboxListNumber $versions[0] }
+    }
     if ($top.Fault) { return $top.Fault }
     $format, $vaultId, $version, $ownerKey, $members, $former, $vouched = foreach ($column in $top.Columns) { , $column[0] }
     $Read.Version = Read-StrongboxListNumber $version

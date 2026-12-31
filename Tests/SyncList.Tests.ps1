@@ -53,14 +53,14 @@ BeforeAll {
 
     function New-Kept {
         # What a device keeps. Known are the IDs, Former those of them that are former here.
-        param([int[]] $Known = @(1, 2), [int[]] $Former = @(), [string[]] $Vouched = @(), [int[]] $Epoch = @(1..5))
+        param([int[]] $Known = @(1, 2), [int[]] $Former = @(), [string[]] $Vouched = @(), [long[]] $Epoch = @(1..5))
         [pscustomobject]@{
             format = 2; vaultId = $vaultId; baseKey = 'x'; keys = @(foreach ($i in $Epoch) { New-Key $i })
             known = @(foreach ($i in $Known) { [pscustomobject]@{ deviceId = Get-Id $i; name = "device-$i"; signingKey = $signingKeys[$i]; former = $i -in $Former } })
             vouched = $Vouched
         }
     }
-    function New-Key { param([int] $Epoch, [int] $Fill = $Epoch) [pscustomobject]@{ epoch = $Epoch; key = [Convert]::ToBase64String([byte[]](@($Fill % 256) * 32)) } }
+    function New-Key { param([long] $Epoch, [int] $Fill = $Epoch % 256) [pscustomobject]@{ epoch = $Epoch; key = [Convert]::ToBase64String([byte[]](@($Fill % 256) * 32)) } }
     function New-Item2 {
         param([int] $Hash, [int] $Maker, [string] $Time = '2030-01-05T09:30:00Z', [int[]] $Seen = @(), [int[]] $There = @())
         [pscustomobject]@{
@@ -203,6 +203,7 @@ Describe 'The form of a list' {
         @{ Fault = 'members'; Case = 'one that is no object'; Edit = { $l.members += 5 } }
         @{ Fault = 'too-many-devices'; Case = 'eleven'; Edit = { $l.members = @(foreach ($i in 1..11) { New-Member $i }) } }
         @{ Fault = 'device-id'; Case = 'too short'; Edit = { $l.members[1].deviceId = 'ab' } }
+        @{ Fault = 'device-id'; Case = 'two IDs in one'; Edit = { $l.former = @(New-Former 3); $l.former[0].deviceId = "$(Get-Id 3)`n$(Get-Id 4)" } }
         @{ Fault = 'device-id'; Case = 'an invisible character'; Edit = { $l.members[1].deviceId += [char]0x200D } }
         @{ Fault = 'device-id'; Case = 'a line feed at its end'; Edit = { $l.members[1].deviceId += "`n" } }
         @{ Fault = 'name'; Case = 'empty'; Edit = { $l.members[1].name = '' } }
@@ -277,6 +278,17 @@ Describe 'The form of a list' {
         (Test-Made $text.Replace($field, """$name"":$old,""$name"":$old")).Fault | Should -BeExactly 'field-twice'
         $escaped = '\u{0:x4}' -f [int]$name[0] + $name.Substring(1)
         (Test-Made $text.Replace($field, """$name"":$old,""$escaped"":null")).Fault | Should -BeExactly 'field-twice'
+    }
+
+    It 'names its version also when another field stands twice, so that it can be compared' {
+        $text = ConvertTo-Json (New-List) -Depth 8 -Compress
+        foreach ($twice in '"vouched":[]', "`"vaultId`":`"$vaultId`"") {
+            $found = Test-Made ($text -replace '\A\{', "{$twice,")
+            $found.Fault | Should -BeExactly 'field-twice'
+            $found.Content.version | Should -Be 5
+            $found.Content.PSObject.Properties.Name | Should -Be 'version'
+        }
+        (Test-Made ($text -replace '\A\{', '{"version":5,')).Content.version | Should -Be $null
     }
 
     It 'takes blanks, another order and fields that nobody knows' {
@@ -434,6 +446,8 @@ Describe 'Whom a device trusts' {
         @{ Want = 'Kept.known.deviceId stands twice'; Edit = { $kept.known += $kept.known[0] } }
         @{ Want = 'Kept.known lacks a device'; Edit = { $kept.known = @($kept.known[0]) } }
         @{ Want = 'Kept.known lacks a device'; Edit = { $kept.known[2].former = $false } }
+        @{ Want = 'Kept.known lacks a device'; Edit = { $kept.known = @($kept.known[0]); $with.Content = Get-Content2 (New-List) } }
+        @{ Want = 'Kept.vouched has more entries'; Edit = { $kept.vouched = @(foreach ($i in 1..2001) { Get-Hash $i }) } }
         @{ Want = 'Kept.keys lacks a vault key'; Edit = { $kept.keys = @($kept.keys[0]) } }
         @{ Want = 'Kept.vouched holds something else'; Edit = { $kept.vouched = @($null) } }
         @{ Want = 'Kept.vouched holds something else'; Edit = { $kept.vouched = @('ab') } }
@@ -514,7 +528,7 @@ Describe 'Making a list' {
 
     It 'has every former device and vault key that this device keeps, and no former one as a member' {
         $kept = New-Kept -Known 1, 2, 3, 4, 5 -Former 3, 4 -Epoch 1, 2, 3, 4, 5, 8
-        $next = Get-Next (New-List -Member 1, 2, 3) $kept
+        $next = Get-Next (New-List -Member 1, 2, 3) $kept -With @{ Item = @() }
         $next.Content.members.deviceId | Should -Be @((Get-Id 1), (Get-Id 2))
         # Device 5 is on no list any more, and was not known to be former.
         $next.Content.former.deviceId | Should -Be @((Get-Id 3), (Get-Id 4), (Get-Id 5))
@@ -530,6 +544,7 @@ Describe 'Making a list' {
         @{ Fault = 'add-is-removed'; Case = 'a member that is former here is to be added'; Kept = @{ Known = 1, 2; Former = 2 }; With = { $w.Add = New-Member 2 } }
         @{ Fault = 'device-twice'; Case = 'the new device has an ID that is known'; Kept = @{ Known = 1, 2, 3; Former = 3 }; With = { $w.Add = New-Member 4; $w.Add.deviceId = Get-Id 3 } }
         @{ Fault = 'signing-key-twice'; Case = 'the new device has one key of a member'; Kept = @{}; With = { $w.Add = New-Member 4; $w.Add.signingKey = $signingKeys[2] } }
+        @{ Fault = 'public-key-twice'; Case = 'the new device has the public key of a member'; Kept = @{}; With = { $w.Add = New-Member 4; $w.Add.publicKey = 'age1madeup2' } }
         @{ Fault = 'public-key'; Case = 'the new device has no public key'; Kept = @{}; With = { $w.Add = New-Member 4; $w.Add.publicKey = $null } }
         @{ Fault = 'name'; Case = 'the new device has half a pair in its name'; Kept = @{}; With = { $w.Add = New-Member 4; $w.Add.name = "a$([char]0xD800)" } }
         @{ Fault = 'device-id'; Case = 'the new device is no object'; Kept = @{}; With = { $w.Add = 5 } }
@@ -553,7 +568,7 @@ Describe 'Making a list' {
 
     It 'makes none after the highest version there is' {
         (Get-Next (New-List -Version ([long]::MaxValue)) (New-Kept)).Fault | Should -BeExactly 'no-version-left'
-        (Get-Next (New-List -Version ([long]::MaxValue - 1)) (New-Kept)).Content.version | Should -Be ([long]::MaxValue)
+        (Get-Next (New-List -Version ([long]::MaxValue - 1)) (New-Kept -Epoch 1, ([long]::MaxValue - 1))).Content.version | Should -Be ([long]::MaxValue)
     }
 
     It 'a change that the list holds is held: <Case>' -ForEach @(
@@ -599,7 +614,30 @@ Describe 'Making a list' {
     }
 }
 
+Describe 'What a new list needs of its caller' {
+    It 'asks for the items when a member goes only because it is former here' {
+        $list = New-List -Member 1, 2, 3
+        $kept = New-Kept -Known 1, 2, 3 -Former 3
+        { Get-Next $list $kept } | Should -Throw 'Item is missing*'
+        { Get-Next $list $kept -With @{ Add = New-Member 4 } } | Should -Throw 'Item is missing*'
+        $next = Get-Next $list $kept -With @{ Item = @(New-Item2 7 3) }
+        $next.Content.members.deviceId | Should -Be (Get-Id 1), (Get-Id 2)
+        $next.Content.vouched | Should -Be @(Get-Hash 7)
+    }
+
+    It 'makes no list without the vault key of the one before it' {
+        { Get-Next (New-List) (New-Kept -Epoch 1, 2, 3, 4) } | Should -Throw 'Kept.keys lacks the vault key of the list*'
+        (Get-Next (New-List) (New-Kept -Epoch 5)).Fault | Should -BeNullOrEmpty
+    }
+}
+
 Describe 'What a new list vouches for' {
+    It 'names a hash once that the device keeps twice' {
+        $next = Get-Next (New-List) (New-Kept -Vouched (Get-Hash 7), (Get-Hash 7))
+        $next.Fault | Should -BeNullOrEmpty
+        $next.Content.vouched | Should -Be @(Get-Hash 7)
+    }
+
     It 'keeps what has a place, then takes what the removed ones wrote, the earliest first, then what earlier lists left out' {
         $items = @(
             New-Item2 21 3 -Time '2029-01-01T00:00:00Z'
