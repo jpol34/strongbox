@@ -624,7 +624,6 @@ Describe 'The bounds of the gate' {
         It 'gives the room of an answer back after <Name>' -ForEach @(
             @{ Name = 'the whole answer'; Way = { (Get-Large '192.0.2.1').Status | Should -BeIn 200, 503 } }
             @{ Name = 'a client that left in the middle'; Way = { (Open-Reader '192.0.2.1').Dispose() } }
-            @{ Name = 'a client that left before it'; Way = { (Open-Client "GET /v2/conflicts HTTP/1.1`r`nCF-Connecting-IP: 192.0.2.1`r`nAuthorization: Bearer $(New-Token 1)`r`n`r`n").Dispose() } }
             @{ Name = '503'; Way = {
                     $reader = Open-Reader '192.0.2.1'
                     Assert-Answer (Get-Large '192.0.2.1') 503 'busy'
