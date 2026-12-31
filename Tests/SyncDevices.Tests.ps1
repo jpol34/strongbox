@@ -175,9 +175,10 @@ BeforeAll {
             'POST /v2/join' { New-JoinBody (New-RandomHex 16) }
         }
     }
-    function Send-AtOnce([scriptblock] $Start, [int] $Least = 2) {
+    function Send-AtOnce([scriptblock] $Start, [int] $Least = 2, [string] $End = 'COMMIT') {
         # Real requests that all wait for the lock of the database, two of them with their checks behind them. The
-        # server has two threads, so the others come after these. Returns the answers in the order of the requests.
+        # server has two threads, so the others come after these. End are the statements that let the lock go.
+        # Returns the answers in the order of the requests.
         $turns = @(Get-Content -LiteralPath $turnFile).Count
         $sending = Use-Database 'BEGIN IMMEDIATE' {
             $sending = @(& $Start)
@@ -190,7 +191,7 @@ BeforeAll {
             Start-Sleep -Milliseconds 1200
             @($sending | Where-Object IsCompleted) | Should -HaveCount 0
             $sending
-        } 'COMMIT'
+        } $End
         foreach ($one in $sending) { Wait-Answer $one }
     }
     function Get-Statuses($Answers) { ($Answers.Status | Sort-Object) -join ' ' }
@@ -456,6 +457,18 @@ Describe 'PUT /v2/list' {
         Assert-Answer (Send PUT '/v2/list' -Body ($Body ?? $Text) -NoToken) 400 'bad-request'
         Get-Stored failures | Should -Be 0
     }
+    It 'ends at the first field whose name is no text' {
+        # A body with 90,000 such names comes from a stranger and may cost no more than one with as many good names.
+        $times = foreach ($name in '\ud800', 'made-1') {
+            $body = [System.Text.Encoding]::UTF8.GetBytes('{' + ("""$name"":0," * 90000) + '"list":"AA=="}')
+            @(foreach ($n in 1..4) {
+                $watch = [System.Diagnostics.Stopwatch]::StartNew()
+                Assert-Answer (Send PUT '/v2/list' -Body $body -NoToken) 400 'bad-request'
+                $watch.Elapsed.TotalMilliseconds
+            }) | Sort-Object | Select-Object -First 1
+        }
+        $times[0] | Should -BeLessThan (4 * $times[1])
+    }
     It 'gives 404 before 401 without a list, also for a list with the owner''s signature' {
         Clear-Server $server
         Assert-Answer (Send-List (New-Signed 1 1)) 404 'not-found'
@@ -494,6 +507,9 @@ Describe 'PUT /v2/list' {
         $list = New-SignedText $empty
         Assert-Answer (Send-List $list) 400 'bad-request'
         Assert-Counts $held
+    }
+    It 'gives 400 for a madeFrom that is no hash before 409 for eleven members' {
+        Assert-Answer (Send-List (New-Signed 3 (1..11)) 'made-up') 400 'bad-request'
     }
     It 'gives 400 for a madeFrom that is no hash, also with the list that counts' {
         foreach ($wrong in '', 'made-up', $held.Hash.ToUpperInvariant().Replace('0', 'A'), "$($held.Hash)`n", 5, $false, @($held.Hash)) {
@@ -594,6 +610,15 @@ Describe 'Invites and joins' {
     It 'gives 400 for the invite ID <_>' -ForEach '""', '5', 'null', '["00000000000000000000000000000001"]', '"0000000000000000000000000000000"', '"0000000000000000000000000000000A"', '"0000000000000000000000000000000\u0000"', '"00000000000000000000000000000001\n"' {
         Assert-Answer (Send POST '/v2/invites' -Body "{""inviteId"":$_}") 400 'bad-request'
         Assert-Answer (Send POST '/v2/join' -Body (ConvertTo-Json (New-JoinBody 'x')).Replace('"x"', $_) -NoToken) 400 'bad-request'
+        Get-Stored invites | Should -Be 0
+    }
+    It 'gives 400 for a right invite ID beside <Name>' -ForEach @(
+        @{ Name = 'a field whose name is no text'; Field = '"\ud800":1' }
+        @{ Name = 'a text that is no UTF-8'; Field = '"more":"HERE"' }
+    ) {
+        # Latin-1 writes the last character as the byte FF, which UTF-8 never has.
+        $body = [System.Text.Encoding]::Latin1.GetBytes("{""inviteId"":""$(New-Id 1)"",$Field}".Replace('HERE', [string][char]0xFF))
+        Assert-Answer (Send POST '/v2/invites' -Body $body) 400 'bad-request'
         Get-Stored invites | Should -Be 0
     }
     It 'gives 409 for an ID that is taken, also by another device' {
@@ -875,13 +900,8 @@ Describe 'Two requests at the same moment' {
     }
     It 'give 401, and count it, for <Name> whose device is removed after its token was checked' -ForEach ($stoppedRoutes | Where-Object Method -EQ 'POST') {
         # The list that takes the lock first removes the device.
-        $sending = Use-Database 'BEGIN IMMEDIATE' {
-            $sending = Start-Send $Method $Path -Device 3 -Body (Get-RightBody $Name)
-            Start-Sleep -Milliseconds 1500
-            $sending.IsCompleted | Should -BeFalse
-            $sending
-        } "DELETE FROM members WHERE device_id = '$(New-Id 3)';COMMIT"
-        Assert-Answer (Wait-Answer $sending) 401 'unauthorized'
+        $answer = Send-AtOnce { Start-Send $Method $Path -Device 3 -Body (Get-RightBody $Name) } -Least 1 -End "DELETE FROM members WHERE device_id = '$(New-Id 3)';COMMIT"
+        Assert-Answer $answer 401 'unauthorized'
         Get-Stored failures | Should -Be 1
         foreach ($table in 'invites', 'stops') { Get-Stored $table | Should -Be 0 }
     }

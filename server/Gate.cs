@@ -10,6 +10,7 @@
 // before its sign-in has a bound: connections, bytes of bodies, and the time for each step.
 
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -679,6 +680,31 @@ namespace Strongbox.Sync
 
         public long Number(string name, long least) { return Number(_root, name, least); }
 
+        /// <summary>
+        /// The texts of these fields, or null for a body that is no object or in which a field has a name that is no
+        /// text. A field that is missing or null is null, and one that is no text or stands there twice is false.
+        /// </summary>
+        public Hashtable Texts(params string[] names)
+        {
+            if (_root.ValueKind != JsonValueKind.Object) { return null; }
+            var texts = new Hashtable();
+            foreach (var name in names) { texts[name] = null; }
+            var seen = new HashSet<string>();
+            try
+            {
+                foreach (var property in _root.EnumerateObject())
+                {
+                    var name = property.Name;
+                    if (!texts.ContainsKey(name)) { continue; }
+                    if (!seen.Add(name)) { texts[name] = false; }
+                    else if (property.Value.ValueKind != JsonValueKind.Null) { texts[name] = (object)TextOf(property.Value) ?? false; }
+                }
+            }
+            // Ends at the first such name: anybody can send 90,000 of them, and each exception takes time.
+            catch (InvalidOperationException) { return null; }
+            return texts;
+        }
+
         /// <summary>The envelope of an item: kept is false for a revision, which starts at 1, and true for one with revision 0.</summary>
         public Envelope Envelope(string name, bool kept, int mostBytes, string itemId, string deviceId)
         {
@@ -755,15 +781,17 @@ namespace Strongbox.Sync
 
         string Text(JsonElement from, string name)
         {
-            var field = Field(from, name);
-            if (field.ValueKind == JsonValueKind.String)
-            {
-                // Half of a surrogate pair is no text.
-                try { return field.GetString(); }
-                catch (InvalidOperationException) { }
-            }
-            Refuse(400);
-            return null;
+            var text = TextOf(Field(from, name));
+            if (text == null) { Refuse(400); }
+            return text;
+        }
+
+        static string TextOf(JsonElement field)
+        {
+            if (field.ValueKind != JsonValueKind.String) { return null; }
+            // Half of a surrogate pair is no text.
+            try { return field.GetString(); }
+            catch (InvalidOperationException) { return null; }
         }
 
         // A field that stands there twice has no value that everyone would read alike.

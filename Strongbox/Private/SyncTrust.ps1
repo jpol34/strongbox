@@ -1,5 +1,5 @@
 # Signing keys, signatures and the owner key on paper, by "Conventions" and "Keys" of docs/SYNC-API.md.
-# The server loads this file alone, so nothing here calls another file of the module.
+# The server loads this file with SyncList.ps1 alone, so nothing here calls another file of the module.
 
 $script:StrongboxBase32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'
 # What stands before the point in the DER form of an uncompressed P-256 key, with the 04 of the point.
