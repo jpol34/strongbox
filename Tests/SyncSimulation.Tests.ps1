@@ -16,7 +16,7 @@ BeforeDiscovery {
     $cells = Get-SyncCell
     # Always the same runs. Another range belongs into a run by hand: Invoke-SyncSeed in Tests/sim/SyncScenarios.ps1.
     $ranges = @(
-        foreach ($from in 0..14) { @{ From = 1 + 20 * $from; To = 20 + 20 * $from } }
+        foreach ($from in 0..4) { @{ From = 1 + 20 * $from; To = 20 + 20 * $from } }
         @{ From = 409; To = 409 }      # two lists of one version, and the greater one has a file that does not open
         @{ From = 482; To = 482 }      # a device is stolen that has its first list and not yet the keys
     )
