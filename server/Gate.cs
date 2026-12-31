@@ -82,8 +82,8 @@ namespace Strongbox.Sync
         /// and PowerShell. One connection more waits in the system, unaccepted, until another ends.
         /// </summary>
         public int MostConnections = 800;
-        /// <summary>Of these, for one address.</summary>
-        public int MostConnectionsOfOne = 100;
+        /// <summary>Of these, for one address. The ten devices of a vault can share one.</summary>
+        public int MostConnectionsOfOne = 20;
         /// <summary>For all bodies, from before their first byte is read until their answer is there.</summary>
         public long MostHeldBytes = 64 * 1048576;
         /// <summary>Of these, for one address. The ten devices of a vault can share one and send the largest body at once.</summary>
@@ -146,6 +146,8 @@ namespace Strongbox.Sync
                     });
                 }
                 catch (Exception) when (_stop.IsCancellationRequested) { return; }
+                // On Windows, a client that left before it was accepted. The next one can be accepted at once.
+                catch (SocketException e) when (e.SocketErrorCode == SocketError.ConnectionReset || e.SocketErrorCode == SocketError.ConnectionAborted) { }
                 // Such as too many open files, which pass when other connections end.
                 catch (SocketException) { await Task.Delay(100).ConfigureAwait(false); }
             }
@@ -249,8 +251,9 @@ namespace Strongbox.Sync
             if (!Enter(call))
             {
                 call.Refuse(503, "busy");
-                // Reading the rest would keep the connection that this sender should not have.
-                reader.AtEnd = true;
+                // This sender should not have the connection, so it keeps it only until the answer had time to arrive.
+                reader.DrainTime = TimeSpan.FromSeconds(2);
+                reader.AtEnd = length == 0 && !chunked;
                 return true;
             }
             if (length > MostBodyBytes) { call.BodyTooLarge = true; return true; }
@@ -438,11 +441,14 @@ namespace Strongbox.Sync
             int _at, _end;
             /// <summary>Nothing of the request is left to read before the connection ends.</summary>
             public bool AtEnd;
+            /// <summary>How long to read on after the answer.</summary>
+            public TimeSpan DrainTime;
 
             public Reader(Socket client, double patienceSeconds)
             {
                 _client = client;
                 _patience = TimeSpan.FromSeconds(patienceSeconds);
+                DrainTime = _patience;
             }
 
             async Task<bool> FillAsync(CancellationToken stop)
@@ -518,7 +524,7 @@ namespace Strongbox.Sync
             /// <summary>Reads on and keeps nothing. A connection closed over unread bytes can take the answer with it.</summary>
             public async Task DrainAsync()
             {
-                using (var stop = new CancellationTokenSource(_patience))
+                using (var stop = new CancellationTokenSource(DrainTime))
                 {
                     while (await FillAsync(stop.Token).ConfigureAwait(false)) { }
                 }

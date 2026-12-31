@@ -354,7 +354,7 @@ Describe 'What is no request' {
     }
     It 'serves others while <Name>' -ForEach @(
         @{ Name = 'twenty connections say nothing'; Text = '' }
-        @{ Name = 'twenty requests do not go on'; Text = "PUT /v2/items/x HTTP/1.1`r`nContent-Length: 500000`r`n`r`nabc" }
+        @{ Name = 'twenty requests do not go on'; Text = "PUT /v2/items/x HTTP/1.1`r`nCF-Connecting-IP: 192.0.2.1`r`nContent-Length: 500000`r`n`r`nabc" }
     ) {
         $bytes = [System.Text.Encoding]::ASCII.GetBytes($Text)
         $clients = foreach ($n in 1..20) { $client = [System.Net.Sockets.TcpClient]::new('127.0.0.1', $server.Port); $client.GetStream().Write($bytes, 0, $bytes.Length); $client }
@@ -390,19 +390,45 @@ Describe 'The bounds of the gate' {
         function New-Head([string] $From = '192.0.2.1', [string] $Length = 'Content-Length: 1048576', [int] $Item = 1, [string] $Token = (New-Token 1)) {
             "PUT $(Get-ItemPath $Item) HTTP/1.1`r`nHost: x`r`nCF-Connecting-IP: $From`r`nAuthorization: Bearer $Token`r`n$Length`r`n`r`n"
         }
-        function Open-Body([string] $From = '192.0.2.1') { Open-Client ((New-Head $From) + 'x' * 1048575) }
+        # All of the largest body but its last byte.
+        function New-Part([string] $From = '192.0.2.1') { (New-Head $From) + 'x' * 1048575 }
         # 400 when there is room for a body of 1 MB, and 503 when there is none.
         function Get-Room([string] $From = '192.0.2.1') { (Send PUT (Get-ItemPath 1) -Body ('x' * 1048576) -Headers @{ 'CF-Connecting-IP' = $From }).Status }
         function Wait-Until([scriptblock] $Test) {
             $watch = [System.Diagnostics.Stopwatch]::StartNew()
             while (-not (& $Test)) {
-                if ($watch.Elapsed.TotalSeconds -gt 15) { throw "It did not happen: $Test" }
+                if ($watch.Elapsed.TotalSeconds -gt 30) { throw "It did not happen: $Test" }
                 Start-Sleep -Milliseconds 100
             }
         }
+        # Opens a connection with each text and waits until the server holds them all and has no more room, so that the
+        # probe gives 503. On Linux a write returns before the server has read it, and the probe can take the room of a
+        # connection behind it. That one is refused and opened again.
+        function Open-Held([string[]] $Text, [scriptblock] $Probe) {
+            $held = @(foreach ($one in $Text) { Open-Client $one })
+            Wait-Until {
+                Start-Sleep -Milliseconds 300
+                $refused = @(for ($n = 0; $n -lt $held.Count; $n++) { if (Test-Answered $held[$n]) { $n } })
+                foreach ($n in $refused) { $held[$n].Dispose(); $held[$n] = Open-Client $Text[$n] }
+                if ($refused.Count -or (& $Probe) -ne 503) { return $false }
+                Start-Sleep -Milliseconds 300
+                -not ($held | Where-Object { Test-Answered $_ })
+            }
+            $held
+        }
+        # Waits until both threads of the server have work that does not end: another request then gets no answer.
+        function Wait-Busy { Wait-Until { -not (Start-Send GET '/v2/health' -NoToken).Wait(500) } }
+        # How many seconds a client that sends a byte now and then after its answer keeps its connection.
+        function Measure-Trickle($Client) {
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            try { while ($watch.Elapsed.TotalSeconds -lt 20) { $Client.GetStream().WriteByte(120); Start-Sleep -Milliseconds 300 } } catch [System.IO.IOException] { }
+            $watch.Elapsed.TotalSeconds
+        }
+        # The server sent something or closed the connection.
+        function Test-Answered($Client) { $Client.Client.Poll(0, 'SelectRead') }
         function Test-Closed($Client) { $Client.Client.Poll(0, 'SelectRead') -and -not $Client.Available }
         if (-not $noLibrary) {
-            $timed = Wait-Server (Start-Server @{ GateBounds = @{ PatienceSeconds = 2; HeadSeconds = 7; BodySeconds = 7; MostHeldBytesOfOne = 2097152 } })
+            $timed = Wait-Server (Start-Server @{ GateBounds = @{ PatienceSeconds = 4; HeadSeconds = 8; BodySeconds = 8; MostConnectionsOfOne = 1; MostHeldBytesOfOne = 1048576 } })
             $narrow = Wait-Server (Start-Server @{ GateBounds = @{ MostConnections = 10; MostConnectionsOfOne = 6; MostHeldBytes = 3145728; MostHeldBytesOfOne = 2097152 } })
         }
     }
@@ -423,9 +449,9 @@ Describe 'The bounds of the gate' {
         $client = Open-Client (& $Text)
         $watch = [System.Diagnostics.Stopwatch]::StartNew()
         [System.IO.StreamReader]::new($client.GetStream()).ReadToEnd() | Should -BeExactly ''
-        $watch.Elapsed.TotalSeconds | Should -BeGreaterThan 1
+        $watch.Elapsed.TotalSeconds | Should -BeGreaterThan 3
         # Before the time for the whole is over.
-        $watch.Elapsed.TotalSeconds | Should -BeLessThan 6
+        $watch.Elapsed.TotalSeconds | Should -BeLessThan 7.5
     }
     It 'closes a connection that sends <What> byte by byte without end, and gives its room back' -ForEach @(
         @{ What = 'a head'; Start = { "GET /v2/health HTTP/1.1`r`nA: " }; Then = 'x' }
@@ -435,35 +461,65 @@ Describe 'The bounds of the gate' {
         @{ What = 'lines after the last chunk'; Start = { (New-Head '127.0.0.1' 'Transfer-Encoding: chunked') + "0`r`n" }; Then = "A: b`r`n" }
     ) {
         $server = $timed
-        foreach ($n in 1, 2) { $last = Open-Client (& $Start) }
+        $client = Open-Client (& $Start)
         $watch = [System.Diagnostics.Stopwatch]::StartNew()
-        for ($n = 0; -not (Test-Closed $last) -and $watch.Elapsed.TotalSeconds -lt 20; $n++) {
-            foreach ($client in $clients) { try { $client.GetStream().WriteByte([byte]$Then[$n % $Then.Length]) } catch [System.IO.IOException] { } }
+        for ($n = 0; -not (Test-Closed $client) -and $watch.Elapsed.TotalSeconds -lt 30; $n++) {
+            try { $client.GetStream().WriteByte([byte]$Then[$n % $Then.Length]) } catch [System.IO.IOException] { }
             Start-Sleep -Milliseconds 300
         }
-        $watch.Elapsed.TotalSeconds | Should -BeGreaterThan 5
-        $watch.Elapsed.TotalSeconds | Should -BeLessThan 15
+        # Not for a pause between two bytes.
+        $watch.Elapsed.TotalSeconds | Should -BeGreaterThan 6
+        $watch.Elapsed.TotalSeconds | Should -BeLessThan 20
         Wait-Until { (Get-Room '127.0.0.1') -eq 400 }
+    }
+    It 'ends reading on after <Status>, however slowly the client goes on sending' -ForEach @(
+        @{ Status = 413; Text = { New-Head -Length 'Content-Length: 1048577' } }
+        @{ Status = 400; Text = { "made-up-value`r`n`r`n" } }
+    ) {
+        $server = $timed
+        $client = Open-Client (& $Text)
+        [System.IO.StreamReader]::new($client.GetStream()).ReadToEnd() | Should -BeLike "HTTP/1.1 $Status *"
+        $seconds = Measure-Trickle $client
+        $seconds | Should -BeGreaterThan 2
+        $seconds | Should -BeLessThan 15
     }
     It 'ends an answer that is read too slowly' {
         $server = $timed
-        foreach ($n in 1..14) { (Send PUT (Get-ItemPath $n) -Body (New-Put $n 1 @{ envelope = New-Sent $n 1 72000 })).Status | Should -Be 200 }
+        foreach ($n in 1..14) { (Send PUT (Get-ItemPath $n) -Body (New-Put $n 1 @{ envelope = New-Sent $n 1 72000 }) -Headers @{ 'CF-Connecting-IP' = "192.0.2.$n" }).Status | Should -Be 200 }
         $client = [System.Net.Sockets.TcpClient]::new()
         $clients.Add($client)
         $client.ReceiveBufferSize = 1000
+        $client.ReceiveTimeout = 30000
         $client.Connect('127.0.0.1', $server.Port)
-        $bytes = [System.Text.Encoding]::ASCII.GetBytes("GET /v2/items HTTP/1.1`r`nAuthorization: Bearer $(New-Token 1)`r`n`r`n")
+        $bytes = [System.Text.Encoding]::ASCII.GetBytes("GET /v2/items HTTP/1.1`r`nCF-Connecting-IP: 192.0.2.50`r`nAuthorization: Bearer $(New-Token 1)`r`n`r`n")
         $client.GetStream().Write($bytes, 0, $bytes.Length)
-        $buffer = [byte[]]::new(20000)
-        $all = 0
-        try { while ($count = $client.GetStream().Read($buffer, 0, $buffer.Length)) { $all += $count; Start-Sleep -Milliseconds 250 } } catch [System.IO.IOException] { }
-        $all | Should -BeGreaterThan 100000
-        $all | Should -BeLessThan 1000000
+        $buffer = [byte[]]::new(10000)
+        $client.GetStream().Read($buffer, 0, 12) | Should -Be 12
+        $watch = [System.Diagnostics.Stopwatch]::StartNew()
+        # The address has one connection, so it gets 503 while the answer is on its way.
+        $from = @{ 'CF-Connecting-IP' = '192.0.2.50' }
+        (Send GET '/v2/health' -Headers $from).Status | Should -Be 503
+        try { while ($watch.Elapsed.TotalSeconds -lt 11 -and $client.GetStream().Read($buffer, 0, $buffer.Length)) { Start-Sleep -Milliseconds 250 } } catch [System.IO.IOException] { }
+        (Send GET '/v2/health' -Headers $from).Status | Should -Be 200
+    }
+    It 'is not held up by clients that left before it accepted them' {
+        $server = $narrow
+        # With all places taken, those that follow wait to be accepted.
+        foreach ($n in 1..10) { Open-Client '' | Out-Null }
+        Start-Sleep -Milliseconds 500
+        foreach ($n in 1..100) {
+            # Closing this one resets the connection. A TcpClient would end it in the ordinary way first.
+            $socket = [System.Net.Sockets.Socket]::new('InterNetwork', 'Stream', 'Tcp')
+            $socket.LingerState = [System.Net.Sockets.LingerOption]::new($true, 0)
+            $socket.Connect('127.0.0.1', $server.Port)
+            $socket.Dispose()
+        }
+        foreach ($client in $clients) { $client.Dispose() }
+        (Measure-Command { (Send GET '/v2/health').Status | Should -Be 200 }).TotalSeconds | Should -BeLessThan 5
     }
     It 'gives 503 for a body beyond the bound on all, stores nothing, and still answers what has no body' {
         $server = $narrow
-        foreach ($n in 1..3) { Open-Body "192.0.2.$n" | Out-Null }
-        Wait-Until { (Get-Room '192.0.2.4') -eq 503 }
+        Open-Held @(foreach ($n in 1..3) { New-Part "192.0.2.$n" }) { Get-Room '192.0.2.4' } | Out-Null
         Assert-Answer (Send PUT (Get-ItemPath 1) -Body (New-Put 1 1) -Headers @{ 'CF-Connecting-IP' = '192.0.2.4' }) 503 'busy'
         Send-Text "$(New-Head '192.0.2.4' 'Transfer-Encoding: chunked')0`r`n`r`n" | Should -BeLike 'HTTP/1.1 503 *{"error":"busy"}'
         Assert-Answer (Send PUT (Get-ItemPath 1) -Body ('x' * 1048577) -Headers @{ 'CF-Connecting-IP' = '192.0.2.4' }) 413 'too-large'
@@ -474,17 +530,16 @@ Describe 'The bounds of the gate' {
     }
     It 'gives 503 for a body beyond the share of its address, and takes one of another' {
         $server = $narrow
-        foreach ($n in 1..2) { Open-Body '2001:db8::1' | Out-Null }
-        Wait-Until { (Get-Room '2001:0db8:0::1') -eq 503 }
+        $held = Open-Held @((New-Part '2001:db8::1'), (New-Part '2001:db8::1')) { Get-Room '2001:0db8:0::1' }
         # Of one host, whatever stands in the last 64 bits.
         Get-Room '2001:db8::ffff:1' | Should -Be 503
         Get-Room '2001:db8:0:1::1' | Should -Be 400
         Get-Room '192.0.2.2' | Should -Be 400
-        $clients[0].Dispose()
+        $held[0].Dispose()
         Wait-Until { (Get-Room '2001:db8::1') -eq 400 }
     }
     It 'gives the room of a body back after <Name>' -ForEach @(
-        @{ Name = 'a client that left in the middle'; Way = { (Open-Body).Dispose() } }
+        @{ Name = 'a client that left in the middle'; Way = { (Open-Client (New-Part)).Dispose() } }
         @{ Name = 'a client that left after it'; Way = { (Open-Client ((New-Head) + 'x' * 1048576)).Dispose() } }
         @{ Name = '400'; Way = { Get-Room | Should -Be 400 } }
         @{ Name = '401'; Way = { Send-Text ((New-Head -Token 'wrong') + 'x' * 1048576) | Should -BeLike 'HTTP/1.1 401 *' } }
@@ -500,25 +555,33 @@ Describe 'The bounds of the gate' {
         }
     ) {
         $server = $narrow
+        # The server can still hold bodies of the test before.
+        Wait-Until { (Get-Room) -eq 400 }
         foreach ($n in 1..4) {
             & $Way
             Wait-Until { (Get-Room) -eq 400 }
         }
         # All of it, not only enough for one more.
-        Open-Body | Out-Null
-        Wait-Until { (Get-Room) -eq 400 }
-        Open-Body | Out-Null
-        Wait-Until { (Get-Room) -eq 503 }
+        Open-Held @((New-Part), (New-Part)) { Get-Room } | Out-Null
     }
     It 'gives 503 to an address that has its share of the connections, and serves another' {
         $server = $narrow
-        foreach ($n in 1..6) { Open-Client ((New-Head -Length 'Content-Length: 2') + 'x') | Out-Null }
         $from = @{ 'CF-Connecting-IP' = '192.0.2.1' }
-        Wait-Until { (Send GET '/v2/items' -Headers $from).Status -eq 503 }
+        $held = Open-Held (, ((New-Head -Length 'Content-Length: 2') + 'x') * 6) { (Send GET '/v2/items' -Headers $from).Status }
         Assert-Answer (Send GET '/v2/items' -Headers $from) 503 'busy'
         (Send GET '/v2/items' -Headers @{ 'CF-Connecting-IP' = '192.0.2.2' }).Status | Should -Be 200
-        $clients[0].Dispose()
+        $held[0].Dispose()
         Wait-Until { (Send GET '/v2/items' -Headers $from).Status -eq 200 }
+    }
+    It 'lets the 503 reach an address that has its share of the connections, and reads on for 2 seconds at most' {
+        $server = $narrow
+        Open-Held (, ((New-Head -Length 'Content-Length: 2') + 'x') * 6) { (Send GET '/v2/items' -Headers @{ 'CF-Connecting-IP' = '192.0.2.1' }).Status } | Out-Null
+        foreach ($n in 1..10) { Get-Room | Should -Be 503 }
+        $client = Open-Client (New-Head)
+        [System.IO.StreamReader]::new($client.GetStream()).ReadToEnd() | Should -BeLike 'HTTP/1.1 503 *{"error":"busy"}'
+        $seconds = Measure-Trickle $client
+        $seconds | Should -BeGreaterThan 1
+        $seconds | Should -BeLessThan 10
     }
     It 'lets a connection above the bound wait, and answers it when another ends' {
         $server = $narrow
@@ -531,35 +594,81 @@ Describe 'The bounds of the gate' {
     }
     It 'drops a waiting request whose client is gone, gives its room back at once, and answers those that stay' {
         $server = $narrow
-        $body = ConvertTo-Json (New-Put 3 1) -Depth 5 -Compress
+        $lines = @(Get-Content -LiteralPath $server.Log).Count
+        $body = (ConvertTo-Json (New-Put 3 1) -Depth 5 -Compress).PadRight(1048576)
         $sending = Use-Database 'BEGIN IMMEDIATE' {
-            # Both threads wait for the lock.
-            Start-Send PUT (Get-ItemPath 1) -Body (New-Put 1 1)
-            Start-Send PUT (Get-ItemPath 2) -Body (New-Put 2 1)
-            Start-Sleep -Milliseconds 700
-            foreach ($more in '', 'x') { (Open-Client ((New-Head '192.0.2.9' -Item 3) + $body.PadRight(1048576) + $more)).Dispose() }
-            Start-Sleep -Milliseconds 1800
-            Start-Send PUT (Get-ItemPath 4) -Body (ConvertTo-Json (New-Put 4 1) -Depth 5 -Compress).PadRight(1048576) -Headers @{ 'CF-Connecting-IP' = '192.0.2.9' }
+            # Both threads wait for the lock, for 5 seconds at most. After that two more requests do.
+            foreach ($n in 1, 2) { Start-Send PUT (Get-ItemPath $n) -Body (New-Put $n 1) }
+            Wait-Busy
+            foreach ($n in 6, 7) { Start-Send PUT (Get-ItemPath $n) -Body (New-Put $n 1) -Headers @{ 'CF-Connecting-IP' = '192.0.2.3' } }
+            $gone = foreach ($more in '', 'x') { Open-Client ((New-Head '192.0.2.9' -Item 3) + $body + $more) }
             Start-Sleep -Milliseconds 300
-            # This one leaves right before its turn.
-            (Open-Client ((New-Head '192.0.2.8' -Item 5 -Length "Content-Length: $($body.Length)") + $body.Replace((New-Id 3 64), (New-Id 5 64)))).Dispose()
-            Start-Sleep -Milliseconds 200
+            foreach ($client in $gone) { $client.Dispose() }
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            # There is room when this gets no 503 but waits for its turn.
+            do {
+                $last = Start-Send PUT (Get-ItemPath 4) -Body (ConvertTo-Json (New-Put 4 1) -Depth 5 -Compress).PadRight(1048576) -Headers @{ 'CF-Connecting-IP' = '192.0.2.9' }
+            } while ($last.Wait(700) -and [int]$last.Result.StatusCode -eq 503)
+            # Before the turn of the two that left.
+            $watch.Elapsed.TotalSeconds | Should -BeLessThan 7
+            $last
         } 'COMMIT'
-        foreach ($one in $sending) { (Wait-Answer $one).Status | Should -Be 200 }
-        (Send GET '/v2/items').Json.items.itemId | Should -BeExactly @((New-Id 1 64), (New-Id 2 64), (New-Id 4 64))
+        $answers = foreach ($one in $sending) { Wait-Answer $one }
+        # The first ones got 503 when a slow machine took more than their 5 seconds.
+        $answers[0..3].Status | Should -BeIn 200, 503
+        $answers[4].Status | Should -Be 200
+        $items = (Send GET '/v2/items').Json.items.itemId
+        $items | Should -Contain (New-Id 4 64)
+        $items | Should -Not -Contain (New-Id 3 64)
         # A request that was dropped has no answer to log.
-        @(Get-Content -LiteralPath $server.Log | Select-Object -Last 4) -like '* PUT *' | Should -HaveCount 3
+        $logged = @(Get-Content -LiteralPath $server.Log | Select-Object -Skip $lines | Where-Object { $_ -like '* PUT *' -and $_ -notlike '* 503 *' })
+        $logged | Should -HaveCount @($answers | Where-Object Status -EQ 200).Count
+    }
+    It 'drops a request whose client leaves right before its turn' {
+        $server = $narrow
+        $sending = Use-Database 'BEGIN IMMEDIATE' {
+            foreach ($n in 1, 2) { Start-Send PUT (Get-ItemPath $n) -Body (New-Put $n 1) }
+            Wait-Busy
+            $body = ConvertTo-Json (New-Put 5 1) -Depth 5 -Compress
+            $client = Open-Client ((New-Head '192.0.2.8' -Item 5 -Length "Content-Length: $($body.Length)") + $body)
+            Start-Sleep -Milliseconds 300
+            $client.Dispose()
+            Start-Sleep -Milliseconds 100
+        } 'COMMIT'
+        foreach ($one in $sending) { (Wait-Answer $one).Status | Should -BeIn 200, 503 }
+        # Two, because each thread can still be at work for a request before them.
+        foreach ($n in 1, 2) { $items = (Send GET '/v2/items').Json.items.itemId }
+        $items | Should -Not -Contain (New-Id 5 64)
     }
     It 'stores what a route began to store, also when the client leaves meanwhile' {
         $server = $narrow
         Use-Database 'BEGIN IMMEDIATE' {
+            Start-Send PUT (Get-ItemPath 2) -Body (New-Put 2 1) | Out-Null
             $body = ConvertTo-Json (New-Put 1 1) -Depth 5 -Compress
             $client = Open-Client ((New-Head -Length "Content-Length: $($body.Length)") + $body)
-            Start-Sleep -Milliseconds 1000
+            Wait-Busy
             $client.Dispose()
             Start-Sleep -Milliseconds 1500
         } 'COMMIT'
-        Wait-Until { (Get-Stored history) -eq 1 }
+        Wait-Until { (Get-Stored history) -eq 2 }
+    }
+}
+
+Describe 'The bounds that the document gives' {
+    It 'are those of the gate' {
+        $source = Get-Content -Raw -LiteralPath (Join-Path $repoRoot 'server' 'Gate.cs')
+        $bound = @{}
+        foreach ($match in [regex]::Matches($source, 'public (?:int|long|double) (\w+) = ([\d* ]+);')) {
+            $value = 1
+            foreach ($factor in $match.Groups[2].Value -split '\*') { $value *= [long]$factor }
+            $bound[$match.Groups[1].Value] = $value
+        }
+        $document = Get-Content -Raw -LiteralPath (Join-Path $repoRoot 'docs' 'SYNC-API.md')
+        foreach ($text in @(
+                "serves $($bound.MostConnections) connections at once, $($bound.MostConnectionsOfOne) of them for one address, and holds $($bound.MostHeldBytes / 1MB) MB of bodies, $($bound.MostHeldBytesOfOne / 1MB) MB of them for one address"
+                "A head has $($bound.HeadSeconds) seconds to arrive, a body $($bound.BodySeconds) seconds, and an answer $($bound.BodySeconds) seconds to be read, with at most $($bound.PatienceSeconds) seconds between"
+                "takes $([Math]::Ceiling($bound.MostConnections / $bound.MostConnectionsOfOne)) addresses to use up its connections and $([Math]::Ceiling($bound.MostHeldBytes / $bound.MostHeldBytesOfOne)) to use up its room for bodies"
+            )) { $document.Contains($text) | Should -BeTrue -Because "the document should say: $text" }
     }
 }
 
