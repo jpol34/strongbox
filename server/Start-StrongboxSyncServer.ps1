@@ -15,7 +15,7 @@
 .PARAMETER ClockFile
     For tests: a file that holds the time, such as 2030-01-05T09:30:00Z.
 .PARAMETER GateBounds
-    For tests: other values for the bounds of the gate, by their names in Gate.cs.
+    For tests: other values for the public fields of the gate, by their names in Gate.cs.
 #>
 param(
     [Parameter(Mandatory)][ValidateRange(1, 65535)][int] $Port,

@@ -39,6 +39,9 @@ BeforeAll {
     $http = [System.Net.Http.HttpClient]::new([System.Net.Http.SocketsHttpHandler]@{ UseProxy = $false; AllowAutoRedirect = $false })
     $http.Timeout = [timespan]::FromSeconds(100)
     $servers = [System.Collections.Generic.List[object]]::new()
+    # Before .NET 11, reading the output of a server that is silent holds a pool thread on Windows. With as many of
+    # them as the machine has processors, a request of HttpClient leaves only seconds after it was started.
+    [System.Threading.ThreadPool]::SetMinThreads(64, 64) | Out-Null
 
     # Without DateKind (PowerShell 7.5) a time comes back as a date and not as text.
     $asWritten = (Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind') ? @{ DateKind = 'String' } : @{}
@@ -416,8 +419,20 @@ Describe 'The bounds of the gate' {
             }
             $held
         }
-        # Waits until both threads of the server have work that does not end: another request then gets no answer.
-        function Wait-Busy { Wait-Until { -not (Start-Send GET '/v2/health' -NoToken).Wait(500) } }
+        # The items of this test whose PUT the narrow server let wait for a thread ('waits') or gave one ('begins').
+        function Get-Turn([string] $What) {
+            foreach ($line in Get-Content -LiteralPath $turnFile | Select-Object -Skip $turnsBefore) {
+                if ($line -match " $What PUT /v2/items/0*(\d+)$") { [int]$Matches[1] }
+            }
+        }
+        # Waits until that happened to each of these items, as often as it is named. The server has two threads, so it
+        # has none left when two requests that wait for the database began.
+        function Wait-Turn([string] $What, [int[]] $Item) {
+            Wait-Until {
+                $turns = @(Get-Turn $What)
+                -not ($Item | Group-Object | Where-Object { @($turns -eq $_.Group[0]).Count -lt $_.Count })
+            }
+        }
         # How many seconds a client that sends a byte now and then after its answer keeps its connection.
         function Measure-Trickle($Client) {
             $watch = [System.Diagnostics.Stopwatch]::StartNew()
@@ -429,13 +444,17 @@ Describe 'The bounds of the gate' {
         function Test-Closed($Client) { $Client.Client.Poll(0, 'SelectRead') -and -not $Client.Available }
         if (-not $noLibrary) {
             $timed = Wait-Server (Start-Server @{ GateBounds = @{ PatienceSeconds = 4; HeadSeconds = 8; BodySeconds = 8; MostConnectionsOfOne = 1; MostHeldBytesOfOne = 1048576 } })
-            $narrow = Wait-Server (Start-Server @{ GateBounds = @{ MostConnections = 10; MostConnectionsOfOne = 6; MostHeldBytes = 3145728; MostHeldBytesOfOne = 2097152 } })
+            $turnFile = Join-Path $TestDrive 'turns'
+            $narrow = Wait-Server (Start-Server @{ GateBounds = @{ MostConnections = 10; MostConnectionsOfOne = 6; MostHeldBytes = 3145728; MostHeldBytesOfOne = 2097152; TurnFile = $turnFile } })
         }
     }
     BeforeEach {
         Assert-Library
         $clients = [System.Collections.Generic.List[object]]::new()
-        if (-not $noLibrary) { foreach ($one in $timed, $narrow) { Reset-Server $one } }
+        if (-not $noLibrary) {
+            foreach ($one in $timed, $narrow) { Reset-Server $one }
+            $turnsBefore = @(Get-Content -LiteralPath $turnFile).Count
+        }
     }
     AfterEach { foreach ($client in $clients) { $client.Dispose() } }
     AfterAll { foreach ($one in $timed, $narrow) { if ($one) { Stop-Server $one } } }
@@ -599,16 +618,19 @@ Describe 'The bounds of the gate' {
         $sending = Use-Database 'BEGIN IMMEDIATE' {
             # Both threads wait for the lock, for 5 seconds at most. After that two more requests do.
             foreach ($n in 1, 2) { Start-Send PUT (Get-ItemPath $n) -Body (New-Put $n 1) }
-            Wait-Busy
+            Wait-Turn begins 1, 2
             foreach ($n in 6, 7) { Start-Send PUT (Get-ItemPath $n) -Body (New-Put $n 1) -Headers @{ 'CF-Connecting-IP' = '192.0.2.3' } }
+            Wait-Turn waits 6, 7
             $gone = foreach ($more in '', 'x') { Open-Client ((New-Head '192.0.2.9' -Item 3) + $body + $more) }
-            Start-Sleep -Milliseconds 300
+            Wait-Turn waits 3, 3
             foreach ($client in $gone) { $client.Dispose() }
             $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            Get-Turn begins | Should -Not -Contain 3 -Because 'both have to leave before their turn'
             # There is room when this gets no 503 but waits for its turn.
             do {
                 $last = Start-Send PUT (Get-ItemPath 4) -Body (ConvertTo-Json (New-Put 4 1) -Depth 5 -Compress).PadRight(1048576) -Headers @{ 'CF-Connecting-IP' = '192.0.2.9' }
-            } while ($last.Wait(700) -and [int]$last.Result.StatusCode -eq 503)
+                Wait-Until { $last.IsCompleted -or 4 -in @(Get-Turn waits) }
+            } while (4 -notin @(Get-Turn waits) -and $watch.Elapsed.TotalSeconds -lt 7)
             # Before the turn of the two that left.
             $watch.Elapsed.TotalSeconds | Should -BeLessThan 7
             $last
@@ -628,11 +650,12 @@ Describe 'The bounds of the gate' {
         $server = $narrow
         $sending = Use-Database 'BEGIN IMMEDIATE' {
             foreach ($n in 1, 2) { Start-Send PUT (Get-ItemPath $n) -Body (New-Put $n 1) }
-            Wait-Busy
+            Wait-Turn begins 1, 2
             $body = ConvertTo-Json (New-Put 5 1) -Depth 5 -Compress
             $client = Open-Client ((New-Head '192.0.2.8' -Item 5 -Length "Content-Length: $($body.Length)") + $body)
-            Start-Sleep -Milliseconds 300
+            Wait-Turn waits 5
             $client.Dispose()
+            Get-Turn begins | Should -Not -Contain 5 -Because 'it has to leave before its turn'
             Start-Sleep -Milliseconds 100
         } 'COMMIT'
         foreach ($one in $sending) { (Wait-Answer $one).Status | Should -BeIn 200, 503 }
@@ -646,7 +669,7 @@ Describe 'The bounds of the gate' {
             Start-Send PUT (Get-ItemPath 2) -Body (New-Put 2 1) | Out-Null
             $body = ConvertTo-Json (New-Put 1 1) -Depth 5 -Compress
             $client = Open-Client ((New-Head -Length "Content-Length: $($body.Length)") + $body)
-            Wait-Busy
+            Wait-Turn begins 1, 2
             $client.Dispose()
             Start-Sleep -Milliseconds 1500
         } 'COMMIT'

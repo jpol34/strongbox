@@ -88,12 +88,15 @@ namespace Strongbox.Sync
         public long MostHeldBytes = 64 * 1048576;
         /// <summary>Of these, for one address. The ten devices of a vault can share one and send the largest body at once.</summary>
         public long MostHeldBytesOfOne = 12 * 1048576;
+        /// <summary>For tests: a file that gets a line when a request starts to wait for its turn, and when its route begins.</summary>
+        public string TurnFile;
 
         readonly Dictionary<string, Sender> _senders = new Dictionary<string, Sender>();
         long _heldBytes;
         SemaphoreSlim _turns;
         readonly Socket _door;
         readonly Log _log;
+        Log _turnLog;
         readonly CancellationTokenSource _stop = new CancellationTokenSource();
         PodeHttpListener _pode;
         PodeSocket _podeSocket;
@@ -119,6 +122,7 @@ namespace Strongbox.Sync
             sockets.Clear();
             _pode = pode;
             _turns = new SemaphoreSlim(threads);
+            if (TurnFile != null) { _turnLog = new Log(TurnFile, long.MaxValue); }
             _ = Task.Run(AcceptAsync);
         }
 
@@ -379,9 +383,11 @@ namespace Strongbox.Sync
             var path = new StringBuilder(call.Path);
             for (var i = 0; i < path.Length; i++) { if (!char.IsAsciiLetterOrDigit(path[i]) && path[i] != '/' && path[i] != '-') { path[i] = '~'; } }
 
+            _turnLog?.Write("waits " + call.Method + " " + call.Path);
             if (!await TurnAsync(reader).ConfigureAwait(false)) { return false; }
             try
             {
+                _turnLog?.Write("begins " + call.Method + " " + call.Path);
                 var context = new CallContext(call, _podeSocket, _pode);
                 await context.Initialise().ConfigureAwait(false);
                 await context.Request.Strategy.Parse(Encoding.ASCII.GetBytes(call.Method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"), _stop.Token).ConfigureAwait(false);
