@@ -14,6 +14,8 @@
     The most that the log grows to. Its newest part is kept.
 .PARAMETER ClockFile
     For tests: a file that holds the time, such as 2030-01-05T09:30:00Z.
+.PARAMETER GateBounds
+    For tests: other values for the bounds of the gate, by their names in Gate.cs.
 #>
 param(
     [Parameter(Mandatory)][ValidateRange(1, 65535)][int] $Port,
@@ -21,7 +23,8 @@ param(
     [ValidateRange(0, [long]::MaxValue)][long] $RoomBytes = 100000000,
     [ValidateRange(0, [long]::MaxValue)][long] $RoomItems = 1000,
     [ValidateRange(1000, [long]::MaxValue)][long] $LogBytes = 20000000,
-    [string] $ClockFile
+    [string] $ClockFile,
+    [hashtable] $GateBounds = @{}
 )
 $ErrorActionPreference = 'Stop'
 
@@ -54,6 +57,7 @@ Initialize-StrongboxSyncStore -DbPath $settings.DbPath
 
 try { $gate = [Strongbox.Sync.Gate]::new($Port, $settings.Log) }
 catch [System.Net.Sockets.SocketException] { throw "Port $Port of 127.0.0.1 cannot be used: $($_.Exception.InnerException.SocketErrorCode)." }
+foreach ($name in $GateBounds.Keys) { $gate.$name = $GateBounds[$name] }
 
 # Pode needs a port of its own to start. The gate closes it before it lets a request in.
 $finder = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
@@ -61,16 +65,17 @@ $finder.Start()
 $podePort = $finder.LocalEndpoint.Port
 $finder.Stop()
 
+$threads = 2
 try {
     # Pode finds commands of imported modules in its runspaces, and none that this script defines.
-    Start-PodeServer -Threads 2 -Daemon -IgnoreServerConfig -ScriptBlock {
+    Start-PodeServer -Threads $threads -Daemon -IgnoreServerConfig -ScriptBlock {
         Add-PodeEndpoint -Address 127.0.0.1 -Port $podePort -Protocol Http
         Set-PodeState -Name 'StrongboxSync' -Value $settings | Out-Null
         foreach ($add in Get-Command -Module StrongboxSync -Name 'Add-Strongbox*Route' -CommandType Function) { & $add }
-        Register-PodeEvent -Type Running -Name 'OpenGate' -ArgumentList $gate, $Port -ScriptBlock {
-            param($Gate, $Port)
+        Register-PodeEvent -Type Running -Name 'OpenGate' -ArgumentList $gate, $Port, $threads -ScriptBlock {
+            param($Gate, $Port, $Threads)
             # Pode logs an error of an event and goes on, but a server with its gate closed is of no use.
-            try { $Gate.Open((& (Get-Module Pode) { $PodeContext.Server.Http.Listener })) }
+            try { $Gate.Open((& (Get-Module Pode) { $PodeContext.Server.Http.Listener }), $Threads) }
             catch { [Console]::Error.WriteLine('The gate does not open.'); [Environment]::Exit(1) }
             [Console]::WriteLine("The sync server answers on 127.0.0.1:$Port.")
         }

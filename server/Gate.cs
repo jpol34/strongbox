@@ -5,6 +5,9 @@
 // its own errors with pages that show the address. So the gate reads each request itself, with
 // limits, hands Pode the method and the path alone, and writes the answer itself. A route gets the
 // rest as a Call.
+//
+// Anybody can send, and other servers run on the same machine. So everything that a request holds
+// before its sign-in has a bound: connections, bytes of bodies, and the time for each step.
 
 using System;
 using System.Collections.Generic;
@@ -43,6 +46,8 @@ namespace Strongbox.Sync
         public string Route = "-";
         public string Device = "-";
 
+        internal Sender Sender;
+        internal int HeldBytes;
         internal readonly TaskCompletionSource<bool> Done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         internal void Refuse(int status, string word)
@@ -52,12 +57,41 @@ namespace Strongbox.Sync
         }
     }
 
+    /// <summary>What the open connections of one address hold.</summary>
+    sealed class Sender
+    {
+        public string Address;
+        public int Connections;
+        public long HeldBytes;
+    }
+
     public sealed class Gate : IDisposable
     {
         public const int MostBodyBytes = 1048576;
         const int MostHeadBytes = 32768;
-        static readonly TimeSpan Patience = TimeSpan.FromSeconds(30);
 
+        // The bounds. Tests set others before Open.
+        /// <summary>For one read or write to bring something.</summary>
+        public double PatienceSeconds = 30;
+        /// <summary>For the whole head.</summary>
+        public double HeadSeconds = 30;
+        /// <summary>For the whole body, and for the whole answer.</summary>
+        public double BodySeconds = 120;
+        /// <summary>
+        /// Linux gives a process 1,024 open files unless told otherwise. The rest is for the database, Pode
+        /// and PowerShell. One connection more waits in the system, unaccepted, until another ends.
+        /// </summary>
+        public int MostConnections = 800;
+        /// <summary>Of these, for one address.</summary>
+        public int MostConnectionsOfOne = 100;
+        /// <summary>For all bodies, from before their first byte is read until their answer is there.</summary>
+        public long MostHeldBytes = 64 * 1048576;
+        /// <summary>Of these, for one address. The ten devices of a vault can share one and send the largest body at once.</summary>
+        public long MostHeldBytesOfOne = 12 * 1048576;
+
+        readonly Dictionary<string, Sender> _senders = new Dictionary<string, Sender>();
+        long _heldBytes;
+        SemaphoreSlim _turns;
         readonly Socket _door;
         readonly Log _log;
         readonly CancellationTokenSource _stop = new CancellationTokenSource();
@@ -74,8 +108,8 @@ namespace Strongbox.Sync
             _door.Listen(512);
         }
 
-        /// <summary>Closes the port that Pode opened for itself and lets the requests in.</summary>
-        public void Open(PodeHttpListener pode)
+        /// <summary>Closes the port that Pode opened for itself and lets the requests in, as many at once as Pode has threads.</summary>
+        public void Open(PodeHttpListener pode, int threads)
         {
             var field = typeof(PodeListener).GetField("Sockets", BindingFlags.NonPublic | BindingFlags.Instance);
             var sockets = field?.GetValue(pode) as List<PodeSocket>;
@@ -84,6 +118,7 @@ namespace Strongbox.Sync
             foreach (var endpoint in new List<PodeEndpoint>(_podeSocket.Endpoints)) { endpoint.Dispose(); }
             sockets.Clear();
             _pode = pode;
+            _turns = new SemaphoreSlim(threads);
             _ = Task.Run(AcceptAsync);
         }
 
@@ -95,12 +130,20 @@ namespace Strongbox.Sync
 
         async Task AcceptAsync()
         {
+            var places = new SemaphoreSlim(MostConnections);
             while (!_stop.IsCancellationRequested)
             {
                 try
                 {
-                    var client = await _door.AcceptAsync(_stop.Token).ConfigureAwait(false);
-                    _ = Task.Run(() => ServeAsync(client));
+                    await places.WaitAsync(_stop.Token).ConfigureAwait(false);
+                    Socket client = null;
+                    try { client = await _door.AcceptAsync(_stop.Token).ConfigureAwait(false); }
+                    finally { if (client == null) { places.Release(); } }
+                    _ = Task.Run(async () =>
+                    {
+                        try { await ServeAsync(client).ConfigureAwait(false); }
+                        finally { places.Release(); }
+                    });
                 }
                 catch (Exception) when (_stop.IsCancellationRequested) { return; }
                 // Such as too many open files, which pass when other connections end.
@@ -118,56 +161,132 @@ namespace Strongbox.Sync
                 {
                     client.NoDelay = true;
                     call.Address = ((IPEndPoint)client.RemoteEndPoint).Address.ToString();
-                    var reader = new Reader(client);
-                    // False when the client left or was silent for too long.
+                    var reader = new Reader(client, PatienceSeconds);
+                    // False when the client left.
                     if (!await ReadAsync(call, reader).ConfigureAwait(false)) { return; }
-                    if (call.Status == 0) { await RouteAsync(call).ConfigureAwait(false); }
+                    if (call.Status == 0 && !await RouteAsync(call, reader).ConfigureAwait(false)) { return; }
+                    Release(call);
                     _log.Write(call.Method + " " + call.Route + " " + call.Status + " " + clock.ElapsedMilliseconds + "ms " + call.Device);
                     await SendAsync(client, call).ConfigureAwait(false);
                     if (!reader.AtEnd) { await reader.DrainAsync().ConfigureAwait(false); }
                 }
+                // The client left, or a time was over.
                 catch (Exception e) when (e is SocketException || e is OperationCanceledException || e is ObjectDisposedException || e is IOException) { }
                 catch (Exception e) { _log.Write("gate " + e.GetType().Name); }
+                finally { Leave(call); }
             }
         }
 
-        static async Task<bool> ReadAsync(Call call, Reader reader)
+        /// <summary>Counts the connection for its address, or returns false when that has its share.</summary>
+        bool Enter(Call call)
         {
-            var head = await reader.HeadAsync(MostHeadBytes).ConfigureAwait(false);
+            lock (_senders)
+            {
+                if (!_senders.TryGetValue(call.Address, out var sender)) { sender = new Sender { Address = call.Address }; }
+                if (sender.Connections >= MostConnectionsOfOne) { return false; }
+                sender.Connections++;
+                _senders[sender.Address] = sender;
+                call.Sender = sender;
+                return true;
+            }
+        }
+
+        /// <summary>Reserves the bytes of a body, or returns false when there is no room.</summary>
+        bool Hold(Call call, int bytes)
+        {
+            lock (_senders)
+            {
+                if (_heldBytes + bytes > MostHeldBytes || call.Sender.HeldBytes + bytes > MostHeldBytesOfOne) { return false; }
+                _heldBytes += bytes;
+                call.Sender.HeldBytes += bytes;
+                call.HeldBytes = bytes;
+                return true;
+            }
+        }
+
+        void Release(Call call)
+        {
+            call.Body = Array.Empty<byte>();
+            lock (_senders)
+            {
+                if (call.HeldBytes == 0) { return; }
+                _heldBytes -= call.HeldBytes;
+                call.Sender.HeldBytes -= call.HeldBytes;
+                call.HeldBytes = 0;
+            }
+        }
+
+        void Leave(Call call)
+        {
+            Release(call);
+            lock (_senders)
+            {
+                if (call.Sender == null) { return; }
+                if (--call.Sender.Connections == 0) { _senders.Remove(call.Sender.Address); }
+                call.Sender = null;
+            }
+        }
+
+        async Task<bool> ReadAsync(Call call, Reader reader)
+        {
+            string head;
+            using (var time = new CancellationTokenSource(TimeSpan.FromSeconds(HeadSeconds)))
+            {
+                head = await reader.HeadAsync(MostHeadBytes, time.Token).ConfigureAwait(false);
+            }
             if (head == null) { return false; }
             if (!ParseHead(call, head, out var length, out var chunked)) { call.Refuse(400, "bad-request"); return true; }
-            if (length > MostBodyBytes) { call.BodyTooLarge = true; return true; }
-            if (!chunked)
+            if (!Enter(call))
             {
-                call.Body = await reader.BytesAsync((int)length).ConfigureAwait(false);
-                reader.AtEnd = call.Body != null;
-                return reader.AtEnd;
+                call.Refuse(503, "busy");
+                // Reading the rest would keep the connection that this sender should not have.
+                reader.AtEnd = true;
+                return true;
             }
-            var body = new MemoryStream();
+            if (length > MostBodyBytes) { call.BodyTooLarge = true; return true; }
+            if (length == 0 && !chunked) { reader.AtEnd = true; return true; }
+            // The length of chunks is not known, so they get room for the largest body.
+            if (!Hold(call, chunked ? MostBodyBytes : (int)length)) { call.Refuse(503, "busy"); return true; }
+            using (var time = new CancellationTokenSource(TimeSpan.FromSeconds(BodySeconds)))
+            {
+                if (chunked) { return await ReadChunksAsync(call, reader, time.Token).ConfigureAwait(false); }
+                var body = new byte[length];
+                if (!await reader.BytesAsync(body, 0, body.Length, time.Token).ConfigureAwait(false)) { return false; }
+                call.Body = body;
+                reader.AtEnd = true;
+                return true;
+            }
+        }
+
+        static async Task<bool> ReadChunksAsync(Call call, Reader reader, CancellationToken stop)
+        {
+            var body = new byte[MostBodyBytes];
+            var length = 0;
+            var end = new byte[2];
             while (true)
             {
-                var line = await reader.LineAsync(MostHeadBytes).ConfigureAwait(false);
+                var line = await reader.LineAsync(MostHeadBytes, stop).ConfigureAwait(false);
                 if (line == null) { return false; }
                 var size = ChunkSize(line);
                 if (size < 0) { call.Refuse(400, "bad-request"); return true; }
                 if (size == 0) { break; }
-                if (body.Length + size > MostBodyBytes) { call.BodyTooLarge = true; return true; }
-                var chunk = await reader.BytesAsync((int)size).ConfigureAwait(false);
-                var end = chunk == null ? null : await reader.BytesAsync(2).ConfigureAwait(false);
-                if (end == null) { return false; }
+                if (length + size > MostBodyBytes) { call.BodyTooLarge = true; return true; }
+                if (!await reader.BytesAsync(body, length, (int)size, stop).ConfigureAwait(false)
+                    || !await reader.BytesAsync(end, 0, 2, stop).ConfigureAwait(false)) { return false; }
                 if (end[0] != '\r' || end[1] != '\n') { call.Refuse(400, "bad-request"); return true; }
-                body.Write(chunk, 0, chunk.Length);
+                length += (int)size;
             }
             // The lines after the last chunk say nothing that a route needs.
             for (var left = MostHeadBytes; ;)
             {
-                var line = await reader.LineAsync(left).ConfigureAwait(false);
+                var line = await reader.LineAsync(left, stop).ConfigureAwait(false);
                 if (line == null) { return false; }
                 if (line.Length == 0) { break; }
                 left -= line.Length + 2;
                 if (left < 2) { call.Refuse(400, "bad-request"); return true; }
             }
-            call.Body = body.ToArray();
+            Array.Resize(ref body, length);
+            call.Body = body;
             reader.AtEnd = true;
             return true;
         }
@@ -239,33 +358,64 @@ namespace Strongbox.Sync
             return text.Length > 0;
         }
 
-        async Task RouteAsync(Call call)
+        /// <summary>Lets a route answer, or returns false when the client left before its turn came.</summary>
+        async Task<bool> RouteAsync(Call call, Reader reader)
         {
-            if (call.Method == "-") { call.Refuse(404, "not-found"); return; }
+            if (call.Method == "-") { call.Refuse(404, "not-found"); return true; }
             // Pode decodes a path and resolves its dots. No route has such a character, so a path with
             // one keeps its place, and an ID with one is still refused after the sign-in.
             var path = new StringBuilder(call.Path);
             for (var i = 0; i < path.Length; i++) { if (!char.IsAsciiLetterOrDigit(path[i]) && path[i] != '/' && path[i] != '-') { path[i] = '~'; } }
 
-            var context = new CallContext(call, _podeSocket, _pode);
-            await context.Initialise().ConfigureAwait(false);
-            await context.Request.Strategy.Parse(Encoding.ASCII.GetBytes(call.Method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"), _stop.Token).ConfigureAwait(false);
-            _pode.AddContext(context);
-            await call.Done.Task.WaitAsync(_stop.Token).ConfigureAwait(false);
+            if (!await TurnAsync(reader).ConfigureAwait(false)) { return false; }
+            try
+            {
+                var context = new CallContext(call, _podeSocket, _pode);
+                await context.Initialise().ConfigureAwait(false);
+                await context.Request.Strategy.Parse(Encoding.ASCII.GetBytes(call.Method + " " + path + " HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"), _stop.Token).ConfigureAwait(false);
+                _pode.AddContext(context);
+                // The route may store from here on, so nobody looks after the client any more.
+                await call.Done.Task.WaitAsync(_stop.Token).ConfigureAwait(false);
+                return true;
+            }
+            finally { _turns.Release(); }
         }
 
-        static async Task SendAsync(Socket client, Call call)
+        /// <summary>Waits for a free thread of Pode, first come first served. True when it is taken, false when the client left.</summary>
+        async Task<bool> TurnAsync(Reader reader)
+        {
+            using (var stop = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token))
+            {
+                var turn = _turns.WaitAsync(stop.Token);
+                while (!turn.IsCompleted && await Task.WhenAny(turn, Task.Delay(1000)).ConfigureAwait(false) != turn)
+                {
+                    if (reader.HasLeft()) { stop.Cancel(); break; }
+                }
+                // Throws when it was cancelled, unless the turn had come by then.
+                await turn.ConfigureAwait(false);
+            }
+            var here = false;
+            try { here = !reader.HasLeft(); }
+            finally { if (!here) { _turns.Release(); } }
+            return here;
+        }
+
+        async Task SendAsync(Socket client, Call call)
         {
             var head = Encoding.ASCII.GetBytes("HTTP/1.1 " + call.Status + " " + ((HttpStatusCode)call.Status) + "\r\n"
                 + "Content-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: " + call.Answer.Length + "\r\n\r\n");
             var all = new byte[head.Length + call.Answer.Length];
             head.CopyTo(all, 0);
             call.Answer.CopyTo(all, head.Length);
-            for (var sent = 0; sent < all.Length;)
+            using (var time = new CancellationTokenSource(TimeSpan.FromSeconds(BodySeconds)))
             {
-                using (var patience = new CancellationTokenSource(Patience))
+                for (var sent = 0; sent < all.Length;)
                 {
-                    sent += await client.SendAsync(all.AsMemory(sent, Math.Min(65536, all.Length - sent)), SocketFlags.None, patience.Token).ConfigureAwait(false);
+                    using (var patience = CancellationTokenSource.CreateLinkedTokenSource(time.Token))
+                    {
+                        patience.CancelAfter(TimeSpan.FromSeconds(PatienceSeconds));
+                        sent += await client.SendAsync(all.AsMemory(sent, Math.Min(65536, all.Length - sent)), SocketFlags.None, patience.Token).ConfigureAwait(false);
+                    }
                 }
             }
             client.Shutdown(SocketShutdown.Send);
@@ -274,12 +424,17 @@ namespace Strongbox.Sync
         sealed class Reader
         {
             readonly Socket _client;
+            readonly TimeSpan _patience;
             readonly byte[] _buffer = new byte[16384];
             int _at, _end;
-            /// <summary>The whole request was read.</summary>
+            /// <summary>Nothing of the request is left to read before the connection ends.</summary>
             public bool AtEnd;
 
-            public Reader(Socket client) { _client = client; }
+            public Reader(Socket client, double patienceSeconds)
+            {
+                _client = client;
+                _patience = TimeSpan.FromSeconds(patienceSeconds);
+            }
 
             async Task<bool> FillAsync(CancellationToken stop)
             {
@@ -287,19 +442,19 @@ namespace Strongbox.Sync
                 _end = 0;
                 using (var patience = CancellationTokenSource.CreateLinkedTokenSource(stop))
                 {
-                    patience.CancelAfter(Patience);
+                    patience.CancelAfter(_patience);
                     _end = await _client.ReceiveAsync(_buffer.AsMemory(), SocketFlags.None, patience.Token).ConfigureAwait(false);
                 }
                 return _end > 0;
             }
 
             /// <summary>The next line without its end, or null when the client left. A longer one than the limit ends there.</summary>
-            public async Task<string> LineAsync(int most)
+            public async Task<string> LineAsync(int most, CancellationToken stop)
             {
                 var line = new StringBuilder();
                 while (line.Length < most)
                 {
-                    if (_at == _end && !await FillAsync(default).ConfigureAwait(false)) { return null; }
+                    if (_at == _end && !await FillAsync(stop).ConfigureAwait(false)) { return null; }
                     var c = (char)_buffer[_at++];
                     if (c == '\n' && line.Length > 0 && line[line.Length - 1] == '\r') { line.Length--; return line.ToString(); }
                     line.Append(c);
@@ -308,12 +463,12 @@ namespace Strongbox.Sync
             }
 
             /// <summary>The first line and the headers. What is no head, or a longer one, comes back as far as it was read.</summary>
-            public async Task<string> HeadAsync(int most)
+            public async Task<string> HeadAsync(int most, CancellationToken stop)
             {
                 var head = new StringBuilder();
                 while (true)
                 {
-                    var line = await LineAsync(most - head.Length).ConfigureAwait(false);
+                    var line = await LineAsync(most - head.Length, stop).ConfigureAwait(false);
                     if (line == null) { return null; }
                     if (line.Length == 0 && head.Length > 0) { return head.ToString(); }
                     if (head.Length > 0) { head.Append("\r\n"); }
@@ -322,23 +477,39 @@ namespace Strongbox.Sync
                 }
             }
 
-            public async Task<byte[]> BytesAsync(int count)
+            /// <summary>Reads this many bytes into the array, or returns false when the client left.</summary>
+            public async Task<bool> BytesAsync(byte[] into, int at, int count, CancellationToken stop)
             {
-                var bytes = new MemoryStream();
-                while (bytes.Length < count)
+                while (count > 0)
                 {
-                    if (_at == _end && !await FillAsync(default).ConfigureAwait(false)) { return null; }
-                    var some = Math.Min(_end - _at, count - (int)bytes.Length);
-                    bytes.Write(_buffer, _at, some);
+                    if (_at == _end && !await FillAsync(stop).ConfigureAwait(false)) { return false; }
+                    var some = Math.Min(_end - _at, count);
+                    Buffer.BlockCopy(_buffer, _at, into, at, some);
                     _at += some;
+                    at += some;
+                    count -= some;
                 }
-                return bytes.ToArray();
+                return true;
+            }
+
+            /// <summary>
+            /// For a request that was read: whether its client closed the connection, or its own side of it.
+            /// What else the client sent is dropped, because it would hide that.
+            /// </summary>
+            public bool HasLeft()
+            {
+                try
+                {
+                    for (var n = 0; n < 4 && _client.Poll(0, SelectMode.SelectRead); n++) { if (_client.Receive(_buffer) == 0) { return true; } }
+                    return false;
+                }
+                catch (SocketException) { return true; }
             }
 
             /// <summary>Reads on and keeps nothing. A connection closed over unread bytes can take the answer with it.</summary>
             public async Task DrainAsync()
             {
-                using (var stop = new CancellationTokenSource(Patience))
+                using (var stop = new CancellationTokenSource(_patience))
                 {
                     while (await FillAsync(stop.Token).ConfigureAwait(false)) { }
                 }
@@ -580,12 +751,17 @@ namespace Strongbox.Sync
             JsonElement found = default;
             if (from.ValueKind != JsonValueKind.Object) { return found; }
             var times = 0;
-            foreach (var property in from.EnumerateObject())
+            try
             {
-                if (!property.NameEquals(name)) { continue; }
-                found = property.Value;
-                times++;
+                foreach (var property in from.EnumerateObject())
+                {
+                    if (!string.Equals(property.Name, name, StringComparison.Ordinal)) { continue; }
+                    found = property.Value;
+                    times++;
+                }
             }
+            // Half of a surrogate pair is no name.
+            catch (InvalidOperationException) { Refuse(400); }
             if (times > 1) { Refuse(400); }
             return found;
         }

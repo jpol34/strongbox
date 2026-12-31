@@ -54,10 +54,10 @@ An error answer is `{ "error": "<word>" }` and holds no other detail, but for th
 | 413 | `too-large` | The body or an envelope is above its limit |
 | 429 | `too-many-failures` | As 401, after too many failures from this address |
 | 500 | `server-error` | The request failed. Nothing of it was stored |
-| 503 | `busy` | The database stayed busy for 5 seconds. Nothing was stored |
+| 503 | `busy` | The database stayed busy for 5 seconds, or the server holds as many requests as it can, see "Limits". Nothing was stored |
 | 507 | `no-room` | The device has used up its room. Nothing was stored |
 
-Checks run in the order 409 of `POST /v2/first`, 401 or 429, 403 `stopped`, 413, 400, 403 `forbidden`, 404, 409, 507. Two routes differ. `PUT /v2/list` needs no token and has its own order, which stands there. `POST /v2/first` answers a wrong signature with 400, because its sign-in is the admin token and the server knows no owner key yet.
+Checks run in the order 409 of `POST /v2/first`, 401 or 429, 403 `stopped`, 413, 400, 403 `forbidden`, 404, 409, 507. Before all of them come 400 for what is no HTTP request, and 503 when the server holds as many requests as it can. Two routes differ. `PUT /v2/list` needs no token and has its own order, which stands there. `POST /v2/first` answers a wrong signature with 400, because its sign-in is the admin token and the server knows no owner key yet.
 
 A client tries 5xx, but not 507, again twice with growing pauses. No answer at all leaves open whether the request was stored, see "Lost answers".
 
@@ -487,7 +487,7 @@ Tells that the server runs, and nothing else. No request body.
 
 Answer 200: `{ "ok": true }`
 
-Statuses: 200, 500.
+Statuses: 200, 500, 503.
 
 ### `POST /v2/first`
 
@@ -884,5 +884,7 @@ Bounds:
 
 - A vault has at most ten members. Each time the owner key is typed, a list and its vault key are added for good. After the number of lists under "Making a list" none can be made that adds a device or changes nothing. Removals still fit, also one that brings in some 30 lists which the server had lost. From 900,000 bytes on, computed in the same way, a device that makes a list says how many bytes are left. The way out is a new vault.
 - When the disk of the server is full, everything that stores gives 500, a list too. Members can fill 100 MB for each ID there ever was, so the server needs a disk with more.
-- Whoever can reach the server can slow it down with requests, valid or not. The machine of the server reaches it without the proxy, so a list can be made there.
+- The server serves 800 connections at once, 100 of them for one address, and holds 64 MB of bodies, 12 MB of them for one address. The address is that of failed sign-ins. Beyond the 800, a connection waits, and when some hundred wait, one more gets none. Beyond the others, the answer is 503, and the body is not kept.
+- A head has 30 seconds to arrive, a body 120 seconds, and an answer 120 seconds to be read, with at most 30 seconds between two parts. After that the server closes the connection. It drops a request whose client closed the connection, or its own side of it, before a route began to work on it.
+- Whoever can reach the server can slow it down with requests, valid or not. With many addresses, someone can use up its connections and its room for bodies, and devices wait as long as that goes on. The machine of the server reaches it without the proxy, so a list can be made there.
 - `CF-Connecting-IP` is believed as it comes, because only the proxy and programs on the same machine can reach the server. Such a program can get around the count of failed sign-ins.

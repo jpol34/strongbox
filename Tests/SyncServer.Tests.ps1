@@ -302,6 +302,8 @@ Describe 'What is no request' {
         @{ Name = 'a chunk that does not end'; Text = "GET /v2/health HTTP/1.1`r`nTransfer-Encoding: chunked`r`n`r`n1`r`nabcd`r`n0`r`n`r`n" }
         @{ Name = 'a head of 40,000 bytes'; Text = "GET /v2/health HTTP/1.1`r`nA: $('b' * 40000)`r`n`r`n" }
         @{ Name = 'a line of 40,000 bytes'; Text = "GET /$('b' * 40000)" }
+        @{ Name = '42,000 bytes of lines after the last chunk'; Text = "GET /v2/health HTTP/1.1`r`nTransfer-Encoding: chunked`r`n`r`n0`r`n$("A: b`r`n" * 7000)`r`n" }
+        @{ Name = 'a line of 40,000 bytes after the last chunk'; Text = "GET /v2/health HTTP/1.1`r`nTransfer-Encoding: chunked`r`n`r`n0`r`nA: $('b' * 40000)`r`n`r`n" }
     ) { Send-Text $Text | Should -BeLike 'HTTP/1.1 400 *{"error":"bad-request"}' }
     It 'does not act on headers that mean something to Pode' {
         $headers = @{
@@ -374,6 +376,190 @@ Describe 'What is no request' {
     }
 }
 
+Describe 'The bounds of the gate' {
+    BeforeAll {
+        function Open-Client([string] $Text, $To = $server) {
+            $client = [System.Net.Sockets.TcpClient]::new('127.0.0.1', $To.Port)
+            $clients.Add($client)
+            $client.NoDelay = $true
+            $client.ReceiveTimeout = 30000
+            $bytes = [System.Text.Encoding]::Latin1.GetBytes($Text)
+            $client.GetStream().Write($bytes, 0, $bytes.Length)
+            $client
+        }
+        function New-Head([string] $From = '192.0.2.1', [string] $Length = 'Content-Length: 1048576', [int] $Item = 1, [string] $Token = (New-Token 1)) {
+            "PUT $(Get-ItemPath $Item) HTTP/1.1`r`nHost: x`r`nCF-Connecting-IP: $From`r`nAuthorization: Bearer $Token`r`n$Length`r`n`r`n"
+        }
+        function Open-Body([string] $From = '192.0.2.1') { Open-Client ((New-Head $From) + 'x' * 1048575) }
+        # 400 when there is room for a body of 1 MB, and 503 when there is none.
+        function Get-Room([string] $From = '192.0.2.1') { (Send PUT (Get-ItemPath 1) -Body ('x' * 1048576) -Headers @{ 'CF-Connecting-IP' = $From }).Status }
+        function Wait-Until([scriptblock] $Test) {
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            while (-not (& $Test)) {
+                if ($watch.Elapsed.TotalSeconds -gt 15) { throw "It did not happen: $Test" }
+                Start-Sleep -Milliseconds 100
+            }
+        }
+        function Test-Closed($Client) { $Client.Client.Poll(0, 'SelectRead') -and -not $Client.Available }
+        if (-not $noLibrary) {
+            $timed = Wait-Server (Start-Server @{ GateBounds = @{ PatienceSeconds = 2; HeadSeconds = 7; BodySeconds = 7; MostHeldBytesOfOne = 2097152 } })
+            $narrow = Wait-Server (Start-Server @{ GateBounds = @{ MostConnections = 10; MostConnectionsOfOne = 6; MostHeldBytes = 3145728; MostHeldBytesOfOne = 2097152 } })
+        }
+    }
+    BeforeEach {
+        Assert-Library
+        $clients = [System.Collections.Generic.List[object]]::new()
+        if (-not $noLibrary) { foreach ($one in $timed, $narrow) { Reset-Server $one } }
+    }
+    AfterEach { foreach ($client in $clients) { $client.Dispose() } }
+    AfterAll { foreach ($one in $timed, $narrow) { if ($one) { Stop-Server $one } } }
+
+    It 'closes a connection that is silent <Where>' -ForEach @(
+        @{ Where = 'from the start'; Text = { '' } }
+        @{ Where = 'in its head'; Text = { 'GET /v2/health HTTP/1.1' } }
+        @{ Where = 'in its body'; Text = { (New-Head) + 'x' } }
+    ) {
+        $server = $timed
+        $client = Open-Client (& $Text)
+        $watch = [System.Diagnostics.Stopwatch]::StartNew()
+        [System.IO.StreamReader]::new($client.GetStream()).ReadToEnd() | Should -BeExactly ''
+        $watch.Elapsed.TotalSeconds | Should -BeGreaterThan 1
+        # Before the time for the whole is over.
+        $watch.Elapsed.TotalSeconds | Should -BeLessThan 6
+    }
+    It 'closes a connection that sends <What> byte by byte without end, and gives its room back' -ForEach @(
+        @{ What = 'a head'; Start = { "GET /v2/health HTTP/1.1`r`nA: " }; Then = 'x' }
+        @{ What = 'a body'; Start = { New-Head '127.0.0.1' }; Then = 'x' }
+        @{ What = 'chunks'; Start = { New-Head '127.0.0.1' 'Transfer-Encoding: chunked' }; Then = "1`r`nx`r`n" }
+        @{ What = 'the size of a chunk'; Start = { New-Head '127.0.0.1' 'Transfer-Encoding: chunked' }; Then = '0' }
+        @{ What = 'lines after the last chunk'; Start = { (New-Head '127.0.0.1' 'Transfer-Encoding: chunked') + "0`r`n" }; Then = "A: b`r`n" }
+    ) {
+        $server = $timed
+        foreach ($n in 1, 2) { $last = Open-Client (& $Start) }
+        $watch = [System.Diagnostics.Stopwatch]::StartNew()
+        for ($n = 0; -not (Test-Closed $last) -and $watch.Elapsed.TotalSeconds -lt 20; $n++) {
+            foreach ($client in $clients) { try { $client.GetStream().WriteByte([byte]$Then[$n % $Then.Length]) } catch [System.IO.IOException] { } }
+            Start-Sleep -Milliseconds 300
+        }
+        $watch.Elapsed.TotalSeconds | Should -BeGreaterThan 5
+        $watch.Elapsed.TotalSeconds | Should -BeLessThan 15
+        Wait-Until { (Get-Room '127.0.0.1') -eq 400 }
+    }
+    It 'ends an answer that is read too slowly' {
+        $server = $timed
+        foreach ($n in 1..14) { (Send PUT (Get-ItemPath $n) -Body (New-Put $n 1 @{ envelope = New-Sent $n 1 72000 })).Status | Should -Be 200 }
+        $client = [System.Net.Sockets.TcpClient]::new()
+        $clients.Add($client)
+        $client.ReceiveBufferSize = 1000
+        $client.Connect('127.0.0.1', $server.Port)
+        $bytes = [System.Text.Encoding]::ASCII.GetBytes("GET /v2/items HTTP/1.1`r`nAuthorization: Bearer $(New-Token 1)`r`n`r`n")
+        $client.GetStream().Write($bytes, 0, $bytes.Length)
+        $buffer = [byte[]]::new(20000)
+        $all = 0
+        try { while ($count = $client.GetStream().Read($buffer, 0, $buffer.Length)) { $all += $count; Start-Sleep -Milliseconds 250 } } catch [System.IO.IOException] { }
+        $all | Should -BeGreaterThan 100000
+        $all | Should -BeLessThan 1000000
+    }
+    It 'gives 503 for a body beyond the bound on all, stores nothing, and still answers what has no body' {
+        $server = $narrow
+        foreach ($n in 1..3) { Open-Body "192.0.2.$n" | Out-Null }
+        Wait-Until { (Get-Room '192.0.2.4') -eq 503 }
+        Assert-Answer (Send PUT (Get-ItemPath 1) -Body (New-Put 1 1) -Headers @{ 'CF-Connecting-IP' = '192.0.2.4' }) 503 'busy'
+        Send-Text "$(New-Head '192.0.2.4' 'Transfer-Encoding: chunked')0`r`n`r`n" | Should -BeLike 'HTTP/1.1 503 *{"error":"busy"}'
+        Assert-Answer (Send PUT (Get-ItemPath 1) -Body ('x' * 1048577) -Headers @{ 'CF-Connecting-IP' = '192.0.2.4' }) 413 'too-large'
+        (Send GET '/v2/items').Status | Should -Be 200
+        Get-Stored history | Should -Be 0
+        foreach ($client in $clients) { $client.Dispose() }
+        Wait-Until { (Send PUT (Get-ItemPath 1) -Body (New-Put 1 1)).Status -eq 200 }
+    }
+    It 'gives 503 for a body beyond the share of its address, and takes one of another' {
+        $server = $narrow
+        foreach ($n in 1..2) { Open-Body '2001:db8::1' | Out-Null }
+        Wait-Until { (Get-Room '2001:0db8:0::1') -eq 503 }
+        Get-Room '192.0.2.2' | Should -Be 400
+        $clients[0].Dispose()
+        Wait-Until { (Get-Room '2001:db8::1') -eq 400 }
+    }
+    It 'gives the room of a body back after <Name>' -ForEach @(
+        @{ Name = 'a client that left in the middle'; Way = { (Open-Body).Dispose() } }
+        @{ Name = 'a client that left after it'; Way = { (Open-Client ((New-Head) + 'x' * 1048576)).Dispose() } }
+        @{ Name = '400'; Way = { Get-Room | Should -Be 400 } }
+        @{ Name = '401'; Way = { Send-Text ((New-Head -Token 'wrong') + 'x' * 1048576) | Should -BeLike 'HTTP/1.1 401 *' } }
+        @{ Name = '404'; Way = { Send-Text ((New-Head).Replace('/v2/', '/v3/') + 'x' * 1048576) | Should -BeLike 'HTTP/1.1 404 *' } }
+        @{ Name = '404 for a method'; Way = { Send-Text ((New-Head).Replace('PUT', 'PATCH') + 'x' * 1048576) | Should -BeLike 'HTTP/1.1 404 *' } }
+        @{ Name = '413 for chunks'; Way = { Send-Text ((New-Head -Length 'Transfer-Encoding: chunked') + "100001`r`n") | Should -BeLike 'HTTP/1.1 413 *' } }
+        @{ Name = 'a chunk that is none'; Way = { Send-Text ((New-Head -Length 'Transfer-Encoding: chunked') + "x`r`n") | Should -BeLike 'HTTP/1.1 400 *' } }
+        @{ Name = 'chunks'; Way = { Send-Text ((New-Head -Length 'Transfer-Encoding: chunked') + "1`r`nx`r`n0`r`n`r`n") | Should -BeLike 'HTTP/1.1 400 *' } }
+        @{ Name = '500'; Way = {
+                Remove-Item -LiteralPath $server.ClockFile
+                try { Send-Text ((New-Head) + 'x' * 1048576) | Should -BeLike 'HTTP/1.1 500 *' } finally { Set-Clock $server '2030-01-05T09:30:01Z' }
+            }
+        }
+    ) {
+        $server = $narrow
+        foreach ($n in 1..4) {
+            & $Way
+            Wait-Until { (Get-Room) -eq 400 }
+        }
+        # All of it, not only enough for one more.
+        Open-Body | Out-Null
+        Wait-Until { (Get-Room) -eq 400 }
+        Open-Body | Out-Null
+        Wait-Until { (Get-Room) -eq 503 }
+    }
+    It 'gives 503 to an address that has its share of the connections, and serves another' {
+        $server = $narrow
+        foreach ($n in 1..6) { Open-Client ((New-Head -Length 'Content-Length: 2') + 'x') | Out-Null }
+        $from = @{ 'CF-Connecting-IP' = '192.0.2.1' }
+        Wait-Until { (Send GET '/v2/items' -Headers $from).Status -eq 503 }
+        Assert-Answer (Send GET '/v2/items' -Headers $from) 503 'busy'
+        (Send GET '/v2/items' -Headers @{ 'CF-Connecting-IP' = '192.0.2.2' }).Status | Should -Be 200
+        $clients[0].Dispose()
+        Wait-Until { (Send GET '/v2/items' -Headers $from).Status -eq 200 }
+    }
+    It 'lets a connection above the bound wait, and answers it when another ends' {
+        $server = $narrow
+        foreach ($n in 1..10) { Open-Client '' | Out-Null }
+        $sending = Start-Send GET '/v2/health'
+        Start-Sleep -Seconds 2
+        $sending.IsCompleted | Should -BeFalse
+        $clients[0].Dispose()
+        (Wait-Answer $sending).Status | Should -Be 200
+    }
+    It 'drops a waiting request whose client is gone, gives its room back at once, and answers those that stay' {
+        $server = $narrow
+        $body = ConvertTo-Json (New-Put 3 1) -Depth 5 -Compress
+        $sending = Use-Database 'BEGIN IMMEDIATE' {
+            # Both threads wait for the lock.
+            Start-Send PUT (Get-ItemPath 1) -Body (New-Put 1 1)
+            Start-Send PUT (Get-ItemPath 2) -Body (New-Put 2 1)
+            Start-Sleep -Milliseconds 700
+            foreach ($more in '', 'x') { (Open-Client ((New-Head '192.0.2.9' -Item 3) + $body.PadRight(1048576) + $more)).Dispose() }
+            Start-Sleep -Milliseconds 1800
+            Start-Send PUT (Get-ItemPath 4) -Body (ConvertTo-Json (New-Put 4 1) -Depth 5 -Compress).PadRight(1048576) -Headers @{ 'CF-Connecting-IP' = '192.0.2.9' }
+            Start-Sleep -Milliseconds 300
+            # This one leaves right before its turn.
+            (Open-Client ((New-Head '192.0.2.8' -Item 5 -Length "Content-Length: $($body.Length)") + $body.Replace((New-Id 3 64), (New-Id 5 64)))).Dispose()
+            Start-Sleep -Milliseconds 200
+        } 'COMMIT'
+        foreach ($one in $sending) { (Wait-Answer $one).Status | Should -Be 200 }
+        (Send GET '/v2/items').Json.items.itemId | Should -BeExactly @((New-Id 1 64), (New-Id 2 64), (New-Id 4 64))
+        # A request that was dropped has no answer to log.
+        @(Get-Content -LiteralPath $server.Log | Select-Object -Last 4) -like '* PUT *' | Should -HaveCount 3
+    }
+    It 'stores what a route began to store, also when the client leaves meanwhile' {
+        $server = $narrow
+        Use-Database 'BEGIN IMMEDIATE' {
+            $body = ConvertTo-Json (New-Put 1 1) -Depth 5 -Compress
+            $client = Open-Client ((New-Head -Length "Content-Length: $($body.Length)") + $body)
+            Start-Sleep -Milliseconds 1000
+            $client.Dispose()
+            Start-Sleep -Milliseconds 1500
+        } 'COMMIT'
+        Wait-Until { (Get-Stored history) -eq 1 }
+    }
+}
+
 Describe 'Failed sign-ins' {
     BeforeEach {
         Assert-Library
@@ -407,6 +593,10 @@ Describe 'Failed sign-ins' {
     It 'counts what is no address for the address of the connection' {
         (Send GET '/v2/items' -Token 'wrong' -Headers @{ 'CF-Connecting-IP' = 'made-up-value' }).Status | Should -Be 401
         (Invoke-SqliteQuery -DataSource $server.Db -Query 'SELECT address, count FROM failures' | ConvertTo-Json -Compress) | Should -BeExactly '{"address":"127.0.0.1","count":"1"}'
+    }
+    It 'counts two addresses in one request for the address of the connection' {
+        Send-Text "GET /v2/items HTTP/1.1`r`nCF-Connecting-IP: 192.0.2.1`r`nCF-Connecting-IP: 192.0.2.2`r`n`r`n" | Should -BeLike 'HTTP/1.1 401 *'
+        (Invoke-SqliteQuery -DataSource $server.Db -Query 'SELECT address FROM failures').address | Should -BeExactly '127.0.0.1'
     }
     It 'refuses the token of a removed device at its next request, and still takes that of a member at that address' {
         (Send GET '/v2/items' -Device 3).Status | Should -Be 200
@@ -457,6 +647,13 @@ Describe 'Every item route' {
         $line = Get-Content -LiteralPath $server.Log | Where-Object { $_ -like '* error *' } | Select-Object -Last 1
         $line | Should -BeLike "*no such table: $table*"
         if ($body) { $line | Should -Not -BeLike "*$(($body.envelope ?? $body.envelopes[0]).ciphertext)*" }
+    }
+    It 'logs the kind of an error that is not of the database, and none of its words' {
+        Set-Clock $server 'made-up-value'
+        try { Assert-Answer (Send GET '/v2/health') 500 'server-error' } finally { Set-Clock $server '2030-01-05T09:30:01Z' }
+        $line = Get-Content -LiteralPath $server.Log | Where-Object { $_ -like '* error *' } | Select-Object -Last 1
+        $line | Should -BeLike '* error FormatException at *'
+        $line | Should -Not -BeLike '*made-up-value*'
     }
     It 'gives 500 for the health route when the server cannot work' {
         Remove-Item -LiteralPath $server.ClockFile
@@ -564,6 +761,9 @@ Describe 'PUT /v2/items/:itemId' {
         @{ Name = 'an envelope that is text'; Body = { @{ expectedRevision = 0; envelope = 'x' } } }
         @{ Name = 'an envelope that stands there twice'; Body = { $one = ConvertTo-Json (New-Sent 1 1) -Compress; "{""expectedRevision"":0,""envelope"":$one,""envelope"":$one}" } }
         @{ Name = 'a revision that stands there twice'; Body = { (ConvertTo-Json (New-Put 1 1) -Depth 5 -Compress).Replace('"revision":1', '"revision":1,"revision":1') } }
+        @{ Name = 'half a surrogate pair in a name'; Body = { (ConvertTo-Json (New-Put 1 1 @{ unknown = 1 }) -Depth 5).Replace('"unknown"', '"\ud800"') } }
+        @{ Name = 'half a surrogate pair in a longer name'; Body = { (ConvertTo-Json (New-Put 1 1 @{ unknown = 1 }) -Depth 5).Replace('"unknown"', "`"\ud800$('a' * 30)`"") } }
+        @{ Name = 'half a surrogate pair in a name of an envelope'; Body = { (ConvertTo-Json (New-Put 1 1) -Depth 5).Replace('"revision"', "`"\ud800$('a' * 30)`":1,`"revision`"") } }
         @{ Name = 'an alsoKeep that is no list'; Body = { New-Put 1 1 @{ alsoKeep = New-Sent 1 0 } } }
         @{ Name = 'an alsoKeep with null in it'; Body = { New-Put 1 1 @{ alsoKeep = @($null) } } }
         @{ Name = 'an alsoKeep with a revision'; Body = { New-Put 1 1 @{ alsoKeep = @(New-Sent 1 1) } } }
@@ -687,7 +887,7 @@ Describe 'Pages' {
     }
     It 'gives 400 for <Path>' -ForEach $(
         $id = '0' * 63 + '1'
-        foreach ($after in '?after=', '?after=x', "?after=$('A' * 64)", "?after=$id%0A", "?after=$id%00", "?after=$id&after=$id", "?after=$id&After=$id", '?after=1.0') { @{ Path = "/v2/items$after" } }
+        foreach ($after in '?after=', '?after=x', '?after=%ud800', "?after=$('A' * 64)", "?after=$id%0A", "?after=$id%00", "?after=$id&after=$id", "?after=$id&After=$id", '?after=1.0') { @{ Path = "/v2/items$after" } }
         foreach ($after in '?after=', '?after=0', '?after=-1', '?after=1%0A', '?after=9223372036854775808', "?after=$id", '?after=1&after=1') { @{ Path = "/v2/items/$id/history$after" } }
     ) { Assert-Answer (Send GET $Path) 400 'bad-request' }
     It 'ignores what else stands in a query' {
@@ -769,6 +969,12 @@ Describe 'The log' {
         if (-not ('Strongbox.Test.Log' -as [type])) { Add-Type -TypeDefinition "using System; using System.IO; using System.Text; namespace Strongbox.Test { $class }" }
     }
     AfterAll { if ($other) { Stop-Server $other } }
+    It 'stays under the limit that the server was given' {
+        Assert-Library
+        foreach ($n in 1..100) { (Send GET '/v2/health' -To $other).Status | Should -Be 200 }
+        (Get-Item -LiteralPath $other.Log).Length | Should -BeLessOrEqual 3000
+        (Get-Item -LiteralPath $other.Log).Length | Should -BeGreaterThan 2000
+    }
     It 'holds no token, value or path of a request, and no file or output does' {
         Assert-Library
         $server = $other
