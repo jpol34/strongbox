@@ -52,7 +52,7 @@ function Get-StrongboxSyncStep {
 
         An envelope has Revision, EnvelopeHash, Kind (item, kept, conflict), RecordId (null for none), Settles, Opens,
         Counts, Maker, UpdatedAt, Content and, for a conflict, Choices in place of Content. One that does not open needs
-        Revision, EnvelopeHash and Opens only.
+        Revision, EnvelopeHash and Opens only, and in the history its EnvelopeHash is null where none can be computed.
 
         The answer has Step and Reason, and besides:
 
@@ -244,8 +244,10 @@ function Resolve-StrongboxSyncStep([object] $Item) {
         $revision = [long]$envelope.Revision
         $hash = $envelope.EnvelopeHash
         if ($revision -gt 0) {
-            if ($hash -isnot [string]) { Stop-Unfit 'History has an envelope without an EnvelopeHash.' }
-            $there = $itemRevisions[$hash]
+            # One whose fields no envelope can have has no hash. It does not open and is passed over.
+            $there = $revision
+            if ($hash -is [string]) { $there = $itemRevisions[$hash] }
+            elseif ($envelope.Opens) { Stop-Unfit 'History has an envelope that opens and has no EnvelopeHash.' }
             if ($null -eq $there) { $itemRevisions[$hash] = $revision }
             elseif ($there -ne $revision) { Stop-Unfit 'History has one envelope with two revisions.' }
         }
@@ -748,7 +750,7 @@ function Get-StrongboxPlanState {
         Tells whether a plan can be carried out: 'carry' when each part is as it was, as it becomes, or a vault entry
         written in part, and else 'drop'.
     .DESCRIPTION
-        Plan has vaultId and parts. In parts, vault, manifest, conflict and state each have before and after, and records
+        Plan has vaultId, null on a device that has not joined, and parts. In parts, vault, manifest, conflict and state each have before and after, and records
         is a list of recordId, before and after, with every record that was open. Held has vaultId and the same parts as the
         device holds them now, records as its open records. vault is null or has value and notes (owner, rotationDays),
         manifest is null or an entry, and a record has recordId, basedOn, basedOnHash and after. Contents are given opened,
@@ -772,11 +774,8 @@ function Get-StrongboxPlanState {
     foreach ($part in 'vault', 'manifest', 'conflict', 'state') { Assert-StrongboxSyncPart $parts.$part "Plan.parts.$part" before, after }
     foreach ($side in 'before', 'after') { Assert-Vault $parts.vault.$side "Plan.parts.vault.$side" }
     Assert-List $parts.records Plan.parts.records recordId, before, after
-    foreach ($side in @{ Plan = $Plan; Held = $Held }.GetEnumerator()) {
-        if ($null -eq (Get-StrongboxSyncField $side.Value $side.Key vaultId text)) {
-            throw (New-StrongboxError -Id StrongboxSyncInputUnfit -Message "$($side.Key).vaultId is null.")
-        }
-    }
+    $null = Get-StrongboxSyncField $Plan Plan vaultId text
+    $null = Get-StrongboxSyncField $Held Held vaultId text
 
     if (-not [string]::Equals($Plan.vaultId, $Held.vaultId, [StringComparison]::Ordinal)) { return 'drop' }
 

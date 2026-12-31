@@ -701,6 +701,16 @@ Describe 'In force' {
         }
     }
 
+    It 'is what the device holds, and not the pick, when a rewound item asks again' {
+        $lost = New-Envelope 5 $z
+        $pick = New-Record r1 $y $z $lost -Pick
+        $story = Get-Story (New-Item -History @($e1) -Server $e1 -State (New-State $lost @($e1, $lost)) -Held $w -Records $pick)
+        $story.Item.Conflict.inForce | Should -Be $w.Base
+        $story.Item.Held.Base | Should -Be $w.Base
+        Get-KeptBase $story.Item | Should -Contain $y.Base
+        $story.Item.State.revision | Should -Be 1
+    }
+
     It 'stays what it was when a rewound item finds what the device holds among the kept values' {
         $lost = New-Envelope 5 $w
         $conflict = New-Conflict $x @((New-Kept new $z), (New-Kept old $w)) new 5L
@@ -806,6 +816,10 @@ Describe 'Kept values that close, and those that stay' {
         $state = New-State $lost @($e1, $lost)
         $open = New-Item -History $history -Server $pick -State $state -Held $w -Conflict (New-Conflict $w @(New-Kept k $z) 'server' 5L)
         Get-KeptBase (Get-Story $open).Item | Should -Be $w.Base
+        # A pick that the device had seen before the server went back closes nothing now.
+        $seen = New-Envelope 1 $y r9 $z.Base
+        $old = New-Item -History @($seen, (New-KeptEnvelope $z)) -Server $seen -State (New-State $lost @($seen, $lost)) -Held $w -Conflict (New-Conflict $w @(New-Kept k $z) 'server' 5L)
+        Get-KeptBase (Get-Story $old).Item | Should -Contain $z.Base
         # Nothing of what was seen is there: 0.
         $open.History = $history[1, 2]
         $open.State = New-State $lost
@@ -842,6 +856,19 @@ Describe 'Kept values that close, and those that stay' {
         $story = Get-Story (New-Item -History @($e1) -Server $e1 -State (New-State $end @($e1, $end)))
         Get-KeptBase $story.Item | Should -Be $gone.Base
         $story.Item.Held | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'An envelope without a hash' {
+    It 'is passed over when it does not open, and else the item waits' {
+        $odd = New-Envelope 2 $y -Hash ''
+        $odd.EnvelopeHash = $null
+        $odd.Opens = $false
+        $e3 = New-Envelope 3 $z
+        $item = New-Item -History @($e1, $odd, $e3) -Server $e3 -State (New-State $e1) -Held $x
+        (Get-Story $item).Item.Held.Base | Should -Be $z.Base
+        $odd.Opens = $true
+        (Get-StrongboxSyncStep -Item $item).Step | Should -Be 'wait'
     }
 }
 
@@ -1153,10 +1180,16 @@ Describe 'Get-StrongboxPlanState' {
         { Get-StrongboxPlanState -Plan $plan -Held $is } | Should -Throw -ErrorId 'StrongboxSyncInputUnfit*' -ExpectedMessage "*$Name*"
     }
 
-    It 'throws for a vaultId, records or a list of records that are null' {
+    It 'takes no vault ID on both sides for the same one, as on a device that has not joined' {
         $plan.vaultId = $is.vaultId = $null
-        { Get-StrongboxPlanState -Plan $plan -Held $is } | Should -Throw -ErrorId 'StrongboxSyncInputUnfit*'
-        $plan.vaultId = $is.vaultId = 'vault-1'
+        Get-StrongboxPlanState -Plan $plan -Held $is | Should -Be 'carry'
+        $plan.vaultId = 'vault-1'
+        Get-StrongboxPlanState -Plan $plan -Held $is | Should -Be 'drop'
+        $plan.vaultId, $is.vaultId = $null, 'vault-1'
+        Get-StrongboxPlanState -Plan $plan -Held $is | Should -Be 'drop'
+    }
+
+    It 'throws for records or a list of records that are null' {
         foreach ($none in $null, @($null)) {
             $is.records = $none
             { Get-StrongboxPlanState -Plan $plan -Held $is } | Should -Throw -ErrorId 'StrongboxSyncInputUnfit*' -ExpectedMessage '*Held.records*'
