@@ -464,6 +464,14 @@ Describe 'The connection to the sync server' {
             $stub.Requests.Count | Should -Be 2
         }
 
+        It 'give one answer whatever the block before a page writes' {
+            $stub = Start-Stub (New-Answer -Body '{"items":[{"n":1}],"next":"b"}'), (New-Answer -Body '{"items":[{"n":2}],"next":null}')
+            $answer = @(Read-StrongboxSyncPages -Path '/v2/items' -Field items -ServerUrl $stub.Url -Token $token -Before { 'noise' })
+            $answer.Count | Should -Be 1
+            $answer[0].Status | Should -Be 200
+            $answer[0].Entries.n | Should -Be 1, 2
+        }
+
         It 'give the status and no entry when a later page has another one' {
             $answer = Read-Pages (Start-Stub (New-Answer -Body '{"items":[{}],"next":"b"}'), (New-Refusal 401 'unauthorized'))
             $answer.Status | Should -Be 401

@@ -311,6 +311,7 @@ Describe 'The form of a payload' {
             @{ Case = 'the second half in the value'; Edit = { $p.value = "$([char]0xDE00)a" } }
             @{ Case = 'half a pair in a note'; Edit = { $p.notes.oldName = "$([char]0xD83D)a" } }
             @{ Case = 'half a pair in usedBy'; Edit = { $p.notes.usedBy = @("$([char]0xD83D)") } }
+            @{ Case = 'the halves of a pair in two entries of usedBy'; Edit = { $p.notes.usedBy = @("a$([char]0xD83D)", "$([char]0xDE00)b") } }
             @{ Case = 'half a pair in a time'; Edit = { $p.lastRotated = "$([char]0xD83D)" } }
             @{ Case = 'a time of 41 characters'; Edit = { $p.lastRotated = 'x' * 41 } }
             @{ Case = 'a changedAt of 41 characters'; Edit = { $p.changedAt = 'x' * 41 } }
@@ -765,9 +766,16 @@ Describe 'The size of an envelope' {
         $keptText = ConvertTo-Json (New-Payload -Kind kept) -Depth 5 -Compress
         $conflictText = ConvertTo-Json (New-Conflict) -Depth 9 -Compress
         $head = $conflictText.Substring(0, $conflictText.IndexOf('"choices":')) + '"choices":'
-        # Seconds for the slowest machine that runs this. One call of PowerShell for each entry takes minutes.
-        $bound = 30
-        function Measure-Seconds { param([scriptblock] $Do) (Measure-Command $Do).TotalSeconds }
+        # A call of PowerShell for each entry shows in the memory it takes, which is the same on a slow or a
+        # busy machine. The seconds are for the slowest machine, and for slow code that takes no memory.
+        function Assert-Quick {
+            param([scriptblock] $Do, [int] $Megabytes)
+            $before = [GC]::GetAllocatedBytesForCurrentThread()
+            $seconds = (Measure-Command $Do).TotalSeconds
+            $taken = ([GC]::GetAllocatedBytesForCurrentThread() - $before) / 1MB
+            $taken | Should -BeLessThan $Megabytes -Because 'nothing may make a call for each entry'
+            $seconds | Should -BeLessThan 30
+        }
     }
 
     It 'is <Limit> bytes of ciphertext at most for <Kind>' -ForEach @(
@@ -806,7 +814,7 @@ Describe 'The size of an envelope' {
         }
     ) {
         $envelope = Protect-Raw ($head + (& $Tail)) -Kind conflict -Revision 0
-        Measure-Seconds { Assert-Fails { Unprotect-Item $envelope -Kind conflict } } | Should -BeLessThan $bound
+        Assert-Quick { Assert-Fails { Unprotect-Item $envelope -Kind conflict } } -Megabytes 100
     }
 
     It 'holds nobody up with the most entries that open, <Case>' -ForEach @(
@@ -818,10 +826,10 @@ Describe 'The size of an envelope' {
         }
         $script:sealed = $null
         $script:opened = $null
-        Measure-Seconds { $script:sealed = Protect-Item $payload -Revision 0 } | Should -BeLessThan $bound
-        Measure-Seconds { $script:opened = Unprotect-Item $sealed -Kind conflict } | Should -BeLessThan $bound
+        Assert-Quick { $script:sealed = Protect-Item $payload -Revision 0 } -Megabytes 500
+        Assert-Quick { $script:opened = Unprotect-Item $sealed -Kind conflict } -Megabytes 500
         $opened.Payload.choices[24].payload.notes.usedBy.Count | Should -Be 4900
-        Measure-Seconds { foreach ($choice in $opened.Payload.choices) { Get-Base $choice.payload } } | Should -BeLessThan $bound
+        Assert-Quick { foreach ($choice in $opened.Payload.choices) { Get-Base $choice.payload } } -Megabytes 500
     }
 }
 

@@ -221,6 +221,13 @@ Describe 'A signature' {
         }
     }
 
+    It 'answers false for the number <Number> in place of its text' -ForEach @(@{ At = 3; Number = 1L }, @{ At = 4; Number = 2L }) {
+        $other = @($fields)
+        "$Number" | Should -BeExactly $other[$At]
+        $other[$At] = $Number
+        Test-StrongboxSignature -Kind envelope -Field $other -PublicKey $pair.PublicKey -Signature $signature | Should -BeFalse
+    }
+
     It 'answers false for the key <Case>' -ForEach @(
         @{ Case = 'null'; Edit = { $null } }
         @{ Case = 'that is no base64'; Edit = { 'key' } }
