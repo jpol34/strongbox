@@ -476,6 +476,9 @@ Describe 'The bounds of the gate' {
         $server = $narrow
         foreach ($n in 1..2) { Open-Body '2001:db8::1' | Out-Null }
         Wait-Until { (Get-Room '2001:0db8:0::1') -eq 503 }
+        # Of one host, whatever stands in the last 64 bits.
+        Get-Room '2001:db8::ffff:1' | Should -Be 503
+        Get-Room '2001:db8:0:1::1' | Should -Be 400
         Get-Room '192.0.2.2' | Should -Be 400
         $clients[0].Dispose()
         Wait-Until { (Get-Room '2001:db8::1') -eq 400 }
@@ -589,6 +592,13 @@ Describe 'Failed sign-ins' {
             (Send GET '/v2/items' -Token 'wrong' -Headers @{ 'CF-Connecting-IP' = '2001:0DB8:0:0:0:0:0:1' }).Status | Should -Be 401
         }
         (Send GET '/v2/items' -Token 'wrong' -Headers @{ 'CF-Connecting-IP' = '2001:db8::1' }).Status | Should -Be 429
+    }
+    It 'counts an IPv6 address by its first 64 bits, and an IPv4 address in IPv6 form as itself' {
+        foreach ($address in '2001:db8::1', '2001:db8::2:3:4:5', '2001:db8:0:1::1', '::ffff:192.0.2.1', '192.0.2.1', '::ffff:192.0.2.2') {
+            (Send GET '/v2/items' -Token 'wrong' -Headers @{ 'CF-Connecting-IP' = $address }).Status | Should -Be 401
+        }
+        $rows = Invoke-SqliteQuery -DataSource $server.Db -Query 'SELECT address, count FROM failures'
+        @($rows | ForEach-Object { "$($_.address) $($_.count)" } | Sort-Object) | Should -Be @('192.0.2.1 2', '192.0.2.2 1', '2001:db8:0:1:: 1', '2001:db8:: 2' | Sort-Object)
     }
     It 'counts what is no address for the address of the connection' {
         (Send GET '/v2/items' -Token 'wrong' -Headers @{ 'CF-Connecting-IP' = 'made-up-value' }).Status | Should -Be 401

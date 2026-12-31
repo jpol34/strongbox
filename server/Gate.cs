@@ -177,6 +177,16 @@ namespace Strongbox.Sync
             }
         }
 
+        /// <summary>One address can be written in several ways, and one host with IPv6 usually has all that begin with its 64 bits.</summary>
+        static string SenderOf(IPAddress address)
+        {
+            if (address.IsIPv4MappedToIPv6) { address = address.MapToIPv4(); }
+            if (address.AddressFamily != AddressFamily.InterNetworkV6) { return address.ToString(); }
+            var bytes = address.GetAddressBytes();
+            Array.Clear(bytes, 8, 8);
+            return new IPAddress(bytes).ToString();
+        }
+
         /// <summary>Counts the connection for its address, or returns false when that has its share.</summary>
         bool Enter(Call call)
         {
@@ -332,8 +342,7 @@ namespace Strongbox.Sync
                     case "transfer-encoding": transfer = transfer == null ? value : transfer + ", " + value; break;
                 }
             }
-            // One address can be written in several ways and has one count.
-            if (IPAddress.TryParse(forwarded, out var address)) { call.Address = address.ToString(); }
+            if (IPAddress.TryParse(forwarded, out var address)) { call.Address = SenderOf(address); }
             if (transfer != null)
             {
                 chunked = string.Equals(transfer, "chunked", StringComparison.OrdinalIgnoreCase);
