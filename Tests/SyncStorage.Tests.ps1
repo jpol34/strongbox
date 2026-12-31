@@ -100,7 +100,9 @@ AfterAll {
 
 Describe 'The module' {
     It 'exports every function that its files define' {
-        $files = Get-ChildItem -Path (Join-Path $repoRoot 'server' 'Private') -Filter '*.ps1' -Recurse
+        $files = @(Get-ChildItem -Path (Join-Path $repoRoot 'server' 'Private') -Filter '*.ps1' -Recurse)
+        # The files that server and devices share, by name: one more is a decision of its own.
+        $files += foreach ($name in 'SyncTrust.ps1', 'SyncList.ps1') { Get-Item -LiteralPath (Join-Path $repoRoot 'Strongbox' 'Private' $name) }
         $defined = foreach ($file in $files) {
             $ast = [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$null)
             $ast.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] } | ForEach-Object Name
@@ -700,6 +702,34 @@ Describe 'Invites and joins' {
             }
         }
         Get-Dump $db | Should -BeExactly $before
+    }
+    It 'let no second join in between the look at the joins and the write' {
+        $db = New-Store
+        Add-StrongboxSyncInvite -DbPath $db -InviteId (New-Id 7) -DeviceId (New-Id 1) -Now $clock | Out-Null
+        # In a process of its own, because it replaces a function of the module.
+        $ended = Wait-Child (Start-Child {
+            param($Db)
+            & (Get-Module StrongboxSync) {
+                param($Db, $Other, $Now)
+                $script:other = @{ DbPath = $Db; Join = $Other; Now = $Now }
+                $script:query = ${function:Invoke-SqliteQuery}
+                $script:second = $null
+                function script:Invoke-SqliteQuery {
+                    param([string] $DataSource, [object] $SQLiteConnection, [string] $Query, [hashtable] $SqlParameters)
+                    & $script:query @PSBoundParameters
+                    if ($script:second -or $Query -notlike 'SELECT * FROM joins*') { return }
+                    $script:second = 'begun'
+                    $given = $script:other
+                    $script:second = try { Save-StrongboxSyncJoin @given } catch { $_.FullyQualifiedErrorId }
+                }
+            } $Db (New-Join 7 9) $clock
+            Save-StrongboxSyncJoin -DbPath $Db -Join (New-Join 7 8) -Now $clock
+            & (Get-Module StrongboxSync) { $script:second }
+        } @($db))
+        $ended.Error | Should -BeNullOrEmpty
+        # The second one waits for the lock until its 5 seconds are over.
+        -split $ended.Out | Should -BeExactly 'waiting', 'StrongboxSyncBusy'
+        (Get-Row $db 'SELECT token_hash FROM joins').token_hash | Should -BeExactly (New-Join 7 8).tokenHash
     }
     It 'end after ten minutes, with their join' {
         $db = New-Store

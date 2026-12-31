@@ -6,7 +6,7 @@ An **item** is one secret with its notes. A **device** is one machine that joine
 
 ## Conventions
 
-- Every route lies under `/v2`. Bodies are JSON in UTF-8, with `Content-Type: application/json`. A reader ignores fields it does not know. A field that a route calls optional may be null or missing, which mean the same.
+- Every route lies under `/v2`. Bodies are JSON in UTF-8, with `Content-Type: application/json`. A body or a list in which a name or a text holds half of a surrogate pair counts as no JSON. A reader ignores fields it does not know. A field that a route reads and that stands twice in one object gives 400. A field that a route calls optional may be null or missing, which mean the same.
 - `<...>` stands for a value. In text that goes into an HMAC, a signature, a hash or associated data, numbers are decimal without leading zeros.
 - The examples hold made-up values. A text that ends in `...` is shortened. One envelope of each kind and one list stand in full.
 - Bytes are standard base64 with padding, unless this file says hex. Hex is lowercase.
@@ -227,7 +227,7 @@ The removed device keeps what it has read, so the secrets it could read are to b
 
 ### Stopping a device
 
-Without the sheet, any member can ask the server to stop another one with `POST /v2/devices/:id/stop`. The server then refuses its token until a list counts there that lacks the stopped device or the one that asked for the stop. No other list ends a stop. A stop is no removal: the device stays a member, and its keys stay good. Every device shows the stops that `GET /v2/list` names, with the words that the removal is still to be done.
+Without the sheet, any member can ask the server to stop another one with `POST /v2/devices/:id/stop`. The server then refuses its token until a list counts there that lacks the stopped device or the one that asked for the stop. No other list ends a stop. A request that the server was already answering when the stop came can still be stored. A stop is no removal: the device stays a member, and its keys stay good. Every device shows the stops that `GET /v2/list` names, with the words that the removal is still to be done.
 
 A device that was stopped by mistake or was found again is removed and invited anew, which one list can do.
 
@@ -536,7 +536,7 @@ The server checks in this order, after 413 and the 400 for a body that is not JS
 
 1. It holds no list: 404.
 2. The signature is wrong: 401 or 429.
-3. The list is not right in another way: 400, or 409 `too-many-devices` for more than ten members.
+3. The list is not right in another way: 400, or 409 `too-many-devices` for more than ten members. Before that, a `madeFrom` that is given and is no hash gives 400, also with the list that counts already.
 4. It is the list that counts already: 200, and nothing changes.
 5. `madeFrom` is given and is not the `listHash` of the list that counts: 409 `conflict`.
 6. The list is not greater than the one that counts: 409 `conflict`.
@@ -853,6 +853,7 @@ What a dishonest server can do:
 - It can show two devices different states of an item. When one device changes the item on top of the older state and the server later shows both changes as one history, the higher revision is taken without a conflict. The server can then drop the other value from the history.
 - It sees the list, item IDs, sizes, times, revision numbers, which key an envelope is sealed with, which device wrote what, and health reports.
 - The proxy sees device tokens and could use them until the devices are removed. A token cannot open an envelope.
+- A list that the owner signed and the server refused with 409 `conflict` can be brought without `madeFrom` by anyone who has it, until a greater one counts. It can bring back a device that the list that counts had removed.
 - What it wrote into its own database stays there. A stored revision near the highest number there is leaves no number after it. The way out is a backup from before.
 
 What a stolen device can do:

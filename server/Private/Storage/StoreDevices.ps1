@@ -121,16 +121,24 @@ function Add-StrongboxSyncStop {
     .DESCRIPTION
         Returns null, and stops nothing, when one of the two is no member. The one that asks can have
         been removed after its token was checked, and no later list would name that stop.
+    .PARAMETER CheckSender
+        Returns no-member or stopped, and stops nothing, when the one that asks is that by now. Without this,
+        two devices that stop each other at the same moment would both succeed.
     #>
     param(
         [Parameter(Mandatory)][string] $DbPath,
         [Parameter(Mandatory)][string] $DeviceId,
         [Parameter(Mandatory)][string] $StoppedBy,
-        [Parameter(Mandatory)][datetime] $Now
+        [Parameter(Mandatory)][datetime] $Now,
+        [switch] $CheckSender
     )
     $stop = @{ device_id = $DeviceId; stopped_by = $StoppedBy; stopped_at = ConvertTo-StrongboxSyncTime $Now }
     Invoke-StrongboxSyncTransaction -DbPath $DbPath -Do {
         param($Connection)
+        if ($CheckSender) {
+            if (-not (Test-StrongboxSyncMember -Connection $Connection -DeviceId $StoppedBy)) { return 'no-member' }
+            if (Invoke-SqliteQuery -SQLiteConnection $Connection -Query 'SELECT device_id FROM stops WHERE device_id = @device_id' -SqlParameters @{ device_id = $StoppedBy }) { return 'stopped' }
+        }
         Invoke-SqliteQuery -SQLiteConnection $Connection -SqlParameters $stop -Query @'
 INSERT INTO stops (device_id, stopped_by, stopped_at) SELECT @device_id, @stopped_by, @stopped_at
 WHERE EXISTS (SELECT 1 FROM members WHERE device_id = @device_id) AND EXISTS (SELECT 1 FROM members WHERE device_id = @stopped_by)

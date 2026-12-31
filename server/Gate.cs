@@ -10,6 +10,7 @@
 // before its sign-in has a bound: connections, bytes of bodies, and the time for each step.
 
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -664,12 +665,19 @@ namespace Strongbox.Sync
         {
             try
             {
-                // The parser leaves a text that is no UTF-8 for later.
+                // The parser leaves a text that is no UTF-8, or that holds half of a surrogate pair, for later. It would
+                // throw then for each one, and a body has room for 90,000 of them.
                 new UTF8Encoding(false, true).GetCharCount(bytes);
+                var reader = new Utf8JsonReader(bytes);
+                while (reader.Read())
+                {
+                    if ((reader.TokenType == JsonTokenType.PropertyName || reader.TokenType == JsonTokenType.String)
+                        && reader.ValueSpan.IndexOf((byte)'\\') >= 0) { reader.GetString(); }
+                }
                 _root = JsonDocument.Parse(bytes).RootElement;
                 if (_root.ValueKind != JsonValueKind.Object) { Refuse(400); }
             }
-            catch (Exception e) when (e is JsonException || e is ArgumentException) { Refuse(400); }
+            catch (Exception e) when (e is JsonException || e is ArgumentException || e is InvalidOperationException) { Refuse(400); }
         }
 
         public void Refuse(int status)
@@ -678,6 +686,26 @@ namespace Strongbox.Sync
         }
 
         public long Number(string name, long least) { return Number(_root, name, least); }
+
+        /// <summary>
+        /// The texts of these fields, or null for a body that is no object. A field that is missing or null is null,
+        /// and one that is no text or stands there twice is false.
+        /// </summary>
+        public Hashtable Texts(params string[] names)
+        {
+            if (_root.ValueKind != JsonValueKind.Object) { return null; }
+            var texts = new Hashtable();
+            foreach (var name in names) { texts[name] = null; }
+            var seen = new HashSet<string>();
+            foreach (var property in _root.EnumerateObject())
+            {
+                var name = property.Name;
+                if (!texts.ContainsKey(name)) { continue; }
+                if (!seen.Add(name)) { texts[name] = false; }
+                else if (property.Value.ValueKind != JsonValueKind.Null) { texts[name] = (object)TextOf(property.Value) ?? false; }
+            }
+            return texts;
+        }
 
         /// <summary>The envelope of an item: kept is false for a revision, which starts at 1, and true for one with revision 0.</summary>
         public Envelope Envelope(string name, bool kept, int mostBytes, string itemId, string deviceId)
@@ -755,15 +783,14 @@ namespace Strongbox.Sync
 
         string Text(JsonElement from, string name)
         {
-            var field = Field(from, name);
-            if (field.ValueKind == JsonValueKind.String)
-            {
-                // Half of a surrogate pair is no text.
-                try { return field.GetString(); }
-                catch (InvalidOperationException) { }
-            }
-            Refuse(400);
-            return null;
+            var text = TextOf(Field(from, name));
+            if (text == null) { Refuse(400); }
+            return text;
+        }
+
+        static string TextOf(JsonElement field)
+        {
+            return field.ValueKind == JsonValueKind.String ? field.GetString() : null;
         }
 
         // A field that stands there twice has no value that everyone would read alike.
@@ -772,17 +799,12 @@ namespace Strongbox.Sync
             JsonElement found = default;
             if (from.ValueKind != JsonValueKind.Object) { return found; }
             var times = 0;
-            try
+            foreach (var property in from.EnumerateObject())
             {
-                foreach (var property in from.EnumerateObject())
-                {
-                    if (!string.Equals(property.Name, name, StringComparison.Ordinal)) { continue; }
-                    found = property.Value;
-                    times++;
-                }
+                if (!string.Equals(property.Name, name, StringComparison.Ordinal)) { continue; }
+                found = property.Value;
+                times++;
             }
-            // Half of a surrogate pair is no name.
-            catch (InvalidOperationException) { Refuse(400); }
             if (times > 1) { Refuse(400); }
             return found;
         }

@@ -20,6 +20,9 @@ function Register-StrongboxSyncPath {
         and returns what New-StrongboxSyncAnswer makes.
     .PARAMETER NoToken
         The route needs no token and ignores one that is sent. DeviceId is null then.
+    .PARAMETER SignIn
+        For a route whose sign-in is not the token of a device: the name of the function that checks it. It gets
+        the same object as Answer, and returns the answer that ends the request, or nothing.
     .PARAMETER AlsoStopped
         The route answers a stopped member too.
     .PARAMETER MostBytes
@@ -30,10 +33,11 @@ function Register-StrongboxSyncPath {
         [Parameter(Mandatory)][string] $Path,
         [Parameter(Mandatory)][string] $Answer,
         [switch] $NoToken,
+        [string] $SignIn,
         [switch] $AlsoStopped,
         [int] $MostBytes = 1048576
     )
-    $route = @{ Path = $Path; Answer = $Answer; NoToken = [bool]$NoToken; AlsoStopped = [bool]$AlsoStopped; MostBytes = $MostBytes }
+    $route = @{ Path = $Path; Answer = $Answer; NoToken = [bool]$NoToken; SignIn = $SignIn; AlsoStopped = [bool]$AlsoStopped; MostBytes = $MostBytes }
     Add-PodeRoute -Method $Method -Path $Path -ArgumentList $route -ScriptBlock { param($Route) Invoke-StrongboxSyncRoute -Route $Route }
 }
 
@@ -79,19 +83,22 @@ function Get-StrongboxSyncRouteAnswer {
     # Pode finds a path in any case.
     if ($WebEvent.Path -cnotmatch "^$($WebEvent.Route.Path)\z") { return New-StrongboxSyncAnswer 404 'not-found' }
 
-    $deviceId = $null
-    if (-not $Route.NoToken) {
+    $request = [pscustomobject]@{
+        DbPath = $Settings.DbPath; Now = $now; DeviceId = $null; Path = $WebEvent.Parameters; Call = $Call; Settings = $Settings
+    }
+    if ($Route.SignIn) {
+        $refusal = & $Route.SignIn $request
+        if ($refusal) { return $refusal }
+    } elseif (-not $Route.NoToken) {
         $member = Find-StrongboxSyncMember -DbPath $Settings.DbPath -Authorization $Call.Authorization
         if (-not $member) { return Get-StrongboxSyncFailureAnswer -DbPath $Settings.DbPath -Call $Call -Now $now }
-        $deviceId = $Call.Device = $member.device_id
+        $request.DeviceId = $Call.Device = $member.device_id
         if ($member.stopped -ceq '1' -and -not $Route.AlsoStopped) { return New-StrongboxSyncAnswer 403 'stopped' }
     }
     if ($Call.BodyTooLarge -or $Call.Body.Length -gt $Route.MostBytes) { return New-StrongboxSyncAnswer 413 'too-large' }
 
-    $answer = & $Route.Answer ([pscustomobject]@{
-            DbPath = $Settings.DbPath; Now = $now; DeviceId = $deviceId; Path = $WebEvent.Parameters; Call = $Call; Settings = $Settings
-        })
-    # A list took the device away after its token was checked.
+    $answer = & $Route.Answer $request
+    # A list took the device away after its token was checked, or a list came without the owner's signature.
     if ($answer.Status -eq 401) { return Get-StrongboxSyncFailureAnswer -DbPath $Settings.DbPath -Call $Call -Now $now }
     $answer
 }
