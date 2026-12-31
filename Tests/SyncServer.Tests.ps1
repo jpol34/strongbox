@@ -34,33 +34,6 @@ BeforeAll {
 
     . (Join-Path $PSScriptRoot 'fixtures' 'SyncHttp.ps1')
 
-    function New-Token([int] $Device) { [Convert]::ToBase64String([byte[]](@($Device) * 32)) }
-    function New-TokenHash([int] $Device) {
-        [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes((New-Token $Device)))).ToLowerInvariant()
-    }
-    function New-ServerList([long] $Version, [int[]] $Device) {
-        $list = New-List $Version $Device
-        $list.Members = @(foreach ($one in $Device) { [pscustomobject]@{ deviceId = New-Id $one; tokenHash = New-TokenHash $one } })
-        $list
-    }
-    function Reset-Server($Server, [int[]] $Member = @(1, 2, 3)) {
-        # An empty database whose list has these devices.
-        Clear-Server $Server
-        if ($Member) {
-            $list = New-ServerList 1 $Member
-            Save-StrongboxSyncFirstList -DbPath $Server.Db @list | Out-Null
-        }
-    }
-
-    function New-Sent([int] $Item, [long] $Revision, [int] $Bytes = 30, [hashtable] $More = @{}) {
-        # An envelope in the form of the document, with a ciphertext of this many bytes.
-        $envelope = [ordered]@{
-            itemId = New-Id $Item 64; revision = $Revision; keyEpoch = 1; keyHash = 'aa' * 32; nonce = 'QEFCQ0RFRkdISUpL'; tag = 'FSRyNKGRN7tX71lCYDXmCA=='
-            ciphertext = [Convert]::ToBase64String([System.Security.Cryptography.RandomNumberGenerator]::GetBytes($Bytes)); signature = [Convert]::ToBase64String([byte[]]::new(64))
-        }
-        foreach ($name in $More.Keys) { $envelope[$name] = $More[$name] }
-        $envelope
-    }
     function New-Put([int] $Item, [long] $Revision, [hashtable] $More = @{}) {
         $put = @{ expectedRevision = $Revision - 1; envelope = New-Sent $Item $Revision }
         foreach ($name in $More.Keys) { $put[$name] = $More[$name] }
@@ -73,9 +46,6 @@ BeforeAll {
         $expected.deviceId = New-Id $Device
         $expected.updatedAt = $asWritten.Count ? '2030-01-05T09:30:01Z' : ([datetime]'2030-01-05T09:30:01Z').ToUniversalTime()
         ConvertTo-Json $Envelope -Compress | Should -BeExactly (ConvertTo-Json $expected -Compress)
-    }
-    function Stop-Device([int] $Device, [int] $By) {
-        Add-StrongboxSyncStop -DbPath $server.Db -DeviceId (New-Id $Device) -StoppedBy (New-Id $By) -Now $clock | Out-Null
     }
 
     if (-not $noLibrary) { $server = Wait-Server (Start-Server) }

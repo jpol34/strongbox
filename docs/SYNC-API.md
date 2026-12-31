@@ -624,7 +624,7 @@ Replaces the calling device's own health report.
 }
 ```
 
-`level` is `ok`, `note` or `bad`. The server can read this report, so no text in it holds a value, or the name or project of a secret. `recoveryFingerprint` is null on a device without a recovery key.
+`level` is `ok`, `note` or `bad`. The server can read this report, so no text in it holds a value, or the name or project of a secret. `recoveryFingerprint` is null on a device without a recovery key. The server stores these fields and no other. A field that is missing or of another type, and two checks of one name, in whatever case, give 400, because every device reads the report.
 
 Answer 200: `{ "ok": true }`. Answer 403: the ID in the path is not the caller's.
 

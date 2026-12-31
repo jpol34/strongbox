@@ -12,6 +12,8 @@
     How many new items one device can store.
 .PARAMETER LogBytes
     The most that the log grows to. Its newest part is kept.
+.PARAMETER HealthFile
+    The health file of this machine, which GET /v2/status shows.
 .PARAMETER ClockFile
     For tests: a file that holds the time, such as 2030-01-05T09:30:00Z.
 .PARAMETER GateBounds
@@ -23,6 +25,7 @@ param(
     [ValidateRange(0, [long]::MaxValue)][long] $RoomBytes = 100000000,
     [ValidateRange(0, [long]::MaxValue)][long] $RoomItems = 1000,
     [ValidateRange(1000, [long]::MaxValue)][long] $LogBytes = 20000000,
+    [string] $HealthFile = "$HOME/.local/state/strongbox-lapis/health.json",
     [string] $ClockFile,
     [hashtable] $GateBounds = @{}
 )
@@ -49,6 +52,7 @@ $settings = @{
     RoomBytes      = $RoomBytes
     RoomItems      = $RoomItems
     ClockFile      = $ClockFile ? $PSCmdlet.GetUnresolvedProviderPathFromPSPath($ClockFile) : $null
+    HealthFile     = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($HealthFile)
     AdminTokenHash = Get-StrongboxSyncTokenHashHex $adminToken
     Log            = [Strongbox.Sync.Log]::new((Join-Path $DataFolder 'sync-server.log'), $LogBytes)
 }

@@ -175,26 +175,6 @@ BeforeAll {
             'POST /v2/join' { New-JoinBody (New-RandomHex 16) }
         }
     }
-    function Send-AtOnce([scriptblock] $Start, [int] $Least = 2, [string] $End = 'COMMIT') {
-        # Real requests that all wait for the lock of the database, two of them with their checks behind them. The
-        # server has two threads, so the others come after these. End are the statements that let the lock go.
-        # Returns the answers in the order of the requests.
-        $turns = @(Get-Content -LiteralPath $turnFile).Count
-        $sending = Use-Database 'BEGIN IMMEDIATE' {
-            $sending = @(& $Start)
-            $watch = [System.Diagnostics.Stopwatch]::StartNew()
-            while (@(Get-Content -LiteralPath $turnFile | Select-Object -Skip $turns | Where-Object { $_ -match ' begins ' }).Count -lt $Least) {
-                if ($watch.Elapsed.TotalSeconds -gt 30) { throw 'The requests did not begin.' }
-                Start-Sleep -Milliseconds 20
-            }
-            # Less than the 5 seconds after which a waiting request gets 503.
-            Start-Sleep -Milliseconds 1200
-            @($sending | Where-Object IsCompleted) | Should -HaveCount 0
-            $sending
-        } $End
-        foreach ($one in $sending) { Wait-Answer $one }
-    }
-    function Get-Statuses($Answers) { ($Answers.Status | Sort-Object) -join ' ' }
 
     # The time of the clock as an answer gives it.
     $startTime = $asWritten.Count ? '2030-01-05T09:30:01Z' : ([datetime]'2030-01-05T09:30:01Z').ToUniversalTime()

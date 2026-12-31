@@ -13,6 +13,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
@@ -651,6 +652,31 @@ namespace Strongbox.Sync
         public string signature { get; set; }
     }
 
+    /// <summary>What a device says about itself, with the fields of docs/SYNC-API.md alone.</summary>
+    public sealed class Report
+    {
+        public string deviceId { get; set; }
+        public string name { get; set; }
+        public string at { get; set; }
+        public string recoveryFingerprint { get; set; }
+        public Check[] checks { get; set; }
+    }
+
+    /// <summary>What write-health says about the machine of the server.</summary>
+    public sealed class MachineHealth
+    {
+        public string at { get; set; }
+        public Check[] checks { get; set; }
+    }
+
+    public sealed class Check
+    {
+        public string name { get; set; }
+        public string level { get; set; }
+        public string since { get; set; }
+        public string text { get; set; }
+    }
+
     /// <summary>
     /// The JSON of a request. Each method reads one field and notes what is wrong with it, and Refused is
     /// the answer that comes first in the order of docs/SYNC-API.md, or 0.
@@ -726,6 +752,43 @@ namespace Strongbox.Sync
             return envelopes.ToArray();
         }
 
+        public Report Report()
+        {
+            var fingerprint = Field(_root, "recoveryFingerprint");
+            return new Report
+            {
+                deviceId = Hex(_root, "deviceId", 32),
+                name = Words(_root, "name"),
+                at = Time(_root, "at"),
+                recoveryFingerprint = IsMissing(fingerprint) ? null : Hex(_root, "recoveryFingerprint", 16),
+                checks = Checks(false)
+            };
+        }
+
+        public MachineHealth MachineHealth()
+        {
+            // write-health puts a ? for a character it does not know, so two of its checks can have one name.
+            return new MachineHealth { at = Time(_root, "at"), checks = Checks(true) };
+        }
+
+        Check[] Checks(bool alsoAlike)
+        {
+            var list = Field(_root, "checks");
+            if (list.ValueKind != JsonValueKind.Array) { Refuse(400); return Array.Empty<Check>(); }
+            var checks = new List<Check>();
+            // Readers in PowerShell find a name in any case.
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var one in list.EnumerateArray())
+            {
+                var check = new Check { name = Words(one, "name"), level = Text(one, "level"), since = Time(one, "since"), text = Text(one, "text") };
+                if (check.level != "ok" && check.level != "note" && check.level != "bad") { Refuse(400); }
+                if (check.text != null && check.text.Contains('\0')) { Refuse(400); }
+                if (check.name != null && !names.Add(check.name) && !alsoAlike) { Refuse(400); }
+                checks.Add(check);
+            }
+            return checks.ToArray();
+        }
+
         Envelope Envelope(JsonElement from, bool kept, int mostBytes, string itemId, string deviceId)
         {
             if (from.ValueKind != JsonValueKind.Object) { Refuse(400); return null; }
@@ -767,6 +830,21 @@ namespace Strongbox.Sync
             if (IsHex(text, digits)) { return text; }
             Refuse(400);
             return null;
+        }
+
+        // A text that is not empty.
+        string Words(JsonElement from, string name)
+        {
+            var text = Text(from, name);
+            if (text != null && (text.Length == 0 || text.Contains('\0'))) { Refuse(400); }
+            return text;
+        }
+
+        string Time(JsonElement from, string name)
+        {
+            var text = Text(from, name);
+            if (text != null && !DateTime.TryParseExact(text, "yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture, DateTimeStyles.None, out _)) { Refuse(400); }
+            return text;
         }
 
         string Base64(JsonElement from, string name, int least, int most)
