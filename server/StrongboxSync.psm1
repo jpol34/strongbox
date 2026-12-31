@@ -8,5 +8,10 @@ foreach ($file in $private) {
     . $file.FullName
 }
 
+# Server and devices check a list with the same code. These two files use nothing else of the module Strongbox.
+foreach ($name in 'SyncTrust.ps1', 'SyncList.ps1') {
+    . (Join-Path $PSScriptRoot '..' 'Strongbox' 'Private' $name)
+}
+
 # A file can define several functions, and routes call them from other runspaces.
 Export-ModuleMember -Function *
