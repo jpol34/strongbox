@@ -6,7 +6,7 @@ An **item** is one secret with its notes. A **device** is one machine that joine
 
 ## Conventions
 
-- Every route lies under `/v2`. Bodies are JSON in UTF-8, with `Content-Type: application/json`. A reader ignores fields it does not know. A field that a route reads and that stands twice in one object gives 400. A field that a route calls optional may be null or missing, which mean the same.
+- Every route lies under `/v2`. Bodies are JSON in UTF-8, with `Content-Type: application/json`. A body in which a name or a text holds half of a surrogate pair counts as no JSON. A reader ignores fields it does not know. A field that a route reads and that stands twice in one object gives 400. A field that a route calls optional may be null or missing, which mean the same.
 - `<...>` stands for a value. In text that goes into an HMAC, a signature, a hash or associated data, numbers are decimal without leading zeros.
 - The examples hold made-up values. A text that ends in `...` is shortened. One envelope of each kind and one list stand in full.
 - Bytes are standard base64 with padding, unless this file says hex. Hex is lowercase.

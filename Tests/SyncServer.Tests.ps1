@@ -789,6 +789,7 @@ Describe 'PUT /v2/items/:itemId' {
         @{ Name = 'a revision that stands there twice'; Body = { (ConvertTo-Json (New-Put 1 1) -Depth 5 -Compress).Replace('"revision":1', '"revision":1,"revision":1') } }
         @{ Name = 'half a surrogate pair in a name'; Body = { (ConvertTo-Json (New-Put 1 1 @{ unknown = 1 }) -Depth 5).Replace('"unknown"', '"\ud800"') } }
         @{ Name = 'half a surrogate pair in a longer name'; Body = { (ConvertTo-Json (New-Put 1 1 @{ unknown = 1 }) -Depth 5).Replace('"unknown"', "`"\ud800$('a' * 30)`"") } }
+        @{ Name = 'half a surrogate pair in a text that no route reads'; Body = { (ConvertTo-Json (New-Put 1 1 @{ unknown = 'made-1' }) -Depth 5).Replace('made-1', '\ud800') } }
         @{ Name = 'half a surrogate pair in a name of an envelope'; Body = { (ConvertTo-Json (New-Put 1 1) -Depth 5).Replace('"revision"', "`"\ud800$('a' * 30)`":1,`"revision`"") } }
         @{ Name = 'an alsoKeep that is no list'; Body = { New-Put 1 1 @{ alsoKeep = New-Sent 1 0 } } }
         @{ Name = 'an alsoKeep with null in it'; Body = { New-Put 1 1 @{ alsoKeep = @($null) } } }
@@ -824,6 +825,18 @@ Describe 'POST /v2/items/:itemId/kept' {
     BeforeEach {
         Assert-Library
         if (-not $noLibrary) { Reset-Server $server }
+    }
+    It 'ends at the first name that is no text, in the smallest envelopes too' {
+        # Else one device could keep both threads busy, and the request that stops it would wait.
+        $times = foreach ($name in '\ud800', 'made-1') {
+            $body = '{"envelopes":[' + ("{""$name"":0}," * 80000).TrimEnd(',') + ']}'
+            @(foreach ($n in 1..3) {
+                $watch = [System.Diagnostics.Stopwatch]::StartNew()
+                Assert-Answer (Send POST (Get-ItemPath 1 '/kept') -Body $body) 400 'bad-request'
+                $watch.Elapsed.TotalMilliseconds
+            }) | Sort-Object | Select-Object -First 1
+        }
+        $times[0] | Should -BeLessThan (4 * $times[1])
     }
     It 'adds to the history of an item, known or not, and changes no revision' {
         $put = New-Put 1 1
