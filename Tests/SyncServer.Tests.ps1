@@ -295,11 +295,38 @@ Describe 'The bounds of the gate' {
         }
         # The server sent something or closed the connection.
         function Test-Answered($Client) { $Client.Client.Poll(0, 'SelectRead') }
+        # Puts a conflict into the database whose page has 5 MB. No device can store one as large, but more of an answer
+        # than the system takes in at once has to be left, whatever that is: Linux gives a connection 4 MB at most.
+        function Save-LargeConflict {
+            if (-not $script:largeText) { $script:largeText = [Convert]::ToBase64String([byte[]]::new(3750000)) }
+            $envelope = New-Sent 1 0
+            $envelope.ciphertext = $largeText
+            Save-StrongboxSyncConflict -DbPath $server.Db -DeviceId (New-Id 1) -Envelope ([pscustomobject]$envelope) -Now $clock -RoomBytes 100000000 | Out-Null
+        }
+        function Get-Large([string] $From) { Send GET '/v2/conflicts' -Headers @{ 'CF-Connecting-IP' = $From } }
+        # A client that began to read the page and does not go on, so the server holds the answer.
+        function Open-Reader([string] $From) {
+            $request = [System.Text.Encoding]::ASCII.GetBytes("GET /v2/conflicts HTTP/1.1`r`nCF-Connecting-IP: $From`r`nAuthorization: Bearer $(New-Token 1)`r`n`r`n")
+            $buffer = [byte[]]::new(12)
+            Wait-Until {
+                $client = [System.Net.Sockets.TcpClient]::new()
+                $clients.Add($client)
+                $client.ReceiveBufferSize = 1000
+                $client.ReceiveTimeout = 30000
+                $client.Connect('127.0.0.1', $server.Port)
+                $client.GetStream().Write($request, 0, $request.Length)
+                $client.GetStream().ReadExactly($buffer, 0, 12)
+                # The server can still hold an answer of before.
+                if ([System.Text.Encoding]::ASCII.GetString($buffer) -ceq 'HTTP/1.1 200') { return $true }
+                $client.Dispose()
+            }
+            $clients[-1]
+        }
         function Test-Closed($Client) { $Client.Client.Poll(0, 'SelectRead') -and -not $Client.Available }
         if (-not $noLibrary) {
-            $timed = Wait-Server (Start-Server @{ GateBounds = @{ PatienceSeconds = 4; HeadSeconds = 8; BodySeconds = 8; MostConnectionsOfOne = 1; MostHeldBytesOfOne = 1048576 } })
+            $timed = Wait-Server (Start-Server @{ GateBounds = @{ PatienceSeconds = 4; HeadSeconds = 8; BodySeconds = 8; MostConnectionsOfOne = 1; MostHeldBytesOfOne = 1048576; MostHeldAnswerBytes = 7500000 } })
             $turnFile = Join-Path $TestDrive 'turns'
-            $narrow = Wait-Server (Start-Server @{ GateBounds = @{ MostConnections = 10; MostConnectionsOfOne = 6; MostHeldBytes = 3145728; MostHeldBytesOfOne = 2097152; TurnFile = $turnFile } })
+            $narrow = Wait-Server (Start-Server @{ GateBounds = @{ MostConnections = 10; MostConnectionsOfOne = 6; MostHeldBytes = 3145728; MostHeldBytesOfOne = 2097152; MostHeldAnswerBytes = 1; TurnFile = $turnFile } })
         }
     }
     BeforeEach {
@@ -374,6 +401,13 @@ Describe 'The bounds of the gate' {
         (Send GET '/v2/health' -Headers $from).Status | Should -Be 503
         try { while ($watch.Elapsed.TotalSeconds -lt 11 -and $client.GetStream().Read($buffer, 0, $buffer.Length)) { Start-Sleep -Milliseconds 250 } } catch [System.IO.IOException] { }
         (Send GET '/v2/health' -Headers $from).Status | Should -Be 200
+    }
+    It 'gives the room of an answer back that is not read in time' {
+        $server = $timed
+        Save-LargeConflict
+        Open-Reader '192.0.2.1' | Out-Null
+        Assert-Answer (Get-Large '192.0.2.2') 503 'busy'
+        Wait-Until { (Get-Large '192.0.2.2').Status -eq 200 }
     }
     It 'is not held up by clients that left before it accepted them' {
         $server = $narrow
@@ -529,6 +563,82 @@ Describe 'The bounds of the gate' {
         } 'COMMIT'
         Wait-Until { (Get-Stored history) -eq 2 }
     }
+    It 'sends a small answer, and any answer to what is no GET, when there is no room for answers' {
+        $server = $narrow
+        (Send PUT (Get-ItemPath 1) -Body (New-Put 1 1 @{ envelope = New-Sent 1 1 72000 })).Status | Should -Be 200
+        Assert-Answer (Send GET '/v2/items') 503 'busy'
+        Assert-Answer (Send GET (Get-ItemPath 1 '/history')) 503 'busy'
+        $refused = Send PUT (Get-ItemPath 1) -Body (New-Put 1 1)
+        $refused.Status | Should -Be 409
+        $refused.Json.stored.ciphertext.Length | Should -Be 96000
+        foreach ($path in '/v2/health', '/v2/conflicts', '/v2/joins', '/v2/status') { (Send GET $path).Status | Should -Be 200 }
+        Assert-Answer (Send GET '/v2/items' -Token 'wrong') 401 'unauthorized'
+
+        # One character more in a check is one byte more in the answer.
+        function Get-StatusAnswer([int] $Characters) {
+            $check = @{ name = 'made-up'; level = 'ok'; since = '2030-01-05T09:30:00Z'; text = 'x' * $Characters }
+            $report = @{ deviceId = New-Id 1; name = 'made-up'; at = '2030-01-05T09:30:00Z'; checks = @($check) }
+            (Send PUT "/v2/devices/$(New-Id 1)/health" -Body $report).Status | Should -Be 200
+            Send GET '/v2/status'
+        }
+        $most = 16384 - (Get-StatusAnswer 0).Text.Length
+        (Get-StatusAnswer $most).Text.Length | Should -Be 16384
+        Assert-Answer (Get-StatusAnswer ($most + 1)) 503 'busy'
+    }
+
+    Context 'With answers of 5 MB, room for two of them and for one body' {
+        BeforeAll {
+            if (-not $noLibrary) {
+                $reading = Wait-Server (Start-Server @{ GateBounds = @{ PatienceSeconds = 100; MostHeldBytes = 1048576; MostHeldAnswerBytes = 12500000; MostHeldAnswerBytesOfOne = 7500000 } })
+                $server = $reading
+                Reset-Server $server
+                Save-LargeConflict
+            }
+        }
+        BeforeEach { $server = $reading }
+        AfterAll { if ($reading) { Stop-Server $reading } }
+
+        It 'gives 503 for an answer beyond the share of its address, and a whole one to another' {
+            $reader = Open-Reader '2001:db8::1'
+            Assert-Answer (Get-Large '2001:db8::1') 503 'busy'
+            Assert-Answer (Get-Large '2001:db8::ffff:1') 503 'busy'
+            $answer = Get-Large '192.0.2.2'
+            $answer.Status | Should -Be 200
+            $answer.Json.conflicts[0].envelope.ciphertext -ceq $largeText | Should -BeTrue
+            $reader.Dispose()
+            Wait-Until { (Get-Large '2001:db8::1').Status -eq 200 }
+        }
+        It 'gives 503 for an answer beyond the bound on all, and still takes a body' {
+            $reader = Open-Reader '192.0.2.1'
+            Open-Reader '192.0.2.2' | Out-Null
+            Assert-Answer (Get-Large '192.0.2.3') 503 'busy'
+            Get-Room '192.0.2.3' | Should -Be 400
+            $reader.Dispose()
+            Wait-Until { (Get-Large '192.0.2.3').Status -eq 200 }
+        }
+        It 'gives an answer while others without a token fill the room for bodies' {
+            Open-Held (New-Part '192.0.2.1').Replace((New-Token 1), 'wrong') { Get-Room '192.0.2.2' } | Out-Null
+            (Get-Large '192.0.2.2').Status | Should -Be 200
+            Get-Room '192.0.2.2' | Should -Be 503
+        }
+        It 'gives the room of an answer back after <Name>' -ForEach @(
+            @{ Name = 'the whole answer'; Way = { (Get-Large '192.0.2.1').Status | Should -BeIn 200, 503 } }
+            @{ Name = 'a client that left in the middle'; Way = { (Open-Reader '192.0.2.1').Dispose() } }
+            @{ Name = 'a client that left before it'; Way = { (Open-Client "GET /v2/conflicts HTTP/1.1`r`nCF-Connecting-IP: 192.0.2.1`r`nAuthorization: Bearer $(New-Token 1)`r`n`r`n").Dispose() } }
+            @{ Name = '503'; Way = {
+                    $reader = Open-Reader '192.0.2.1'
+                    Assert-Answer (Get-Large '192.0.2.1') 503 'busy'
+                    $reader.Dispose()
+                }
+            }
+        ) {
+            # The server forgets an address without a connection, and what it counted for it.
+            Open-Client ((New-Head -Length 'Content-Length: 2') + 'x') | Out-Null
+            foreach ($n in 1, 2) { & $Way }
+            # All of it: room for two.
+            foreach ($n in 1, 2) { Open-Reader "192.0.2.$n" | Out-Null }
+        }
+    }
 }
 
 Describe 'The bounds that the document gives' {
@@ -542,7 +652,9 @@ Describe 'The bounds that the document gives' {
         }
         $document = Get-Content -Raw -LiteralPath (Join-Path $repoRoot 'docs' 'SYNC-API.md')
         foreach ($text in @(
-                "serves $($bound.MostConnections) connections at once, $($bound.MostConnectionsOfOne) of them for one address, and holds $($bound.MostHeldBytes / 1MB) MB of bodies, $($bound.MostHeldBytesOfOne / 1MB) MB of them for one address"
+                "serves $($bound.MostConnections) connections at once, $($bound.MostConnectionsOfOne) of them for one address, and holds $($bound.MostHeldBytes / 1MB) MB of bodies, $($bound.MostHeldBytesOfOne / 1MB) MB of them for one address, and $($bound.MostHeldAnswerBytes / 1MB) MB of answers on their way, $($bound.MostHeldAnswerBytesOfOne / 1MB) MB of them for one address"
+                "only one to a ``GET`` with more than $($bound.SmallAnswerBytes / 1KB) KB counts"
+                "The room for answers takes $([Math]::Ceiling($bound.MostHeldAnswerBytes / $bound.MostHeldAnswerBytesOfOne)) addresses"
                 "A head has $($bound.HeadSeconds) seconds to arrive, a body $($bound.BodySeconds) seconds, and an answer $($bound.BodySeconds) seconds to be read, with at most $($bound.PatienceSeconds) seconds between"
                 "takes $([Math]::Ceiling($bound.MostConnections / $bound.MostConnectionsOfOne)) addresses to use up its connections and $([Math]::Ceiling($bound.MostHeldBytes / $bound.MostHeldBytesOfOne)) to use up its room for bodies"
             )) { $document.Contains($text) | Should -BeTrue -Because "the document should say: $text" }

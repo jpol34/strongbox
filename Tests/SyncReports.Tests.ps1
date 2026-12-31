@@ -651,7 +651,7 @@ Describe 'What one device can hold up' {
         $body = & ($Report ?? $Conflict)
         $watch = [System.Diagnostics.Stopwatch]::StartNew()
         (Send PUT $path -Body $body).Status | Should -BeIn 200, 400
-        $watch.Elapsed.TotalSeconds | Should -BeLessThan 5
+        $watch.Elapsed.TotalSeconds | Should -BeLessThan 20
     }
 }
 

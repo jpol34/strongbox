@@ -7,7 +7,8 @@
 // rest as a Call.
 //
 // Anybody can send, and other servers run on the same machine. So everything that a request holds
-// before its sign-in has a bound: connections, bytes of bodies, and the time for each step.
+// before its sign-in has a bound: connections, bytes of bodies, and the time for each step. Answers have one
+// of their own, because a device that is stolen has a token.
 
 using System;
 using System.Collections;
@@ -50,6 +51,7 @@ namespace Strongbox.Sync
 
         internal Sender Sender;
         internal int HeldBytes;
+        internal int HeldAnswerBytes;
         internal readonly TaskCompletionSource<bool> Done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         internal void Refuse(int status, string word)
@@ -65,6 +67,7 @@ namespace Strongbox.Sync
         public string Address;
         public int Connections;
         public long HeldBytes;
+        public long HeldAnswerBytes;
     }
 
     public sealed class Gate : IDisposable
@@ -90,11 +93,24 @@ namespace Strongbox.Sync
         public long MostHeldBytes = 64 * 1048576;
         /// <summary>Of these, for one address. The ten devices of a vault can share one and send the largest body at once.</summary>
         public long MostHeldBytesOfOne = 12 * 1048576;
+        /// <summary>
+        /// For the answers that are on their way to clients. Apart from the room for bodies, which anybody can fill
+        /// without a token: that would keep the devices from reading.
+        /// </summary>
+        public long MostHeldAnswerBytes = 64 * 1048576;
+        /// <summary>Of these, for one address.</summary>
+        public long MostHeldAnswerBytesOfOne = 12 * 1048576;
+        /// <summary>
+        /// An answer up to this size needs no room, and the bound on connections holds for it. No request without the
+        /// token of a member gets a larger one.
+        /// </summary>
+        public int SmallAnswerBytes = 16384;
         /// <summary>For tests: a file that gets a line when a request starts to wait for its turn, and when its route begins.</summary>
         public string TurnFile;
 
         readonly Dictionary<string, Sender> _senders = new Dictionary<string, Sender>();
         long _heldBytes;
+        long _heldAnswerBytes;
         SemaphoreSlim _turns;
         readonly Socket _door;
         readonly Log _log;
@@ -174,6 +190,7 @@ namespace Strongbox.Sync
                     if (!await ReadAsync(call, reader).ConfigureAwait(false)) { return; }
                     if (call.Status == 0 && !await RouteAsync(call, reader).ConfigureAwait(false)) { return; }
                     Release(call);
+                    if (!HoldAnswer(call)) { call.Refuse(503, "busy"); }
                     _log.Write(call.Method + " " + call.Route + " " + call.Status + " " + clock.ElapsedMilliseconds + "ms " + call.Device);
                     await SendAsync(client, call).ConfigureAwait(false);
                     if (!reader.AtEnd) { await reader.DrainAsync().ConfigureAwait(false); }
@@ -234,12 +251,34 @@ namespace Strongbox.Sync
             }
         }
 
+        /// <summary>
+        /// Reserves the bytes of an answer until the connection ends, or returns false when there is no room. What is no
+        /// GET may have stored something, so its answer is always sent. It is not counted, because that would only take
+        /// room from the devices that read, and none is much larger than one envelope of an item.
+        /// </summary>
+        bool HoldAnswer(Call call)
+        {
+            var bytes = call.Answer.Length;
+            if (call.Method != "GET" || bytes <= SmallAnswerBytes) { return true; }
+            lock (_senders)
+            {
+                if (_heldAnswerBytes + bytes > MostHeldAnswerBytes || call.Sender.HeldAnswerBytes + bytes > MostHeldAnswerBytesOfOne) { return false; }
+                _heldAnswerBytes += bytes;
+                call.Sender.HeldAnswerBytes += bytes;
+                call.HeldAnswerBytes = bytes;
+                return true;
+            }
+        }
+
         void Leave(Call call)
         {
             Release(call);
             lock (_senders)
             {
                 if (call.Sender == null) { return; }
+                _heldAnswerBytes -= call.HeldAnswerBytes;
+                call.Sender.HeldAnswerBytes -= call.HeldAnswerBytes;
+                call.HeldAnswerBytes = 0;
                 if (--call.Sender.Connections == 0) { _senders.Remove(call.Sender.Address); }
                 call.Sender = null;
             }
@@ -424,21 +463,30 @@ namespace Strongbox.Sync
         {
             var head = Encoding.ASCII.GetBytes("HTTP/1.1 " + call.Status + " " + ((HttpStatusCode)call.Status) + "\r\n"
                 + "Content-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: " + call.Answer.Length + "\r\n\r\n");
-            var all = new byte[head.Length + call.Answer.Length];
-            head.CopyTo(all, 0);
-            call.Answer.CopyTo(all, head.Length);
+            // The start of the answer goes out with the head. The rest is not copied, because the answer can be large.
+            var start = Math.Min(1024, call.Answer.Length);
+            var first = new byte[head.Length + start];
+            head.CopyTo(first, 0);
+            Buffer.BlockCopy(call.Answer, 0, first, head.Length, start);
             using (var time = new CancellationTokenSource(TimeSpan.FromSeconds(BodySeconds)))
             {
-                for (var sent = 0; sent < all.Length;)
-                {
-                    using (var patience = CancellationTokenSource.CreateLinkedTokenSource(time.Token))
-                    {
-                        patience.CancelAfter(TimeSpan.FromSeconds(PatienceSeconds));
-                        sent += await client.SendAsync(all.AsMemory(sent, Math.Min(65536, all.Length - sent)), SocketFlags.None, patience.Token).ConfigureAwait(false);
-                    }
-                }
+                await SendAsync(client, first, time.Token).ConfigureAwait(false);
+                await SendAsync(client, call.Answer.AsMemory(start), time.Token).ConfigureAwait(false);
             }
             client.Shutdown(SocketShutdown.Send);
+        }
+
+        async Task SendAsync(Socket client, ReadOnlyMemory<byte> bytes, CancellationToken stop)
+        {
+            while (bytes.Length > 0)
+            {
+                using (var patience = CancellationTokenSource.CreateLinkedTokenSource(stop))
+                {
+                    patience.CancelAfter(TimeSpan.FromSeconds(PatienceSeconds));
+                    var sent = await client.SendAsync(bytes.Slice(0, Math.Min(65536, bytes.Length)), SocketFlags.None, patience.Token).ConfigureAwait(false);
+                    bytes = bytes.Slice(sent);
+                }
+            }
         }
 
         sealed class Reader
