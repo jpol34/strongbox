@@ -439,15 +439,19 @@ class SyncWorld {
         return $made
     }
 
-    [object] View($Device, [string] $Name, [SimEnvelope] $Envelope) {
-        # An envelope as the device reads it. An answer stands as long as the list, the keys and the state of the item do.
+    [object] ViewTable($Device, [string] $Name) {
+        # What was read already. It stands as long as the list, the keys and the state of the item do.
         $for = @($this.AskTrust($Device), $Device.Keys, $this.StateOf($Device, $Name))
         $was = $Device.ViewsFor[$Name]
         if ($null -eq $was -or -not [object]::ReferenceEquals($was[0], $for[0]) -or -not [object]::ReferenceEquals($was[1], $for[1]) -or -not [object]::ReferenceEquals($was[2], $for[2])) {
             $Device.ViewsFor[$Name] = $for
             $Device.Views[$Name] = [Collections.Generic.Dictionary[object, object]]::new()
         }
-        $known = $Device.Views[$Name]
+        return $Device.Views[$Name]
+    }
+    [object] View($Device, [string] $Name, [SimEnvelope] $Envelope) {
+        # An envelope as the device reads it.
+        $known = $this.ViewTable($Device, $Name)
         if ($known.ContainsKey($Envelope)) { return $known[$Envelope] }
         $key = $Envelope.Key
         $content = $Envelope.Base
@@ -477,7 +481,8 @@ class SyncWorld {
     }
     [object[]] ViewsOf($Device, [string] $Name, $Entries) {
         $all = [object[]]::new($Entries.Count)
-        for ($at = 0; $at -lt $all.Length; $at++) { $all[$at] = $this.View($Device, $Name, $Entries[$at]) }
+        $known = $this.ViewTable($Device, $Name)
+        for ($at = 0; $at -lt $all.Length; $at++) { $all[$at] = $known.ContainsKey($Entries[$at]) ? $known[$Entries[$at]] : $this.View($Device, $Name, $Entries[$at]) }
         return $all
     }
     [bool] Usable($Device, [string] $Name, [SimEnvelope] $Envelope) {
@@ -1513,7 +1518,8 @@ class SyncWorld {
     [string] Steal($Device) {
         # The machine is in other hands. Its slot is free for a new device, its ID stays a member until it is removed.
         if ($null -eq $Device.State -or $Device.Revoked -or $this.Live().Count -lt 2) { return '' }
-        $this.Ghosts[$Device.Id] = [Collections.Generic.HashSet[string]]::new($Device.Keys.KeySet)
+        # A device that stopped between its first list and the keys has the list only, and GhostKeys counts what that gives.
+        $this.Ghosts[$Device.Id] = [Collections.Generic.HashSet[string]]::new([string[]]@($Device.Keys.KeySet | Where-Object { $_ }))
         $null = $this.Todo.Add($Device.Id)
         $Device.Revoked = $true
         $this.Tally('stolen')
@@ -2660,7 +2666,7 @@ class SyncWorld {
                     if (-not $this.Join($one) -and $turn -gt 20) { return 'a device cannot join' }
                 }
             }
-            $this.SyncAll()
+            foreach ($one in $this.Devices) { $null = $this.Sync($one) }
             foreach ($one in $this.Devices) {
                 foreach ($name in @($one.Plans.Keys | Sort-Object)) {
                     if (-not $one.Plans[$name].IsDamaged) { continue }
@@ -2679,7 +2685,7 @@ class SyncWorld {
             foreach ($one in $live) {
                 # The newest list is not right for this one.
                 $list = $this.Server.List
-                if ($list.Version -le $one.List.Version -or -not $this.Entry($one, $list) -or $this.IsRight($one, $list)) { continue }
+                if ($this.AskCompare($list, $one.List) -le 0 -or -not $this.Entry($one, $list) -or $this.IsRight($one, $list)) { continue }
                 $isBusy = $true
                 $makers = @(foreach ($other in $live) { if ($other.List.Hash -ceq $list.Hash) { $other } })
                 if ($makers.Count) { $null = $this.MakeList($makers[0]) }
