@@ -14,31 +14,45 @@ function ConvertTo-StrongboxSyncContent($Content, [string] $Part) {
     [pscustomobject]@{ Base = $Content.Base; ValueBase = $Content.ValueBase; IsRemoval = $Content.IsRemoval; HasForm = $Content.HasForm }
 }
 
+function Assert-StrongboxSyncPart($From, [string] $Part, [string[]] $Name) {
+    # Throws when a field is not there, because PowerShell reads such a field as null, and null says that there is nothing.
+    if ($null -eq $From) { throw (New-StrongboxError -Id StrongboxSyncInputUnfit -Message "$Part is null.") }
+    foreach ($one in $Name) {
+        $isThere = $From -is [Collections.IDictionary] ? $From.Contains($one) : $null -ne $From.PSObject.Properties[$one]
+        if (-not $isThere) { throw (New-StrongboxError -Id StrongboxSyncInputUnfit -Message "$Part.$one is missing.") }
+    }
+}
+
 function Get-StrongboxSyncStep {
     <#
     .SYNOPSIS
         Returns the next step for one item. Reads and writes nothing, and the same input gives the same step.
     .DESCRIPTION
-        A content is given as Base, ValueBase, IsRemoval and HasForm. Fields of Item:
+        A content is given as Base, ValueBase, IsRemoval and HasForm. Each field named here has to be there, else the
+        answer is wait and names the first that is missing. It is null only where that is said. Fields of Item:
 
         ItemId    names the item in an error.
         State     the item in sync-state.json, or null: revision, envelopeHash, maker, updatedAt, deleted, base, valueBase,
-                  vouchedThere and seen.
+                  vouchedThere and seen. All but revision, deleted and seen can be null.
         Records   the open records, oldest first: recordId, action, basedOn, basedOnHash, after, IsPick, content,
-                  before (null for no value), and for a pick settles (bases) and alsoKeep (contents).
+                  before (null for no value), and for a pick settles (bases) and alsoKeep (contents). basedOnHash and
+                  after can be null. @() for none.
         Conflict  the conflict file, or null: comparedWith, inForce, server, kept (newest first: id, madeAt, origin, content).
+                  comparedWith is null for a conflict without a mark, and server where the server had nothing.
         Held      the content in the vault with its notes, or null for no value.
-        HasEntry  true where the manifest has an entry. It counts only where Held is null.
-        Server    the current envelope, or null where the server has nothing.
+        HasEntry  true where the manifest has an entry of the item, with or without a value in the vault.
+        Server    the current envelope, or null where the server has nothing. It has to be the highest item revision of the
+                  History that was read: beside a newer history it looks like a server that was put back.
         History   the envelopes of the history in the order of their entries, @() for none, or null when it was not read.
         Tries     how many answers 409 the item got in this run.
         Answered  null, or EnvelopeHash and RecordIds of a pick made on an item that waited.
-        Vouched   the hashes that this device keeps as vouched for. Without it vouchedThere comes out as null
+        Vouched   the hashes that this device keeps as vouched for. Where it is null, vouchedThere comes out as null
                   whenever the last seen changes, and the caller fills it.
         Steps     how many steps were carried out since a record of the item was last done. From 100 on this throws.
 
-        An envelope has Revision, EnvelopeHash, Kind (item, kept, conflict), RecordId, Settles, Opens, Counts, Maker,
-        UpdatedAt, Content and, for a conflict, Choices. One that does not open needs Revision, EnvelopeHash and Opens only.
+        An envelope has Revision, EnvelopeHash, Kind (item, kept, conflict), RecordId (null for none), Settles, Opens,
+        Counts, Maker, UpdatedAt, Content and, for a conflict, Choices in place of Content. One that does not open needs
+        Revision, EnvelopeHash and Opens only.
 
         The answer has Step and Reason, and besides:
 
@@ -47,16 +61,17 @@ function Get-StrongboxSyncStep {
         plan             Vault, Manifest, State and Conflict, each with IsChanged, Before and After, and Records, which
                          names every open record with RecordId, IsChanged, Before and After. After is null for a record that
                          is done, and for no value, no entry and no conflict. A new kept value has its base as id and no
-                         madeAt. State and Conflict have the fields of their files.
+                         madeAt. State and Conflict have the fields of Item, so format, itemId, internalName and foundAt of
+                         their files are not among them. Manifest has HadEntry too. Where it is true, the plan that is
+                         written has the entry that the caller read as the one before, also when Before is null: that is an
+                         entry without a value. Where it is false, there was none, whatever Before says. Vault and Manifest
+                         stay as they were where IsChanged is false.
         wait, done       nothing more.
 
         A content without a base throws StrongboxSyncContentUnfit. Any other input that cannot be gives wait.
     #>
     param([Parameter(Mandatory)] [object] $Item)
 
-    if ($Item.Steps -ge 100) {
-        throw (New-StrongboxError -Id StrongboxSyncEndless -Message "Item $($Item.ItemId) is not done after $($Item.Steps) steps." -Name $Item.ItemId)
-    }
     try { Resolve-StrongboxSyncStep $Item }
     catch {
         if (-not $_.FullyQualifiedErrorId.StartsWith('StrongboxSyncInputUnfit', [StringComparison]::Ordinal)) { throw }
@@ -72,6 +87,21 @@ function Resolve-StrongboxSyncStep([object] $Item) {
 
     # ---- what was given
 
+    Assert-StrongboxSyncPart $Item Item ItemId, State, Records, Conflict, Held, HasEntry, Server, History, Tries, Answered, Vouched, Steps
+    $itemId = Get-StrongboxSyncField $Item Item ItemId text
+    if ($null -eq $itemId) { Stop-Unfit 'Item.ItemId is null.' }
+    $steps = Get-StrongboxSyncField $Item Item Steps number
+    $tries = Get-StrongboxSyncField $Item Item Tries number
+    if ($steps -ge 100) {
+        throw (New-StrongboxError -Id StrongboxSyncEndless -Message "Item $itemId is not done after $steps steps." -Name $itemId)
+    }
+    foreach ($hash in $Item.Vouched) { if ($hash -isnot [string]) { Stop-Unfit 'Item.Vouched has an entry that is no text.' } }
+    if ($null -ne $Item.Answered) {
+        Assert-StrongboxSyncPart $Item.Answered Answered EnvelopeHash, RecordIds
+        if ($null -eq $Item.Answered.RecordIds) { Stop-Unfit 'Answered.RecordIds is null and not a list.' }
+        foreach ($id in $Item.Answered.RecordIds) { if ($id -isnot [string]) { Stop-Unfit 'Answered.RecordIds has an entry that is no text.' } }
+    }
+
     $server = $Item.Server
     $serverRevision = 0L
     $serverContent = $null
@@ -84,6 +114,8 @@ function Resolve-StrongboxSyncStep([object] $Item) {
         if ($serverRevision -eq 0 -or $null -eq (Get-StrongboxSyncField $server Server EnvelopeHash text)) {
             Stop-Unfit 'Server has no revision or no EnvelopeHash.'
         }
+        Assert-StrongboxSyncPart $server Server Settles, Maker, UpdatedAt, Content
+        foreach ($base in $server.Settles) { if ($base -isnot [string]) { Stop-Unfit 'Server.Settles has an entry that is no text.' } }
         $serverContent = ConvertTo-StrongboxSyncContent $server.Content Server
     }
 
@@ -95,6 +127,8 @@ function Resolve-StrongboxSyncStep([object] $Item) {
     $seenHashes = New-Index
     $seenBases = New-Index
     if ($null -ne $state) {
+        Assert-StrongboxSyncPart $state State revision, envelopeHash, maker, updatedAt, vouchedThere, deleted, base, valueBase, seen
+        if ($null -eq $state.seen) { Stop-Unfit 'State.seen is null and not a list.' }
         $last.revision = Get-StrongboxSyncField $state State revision number
         $last.envelopeHash = Get-StrongboxSyncField $state State envelopeHash text
         $last.deleted = Get-StrongboxSyncField $state State deleted flag
@@ -125,13 +159,17 @@ function Resolve-StrongboxSyncStep([object] $Item) {
         $held = ConvertTo-StrongboxSyncContent $Item.Held Held
         if ($held.IsRemoval) { $held = $null }
     }
+    $hadEntry = Get-StrongboxSyncField $Item Item HasEntry flag
 
     $followers = New-Index
     $openRecords = New-Index
+    if ($null -eq $Item.Records) { Stop-Unfit 'Item.Records is null and not a list.' }
     $records = @(foreach ($one in $Item.Records) {
+            if ($null -eq $one) { Stop-Unfit 'Item.Records has an entry that is null.' }
             $id = Get-StrongboxSyncField $one Record recordId text
             if ($null -eq $id) { Stop-Unfit 'A record has no recordId.' }
             if ($openRecords.ContainsKey($id)) { Stop-Unfit "Two records have the ID $id." }
+            Assert-StrongboxSyncPart $one Record content, before
             $record = [pscustomobject]@{
                 Id = $id; Action = Get-StrongboxSyncField $one Record action text; IsPick = Get-StrongboxSyncField $one Record IsPick flag
                 BasedOn = Get-StrongboxSyncField $one Record basedOn number; BasedOnHash = Get-StrongboxSyncField $one Record basedOnHash text
@@ -142,18 +180,25 @@ function Resolve-StrongboxSyncStep([object] $Item) {
                 Was = $null
             }
             $record.Was = [pscustomobject]@{ basedOn = $record.BasedOn; basedOnHash = $record.BasedOnHash; after = $record.After }
+            if ($record.IsPick) {
+                Assert-StrongboxSyncPart $one Record settles, alsoKeep
+                if ($null -eq $one.settles -or $null -eq $one.alsoKeep) { Stop-Unfit "Record $id is a pick whose settles or alsoKeep is null and not a list." }
+            }
             $openRecords[$id] = $record.Content.Base
             if ($null -ne $record.After) { $followers[$record.After] = @($followers[$record.After]) + $record }
             $record
         })
 
     # What changes while the step is worked out.
-    $now = @{ Conflict = $null; Held = $held; Entry = $null -ne $held -or $Item.HasEntry -eq $true; Writes = $false }
+    $now = @{ Conflict = $null; Held = $held; Entry = $null -ne $held -or $hadEntry; Writes = $false }
     if ($null -ne $Item.Conflict) {
         $given = $Item.Conflict
+        Assert-StrongboxSyncPart $given Conflict comparedWith, inForce, server, kept
+        if ($null -eq $given.kept) { Stop-Unfit 'Conflict.kept is null and not a list.' }
         $inForce = 'server'
         $kept = @(foreach ($one in $given.kept) {
                 if ($one.id -isnot [string]) { Stop-Unfit 'Conflict.kept has an entry without an id.' }
+                Assert-StrongboxSyncPart $one Conflict.kept madeAt, origin, content
                 if ([string]::Equals($one.id, $given.inForce, [StringComparison]::Ordinal)) { $inForce = $one.id }
                 [pscustomobject]@{ id = $one.id; madeAt = $one.madeAt; origin = $one.origin; content = ConvertTo-StrongboxSyncContent $one.content 'Conflict.kept' }
             })
@@ -175,6 +220,8 @@ function Resolve-StrongboxSyncStep([object] $Item) {
         "$($Conflict.comparedWith)|$($Conflict.inForce)|$($Conflict.server.Base)|" + (@(foreach ($one in $Conflict.kept) { $one.id }) -join '|')
     }
     $conflictBefore = Copy-Conflict
+    # As it was, also where it names a kept value that is not there: the plan compares it with the file.
+    if ($null -ne $conflictBefore) { $conflictBefore.inForce = $Item.Conflict.inForce }
     $lastBefore = [pscustomobject]@{
         revision = $last.revision; envelopeHash = $last.envelopeHash; maker = $last.maker; updatedAt = $last.updatedAt
         vouchedThere = $last.vouchedThere; deleted = $last.deleted; base = $last.base; valueBase = $last.valueBase; seen = $last.seen
@@ -196,7 +243,8 @@ function Resolve-StrongboxSyncStep([object] $Item) {
         if ($envelope.Opens -isnot [bool]) { Stop-Unfit 'History has an envelope whose Opens is neither true nor false.' }
         $revision = [long]$envelope.Revision
         $hash = $envelope.EnvelopeHash
-        if ($revision -gt 0 -and $hash -is [string]) {
+        if ($revision -gt 0) {
+            if ($hash -isnot [string]) { Stop-Unfit 'History has an envelope without an EnvelopeHash.' }
             $there = $itemRevisions[$hash]
             if ($null -eq $there) { $itemRevisions[$hash] = $revision }
             elseif ($there -ne $revision) { Stop-Unfit 'History has one envelope with two revisions.' }
@@ -204,6 +252,10 @@ function Resolve-StrongboxSyncStep([object] $Item) {
         if (-not $envelope.Opens) { continue }
         $kind = $envelope.Kind -is [string] ? $kinds[$envelope.Kind] : $null
         if ($null -eq $kind) { Stop-Unfit 'History has an envelope of an unknown kind.' }
+        # A call for each envelope would take too long, so only a null is looked at more closely.
+        if ($kind -eq 3) { if ($null -eq $envelope.Choices) { Stop-Unfit 'History has a conflict envelope without Choices.' } }
+        elseif ($null -eq $envelope.Content) { Assert-StrongboxSyncPart $envelope History Content }
+        if ($kind -eq 1 -and ($null -eq $envelope.RecordId -or $null -eq $envelope.Settles)) { Assert-StrongboxSyncPart $envelope History RecordId, Settles }
         $contents = $kind -eq 3 ? $envelope.Choices : (, $envelope.Content)
         foreach ($content in $contents) {
             if ($content.Base -isnot [string] -or $content.Base.Length -eq 0 -or $content.ValueBase -isnot [string]) {
@@ -217,6 +269,7 @@ function Resolve-StrongboxSyncStep([object] $Item) {
         if ($envelope.Counts -isnot [bool]) { Stop-Unfit 'History has an envelope whose Counts is neither true nor false.' }
         if (-not $envelope.Counts) { continue }
         foreach ($base in $envelope.Settles) {
+            if ($base -isnot [string]) { Stop-Unfit 'History has an envelope whose Settles has an entry that is no text.' }
             $highest = $settledUpTo[$base]
             if ($null -eq $highest -or $revision -gt $highest) { $settledUpTo[$base] = $revision }
         }
@@ -322,6 +375,7 @@ function Resolve-StrongboxSyncStep([object] $Item) {
     }
     function Set-LastSeen($Envelope) {
         if (Test-Same $Envelope.EnvelopeHash $last.envelopeHash) { return }
+        if ($null -ne $Envelope) { Assert-StrongboxSyncPart $Envelope 'An envelope' Maker, UpdatedAt }
         $content = $null -eq $Envelope ? $null : (ConvertTo-StrongboxSyncContent $Envelope.Content 'An envelope')
         $last.revision = $null -eq $Envelope ? 0L : [long]$Envelope.Revision
         $last.envelopeHash = $Envelope.EnvelopeHash
@@ -356,7 +410,8 @@ function Resolve-StrongboxSyncStep([object] $Item) {
         }
     }
     function Update-RewoundMark {
-        if ($null -ne $now.Conflict -and (Test-Rewound)) { $now.Conflict.comparedWith = Get-CommonRevision }
+        # A conflict without a mark gets one at the end of its first comparison, and closes nothing by picks before that.
+        if ($null -ne $now.Conflict -and $null -ne $now.Conflict.comparedWith -and (Test-Rewound)) { $now.Conflict.comparedWith = Get-CommonRevision }
     }
     function Get-Action($Record) {
         # The table needs of the history only whether it holds these envelopes.
@@ -399,7 +454,8 @@ function Resolve-StrongboxSyncStep([object] $Item) {
     function Complete-Step($End) {
         # What the history needs goes first, then what changes on the device, then the request or the end.
         if ($forHistory.Count) {
-            if (Test-WithoutForm) { return New-Wait $noForm }
+            # What goes into the history has left its place by now, so what was given counts too.
+            if ($hadNoForm -or (Test-WithoutForm)) { return New-Wait $noForm }
             return [pscustomobject]@{ Step = 'keep-in-history'; Reason = 'Known values with other notes go into the history first.'; Contents = $forHistory.ToArray() }
         }
         $newest = $null
@@ -429,7 +485,7 @@ function Resolve-StrongboxSyncStep([object] $Item) {
             Step     = 'plan'
             Reason   = $why -join '; '
             Vault    = [pscustomobject]@{ IsChanged = $now.Writes; Before = $held; After = $now.Held }
-            Manifest = [pscustomobject]@{ IsChanged = $now.Writes; Before = $held; After = $now.Held }
+            Manifest = [pscustomobject]@{ IsChanged = $now.Writes; HadEntry = $hadEntry; Before = $held; After = $now.Held }
             State    = [pscustomobject]@{ IsChanged = $lastChanges; Before = $null -eq $state ? $null : $lastBefore; After = $null -eq $state -and -not $lastChanges ? $null : $last }
             Conflict = [pscustomobject]@{ IsChanged = $conflictChanges; Before = $conflictBefore; After = $conflictAfter }
             Records  = $parts
@@ -438,7 +494,8 @@ function Resolve-StrongboxSyncStep([object] $Item) {
 
     # ---- the step
 
-    if ($Item.Tries -ge 3) {
+    $hadNoForm = Test-WithoutForm
+    if ($tries -ge 3) {
         return Complete-Step (New-Wait 'The server refused the item three times in this run. Its changes wait for the next run.')
     }
 
@@ -472,6 +529,7 @@ function Resolve-StrongboxSyncStep([object] $Item) {
             Add-Kept $record.Content record $true
             Save-RecordValue $record $false
             Complete-Record $record $null
+            if (Test-Rewound) { Set-LastSeen $server }
             continue
         }
         $action = Get-Action $record
@@ -506,6 +564,8 @@ function Resolve-StrongboxSyncStep([object] $Item) {
             # `conflict` puts the content in force, `ask-again` does not.
             Add-Kept $record.Content record (Test-Same $action conflict)
             Save-RecordValue $record (Test-Same $action ask-again)
+            # The record is this device's side, so the table is not asked again as if there had been none.
+            if ((Test-Same $action conflict) -and (Test-Rewound)) { Set-LastSeen $server }
         }
         Complete-Record $record $basedOn
     }
@@ -636,8 +696,10 @@ function Test-StrongboxUnfinishedWrite {
         ((Test-Same $owner (Get-Owner $content)) -and ($daysFit -or $daysAreNew))
 }
 
-function Test-StrongboxSamePart($One, $Other) {
+function Test-StrongboxSamePart($One, $Other, [string[]] $Without) {
     # Compares two parts field by field. A missing field, null and an empty list are the same, whole numbers go by their number.
+    # The fields in Without are left out at the top, and only there.
+    $isTop = $true
     $pairs = [Collections.Generic.Stack[object[]]]::new()
     $pairs.Push(@($One, $Other))
     while ($pairs.Count) {
@@ -673,6 +735,8 @@ function Test-StrongboxSamePart($One, $Other) {
         foreach ($side in $a, $b) {
             foreach ($name in $side -is [Collections.IDictionary] ? $side.Keys : $side.PSObject.Properties.Name) { $null = $names.Add($name) }
         }
+        if ($isTop) { foreach ($name in $Without) { $null = $names.Remove($name) } }
+        $isTop = $false
         foreach ($name in $names) { $pairs.Push(@($a.$name, $b.$name)) }
     }
     $true
@@ -687,12 +751,34 @@ function Get-StrongboxPlanState {
         Plan has vaultId and parts. In parts, vault, manifest, conflict and state each have before and after, and records
         is a list of recordId, before and after, with every record that was open. Held has vaultId and the same parts as the
         device holds them now, records as its open records. vault is null or has value and notes (owner, rotationDays),
-        manifest is null or an entry, and a record is what the plan says of it. Contents are given opened, or by their base.
+        manifest is null or an entry, and a record has recordId, basedOn, basedOnHash and after. Contents are given opened,
+        or by their base. format, itemId, internalName and foundAt of the files of conflict and state are not compared.
+        Each of these fields has to be there. One that is missing throws StrongboxSyncInputUnfit and is named, because a
+        part that was not read would pass as one that is empty.
     #>
     param([Parameter(Mandatory)] [object] $Plan, [Parameter(Mandatory)] [object] $Held)
 
-    if (-not [string]::Equals($Plan.vaultId, $Held.vaultId, [StringComparison]::Ordinal)) { return 'drop' }
+    function Assert-List($List, [string] $Part, [string[]] $Name) {
+        if ($null -eq $List) { throw (New-StrongboxError -Id StrongboxSyncInputUnfit -Message "$Part is null and not a list.") }
+        foreach ($one in $List) { Assert-StrongboxSyncPart $one $Part $Name }
+    }
+    function Assert-Vault($Entry, [string] $Part) { if ($null -ne $Entry) { Assert-StrongboxSyncPart $Entry $Part value, notes } }
+    Assert-StrongboxSyncPart $Held Held vaultId, vault, manifest, conflict, state, records
+    Assert-Vault $Held.vault Held.vault
+    Assert-List $Held.records Held.records recordId, basedOn, basedOnHash, after
+    Assert-StrongboxSyncPart $Plan Plan vaultId, parts
     $parts = $Plan.parts
+    Assert-StrongboxSyncPart $parts Plan.parts vault, manifest, conflict, state, records
+    foreach ($part in 'vault', 'manifest', 'conflict', 'state') { Assert-StrongboxSyncPart $parts.$part "Plan.parts.$part" before, after }
+    foreach ($side in 'before', 'after') { Assert-Vault $parts.vault.$side "Plan.parts.vault.$side" }
+    Assert-List $parts.records Plan.parts.records recordId, before, after
+    foreach ($side in @{ Plan = $Plan; Held = $Held }.GetEnumerator()) {
+        if ($null -eq (Get-StrongboxSyncField $side.Value $side.Key vaultId text)) {
+            throw (New-StrongboxError -Id StrongboxSyncInputUnfit -Message "$($side.Key).vaultId is null.")
+        }
+    }
+
+    if (-not [string]::Equals($Plan.vaultId, $Held.vaultId, [StringComparison]::Ordinal)) { return 'drop' }
 
     function Get-VaultText($Entry) {
         if ($null -eq $Entry -or $null -eq $Entry.value) { return 'none' }
@@ -710,8 +796,11 @@ function Get-StrongboxPlanState {
         ($isWritten -and (Test-Same $entryNow $entryBefore) -and ((Test-Same $vaultNow $vaultAfter) -or (Test-Same $vaultNow $valueOnly)))
     if (-not $fits) { return 'drop' }
 
+    # What a file holds beside what the step names.
+    $without = 'format', 'itemId', 'internalName', 'foundAt'
     foreach ($part in 'conflict', 'state') {
-        if (-not (Test-StrongboxSamePart $Held.$part $parts.$part.before) -and -not (Test-StrongboxSamePart $Held.$part $parts.$part.after)) { return 'drop' }
+        if (-not (Test-StrongboxSamePart $Held.$part $parts.$part.before $without) -and
+            -not (Test-StrongboxSamePart $Held.$part $parts.$part.after $without)) { return 'drop' }
     }
 
     $open = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)

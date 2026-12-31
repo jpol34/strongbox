@@ -53,8 +53,61 @@ BeforeAll {
         }
     }
 
+    # The vault and the manifest hold the notes of a content under its base. An entry without a value has a purpose of its own.
+    function New-VaultPart($Content) { if ($null -ne $Content) { @{ value = $Content.ValueBase; notes = @{ owner = $Content.Base } } } }
+    function New-EntryPart($Content, [bool] $IsThere) { if ($IsThere) { @{ purpose = $null -eq $Content ? 'left behind' : $Content.Base } } }
+    # State and conflict as their files hold them, with the fields that the step does not name.
+    function New-FilePart($Part, [string[]] $Name) {
+        if ($null -eq $Part) { return }
+        $file = $Part.PSObject.Copy()
+        foreach ($one in $Name) { $file | Add-Member -NotePropertyName $one -NotePropertyValue "the $one" }
+        $file
+    }
+    # A plan has to fit the device before it is carried out, and after a stop at each of its writes, the last one included.
+    function Assert-Carried($Item, $Step) {
+        $entry = $Step.Manifest.HadEntry ? (New-EntryPart $Step.Manifest.Before $true) : $null
+        $plan = [pscustomobject]@{
+            vaultId = 'vault-1'
+            parts   = [pscustomobject]@{
+                vault    = @{ before = New-VaultPart $Step.Vault.Before; after = New-VaultPart $Step.Vault.After }
+                manifest = @{ before = $entry; after = $Step.Manifest.IsChanged ? (New-EntryPart $Step.Manifest.After ($null -ne $Step.Manifest.After)) : $entry }
+                conflict = @{ before = $Step.Conflict.Before; after = $Step.Conflict.After }
+                state    = @{ before = $Step.State.Before; after = $Step.State.After }
+                records  = @(foreach ($one in $Step.Records) { @{ recordId = $one.RecordId; before = $one.Before; after = $one.After } })
+            }
+        }
+        $stateNames = 'itemId', 'internalName'
+        $conflictNames = 'format', 'itemId', 'internalName', 'foundAt'
+        $is = [pscustomobject]@{
+            vaultId = 'vault-1'; vault = New-VaultPart $Item.Held; manifest = New-EntryPart $Item.Held $Item.HasEntry
+            conflict = New-FilePart $Item.Conflict $conflictNames; state = New-FilePart $Item.State $stateNames; records = @($Item.Records)
+        }
+        $becomes = $plan.parts
+        $writes = [ordered]@{
+            'nothing'      = { }
+            'the value'    = { if ($Step.Vault.IsChanged) { $is.vault = $null -eq $becomes.vault.after ? $null : @{ value = $becomes.vault.after.value; notes = $null } } }
+            'the notes'    = { $is.vault = $becomes.vault.after }
+            'the entry'    = { $is.manifest = $becomes.manifest.after }
+            'the conflict' = { $is.conflict = New-FilePart $becomes.conflict.after $conflictNames }
+        }
+        foreach ($one in $Step.Records) {
+            $writes["record $($one.RecordId)"] = {
+                $is.records = @(foreach ($record in $is.records) {
+                        if ($record.recordId -cne $one.RecordId) { $record }
+                        elseif ($null -ne $one.After) { @{ recordId = $one.RecordId; basedOn = $one.After.basedOn; basedOnHash = $one.After.basedOnHash; after = $one.After.after } }
+                    })
+            }.GetNewClosure()
+        }
+        $writes['the last seen'] = { $is.state = New-FilePart $becomes.state.after $stateNames }
+        foreach ($write in $writes.GetEnumerator()) {
+            . $write.Value
+            if ((Get-StrongboxPlanState -Plan $plan -Held $is) -cne 'carry') { throw "The plan does not fit after a stop behind $($write.Key)." }
+        }
+    }
+
     # Does what a step says to a copy of the item, as a run would.
     function Invoke-Step($Item, $Step) {
+        if ($Step.Step -ceq 'plan') { Assert-Carried $Item $Step }
         $next = $Item.PSObject.Copy()
         switch -CaseSensitive ($Step.Step) {
             'keep-in-history' { $next.History = @($Item.History) + @($Step.Contents | ForEach-Object { New-KeptEnvelope $_ }) }
@@ -150,9 +203,21 @@ Describe 'Plain runs' {
     It 'names the hashes that are vouched for and stand in the history, or leaves them to the caller' {
         $item = New-Item -History @($e1, $e2) -Server $e2 -State (New-State $e1) -Held $x
         $item.Vouched = 'elsewhere', 'hash-1'
-        (Get-StrongboxSyncStep -Item $item).State.After.vouchedThere | Should -Be 'hash-1'
+        (Get-Story $item).Steps[0].State.After.vouchedThere | Should -Be 'hash-1'
         $item.Vouched = $null
-        (Get-StrongboxSyncStep -Item $item).State.After.vouchedThere | Should -Be $null
+        (Get-Story $item).Steps[0].State.After.vouchedThere | Should -Be $null
+    }
+
+    It 'says whether the manifest had an entry, with and without a value' {
+        foreach ($held in $x, $null) {
+            foreach ($hasEntry in $true, $false) {
+                $item = New-Item -History @($e1, $e2) -Server $e2 -State (New-State $e1) -Held $held
+                $item.HasEntry = $hasEntry
+                $story = Get-Story $item
+                $story.Names | Should -Be 'plan done'
+                $story.Steps[0].Manifest.HadEntry | Should -Be $hasEntry
+            }
+        }
     }
 
     It 'compares ordinally in <Culture>' -ForEach @{ Culture = 'tr-TR' }, @{ Culture = 'en-US' } {
@@ -215,6 +280,79 @@ Describe 'Items that wait' {
         (Get-StrongboxSyncStep -Item $item).Reason | Should -BeLike 'History was not read*'
     }
 
+    It 'waits and names <Part>.<Name> when it is left out' -ForEach @(
+        foreach ($name in 'ItemId', 'State', 'Records', 'Conflict', 'Held', 'HasEntry', 'Server', 'History', 'Tries', 'Answered', 'Vouched', 'Steps') {
+            @{ Part = 'Item'; Name = $name; From = { $item } }
+        }
+        foreach ($name in 'revision', 'envelopeHash', 'maker', 'updatedAt', 'vouchedThere', 'deleted', 'base', 'valueBase', 'seen') {
+            @{ Part = 'State'; Name = $name; From = { $item.State } }
+        }
+        foreach ($name in 'recordId', 'action', 'basedOn', 'basedOnHash', 'after', 'IsPick', 'content', 'before', 'settles', 'alsoKeep') {
+            @{ Part = 'Record'; Name = $name; From = { $item.Records[0] } }
+        }
+        foreach ($name in 'comparedWith', 'inForce', 'server', 'kept') { @{ Part = 'Conflict'; Name = $name; From = { $item.Conflict } } }
+        foreach ($name in 'id', 'madeAt', 'origin', 'content') { @{ Part = 'Conflict.kept'; Name = $name; From = { $item.Conflict.kept[0] } } }
+        foreach ($name in 'EnvelopeHash', 'RecordIds') { @{ Part = 'Answered'; Name = $name; From = { $item.Answered } } }
+        foreach ($name in 'Revision', 'EnvelopeHash', 'Opens', 'Counts', 'Settles', 'Maker', 'UpdatedAt', 'Content') { @{ Part = 'Server'; Name = $name; From = { $item.Server } } }
+        foreach ($name in 'Revision', 'EnvelopeHash', 'Kind', 'RecordId', 'Settles', 'Opens', 'Counts', 'Content') { @{ Part = 'History'; Name = $name; From = { $item.History[1] } } }
+        @{ Part = 'History'; Name = 'Choices'; From = { $item.History[2] } }
+    ) {
+        $current = New-Envelope 2 $y
+        $item = New-Item -History @($e1, (New-Envelope 2 $y), (New-ConflictEnvelope $x)) -Server $current -State (New-State $e1) -Held $z `
+            -Conflict (New-Conflict $x @(New-Kept k $w) k 1L) -Records (New-Record r1 $z $x $e1 -Pick -Settles $z.Base, $x.Base -AlsoKeep $x)
+        $item.Answered = [pscustomobject]@{ EnvelopeHash = 'hash-9'; RecordIds = @('r1') }
+        (Get-StrongboxSyncStep -Item $item).Step | Should -Be 'plan'
+        (. $From).PSObject.Properties.Remove($Name)
+        $step = Get-StrongboxSyncStep -Item $item
+        $step.Step | Should -Be 'wait'
+        $step.Reason | Should -BeLike "*$Part*$Name*"
+    }
+
+    It 'waits when an accepted envelope lacks its <Name>' -ForEach @{ Name = 'Maker' }, @{ Name = 'UpdatedAt' } {
+        $mine = New-Envelope 2 $y r1
+        $mine.PSObject.Properties.Remove($Name)
+        $current = New-Envelope 3 $z
+        $step = Get-StrongboxSyncStep -Item (New-Item -History @($e1, $mine, $current) -Server $current -State (New-State $e1) -Held $y -Records (New-Record r1 $y $x $e1))
+        $step.Step | Should -Be 'wait'
+        $step.Reason | Should -BeLike "*$Name*"
+    }
+
+    It 'waits when <Name> is not what it has to be' -ForEach @(
+        @{ Name = 'Steps'; Break = { $item.Steps = '100' } }
+        @{ Name = 'Tries'; Break = { $item.Tries = $null } }
+        @{ Name = 'HasEntry'; Break = { $item.HasEntry = $null } }
+        @{ Name = 'ItemId'; Break = { $item.ItemId = $null } }
+        @{ Name = 'Records'; Break = { $item.Records = $null } }
+        @{ Name = 'State.seen'; Break = { $item.State.seen = $null } }
+        @{ Name = 'Conflict.kept'; Break = { $item.Conflict = New-Conflict $x @(); $item.Conflict.kept = $null } }
+        @{ Name = 'RecordIds'; Break = { $item.Answered = @{ EnvelopeHash = 'hash-2'; RecordIds = $null } } }
+        @{ Name = 'alsoKeep'; Break = { $item.Records = @(New-Record r1 $z $x $e1 -Pick); $item.Records[0].alsoKeep = $null } }
+        @{ Name = 'settles'; Break = { $item.Records = @(New-Record r1 $z $x $e1 -Pick); $item.Records[0].settles = $null } }
+    ) {
+        $item = New-Item -History @($e1, $e2) -Server $e2 -State (New-State $e1) -Held $x
+        . $Break
+        $step = Get-StrongboxSyncStep -Item $item
+        $step.Step | Should -Be 'wait'
+        $step.Reason | Should -BeLike "*$Name*"
+    }
+
+    It 'waits for a null among <Name>' -ForEach @(
+        @{ Name = 'Records'; Break = { $item.Records = @($null) } }
+        @{ Name = 'Vouched'; Break = { $item.Vouched = @($null) } }
+        @{ Name = 'Answered.RecordIds'; Break = { $item.Answered = @{ EnvelopeHash = 'hash-2'; RecordIds = @($null) } } }
+        @{ Name = 'Settles'; Break = { $item.History[1].Settles = @($null) } }
+        @{ Name = 'Settles'; Break = { $item.Server.Settles = @($null); $item.Answered = @{ EnvelopeHash = 'hash-2'; RecordIds = @('r1') } } }
+        @{ Name = 'State.seen'; Break = { $item.State.seen = @($null) } }
+        @{ Name = 'Conflict.kept'; Break = { $item.Conflict = New-Conflict $x @($null) } }
+        @{ Name = 'History'; Break = { $item.History = @($null) } }
+    ) {
+        $item = New-Item -History @($e1, (New-Envelope 2 $y)) -Server (New-Envelope 2 $y) -State (New-State $e1) -Held $x
+        . $Break
+        $step = Get-StrongboxSyncStep -Item $item
+        $step.Step | Should -Be 'wait'
+        $step.Reason | Should -BeLike "*$Name*"
+    }
+
     It 'throws for a content without a base in <Name>' -ForEach @(
         @{ Name = 'the vault'; Break = { $args[0].Held = [pscustomobject]@{ Base = $null; ValueBase = 'v'; IsRemoval = $false; HasForm = $true } } }
         @{ Name = 'a record'; Break = { $args[0].Records = @(New-Record r1 ([pscustomobject]@{ Base = ''; ValueBase = 'v'; IsRemoval = $false; HasForm = $true }) $null $null) } }
@@ -259,6 +397,16 @@ Describe 'Accepted records' {
         $story.Names | Should -Be 'plan done'
         $story.Item.State.revision | Should -Be 3
         @($story.Item.State.seen.revision) | Should -Be 3, 2
+    }
+
+    It 'does not lower the last seen where the server went back below it, so that the newer value of the device stays in force' {
+        $lost = New-Envelope 5 $w
+        $current = New-Envelope 3 $z
+        $history = $e1, (New-Envelope 2 $y r1), (New-KeptEnvelope $w), $current
+        $story = Get-Story (New-Item -History $history -Server $current -State (New-State $lost @($e1, $lost)) -Held $w -Records (New-Record r1 $y $x $e1))
+        Get-KeptBase $story.Item | Should -Be $w.Base
+        $story.Item.Conflict.inForce | Should -Be $w.Base
+        $story.Item.Held.Base | Should -Be $w.Base
     }
 
     It 'lets an accepted record go only when its before and its alsoKeep are safe' {
@@ -318,6 +466,26 @@ Describe 'Known contents' {
         $story.Names | Should -Be 'plan done'
         $story.Steps[0].Conflict.IsChanged | Should -BeFalse
         $story.Item.Held.Base | Should -Be $y.Base
+    }
+
+    It 'knows a value with other notes that <Name>, and opens no conflict over it' -ForEach @(
+        @{ Name = 'stands in the open conflict'; Kept = 'z'; Make = { New-Item -History @($e2) -Server $e2 -State (New-State $e2) -Held (New-Content z other) -Conflict (New-Conflict $y @(New-Kept k $z) 'server' 2L) } }
+        @{ Name = 'stands in an open record'; Kept = 'z', 'y'; Make = {
+                $records = (New-Record r1 $y (New-Content z other) $e1), (New-Record r2 $z $y $e1 -After r1)
+                New-Item -History @($e1, (New-Envelope 2 $w)) -Server (New-Envelope 2 $w) -State (New-State $e1) -Held $z -Records $records
+            }
+        }
+        @{ Name = 'stands in seen, whose envelope is there and does not open'; Kept = @(); Make = {
+                $shut = New-Envelope 1 $null
+                $shut.Opens = $false
+                New-Item -History @($shut, $e2) -Server $e2 -State (New-State $e2 @($e1, $e2)) -Held (New-Content x other)
+            }
+        }
+    ) {
+        $story = Get-Story (& $Make)
+        $story.Names | Should -Be 'keep-in-history plan done'
+        $story.Steps[0].Contents.Base | Should -BeLike 'base-*-other'
+        @(Get-KeptBase $story.Item) -join ' ' | Should -Be (@($Kept | ForEach-Object { "base-$_-" }) -join ' ')
     }
 
     It 'does not know a content of an envelope that does not open' {
@@ -467,6 +635,11 @@ Describe 'What a device holds in the end' {
     It 'keeps what it holds where the server has nothing and no kept value is in force' {
         (Get-Story (New-Item -Held $x -Conflict (New-Conflict $null @((New-Kept k $x), (New-Kept l $z)) 'server' 0L))).Item.Held.Base | Should -Be $x.Base
     }
+
+    It 'needs no kept envelope for other notes that it keeps holding where the server has nothing' {
+        $story = Get-Story (New-Item -History @(New-KeptEnvelope $x) -Held (New-Content x other))
+        $story.Names | Should -Be 'done'
+    }
 }
 
 Describe 'In force' {
@@ -496,6 +669,44 @@ Describe 'In force' {
         $story = Get-Story (New-Item -Held $w -Conflict (New-Conflict $null @(New-Kept k $z) k 0L))
         Get-KeptBase $story.Item | Should -Be $w.Base, $z.Base
         $story.Item.Held.Base | Should -Be $w.Base
+        $story.Names | Should -Be 'plan done'
+        $story.Steps[0].Vault.IsChanged | Should -BeFalse
+    }
+
+    It 'is the record on a rewound item, and nothing that the device does not hold because of it (<Name>)' -ForEach @(
+        @{ Name = 'a lower revision, and the history has the last seen'; Now = 1; Last = 5; IsThere = $true; Open = $false }
+        @{ Name = 'a higher revision, and the history lacks the last seen'; Now = 3; Last = 2; IsThere = $false; Open = $false }
+        @{ Name = 'a record that joins an open conflict'; Now = 1; Last = 5; IsThere = $false; Open = $true }
+        @{ Name = 'a server that has nothing'; Now = 0; Last = 5; IsThere = $false; Open = $false }
+    ) {
+        $last = New-Envelope $Last $gone
+        $server = $Now ? (New-Envelope $Now $x) : $null
+        $history = @($server; if ($IsThere) { $last }).Where{ $_ }
+        foreach ($held in $null, $w) {
+            # The write of the record was refused, or another value was written past Strongbox after it.
+            $item = New-Item -History $history -Server $server -State (New-State $last) -Held $held -Records (New-Record r1 $y $null $last)
+            if ($Open) { $item.Conflict = New-Conflict $x @(New-Kept k $z) 'server' 5L }
+            $story = Get-Story $item
+            $expected = @(if ($held) { $w.Base }; $y.Base; if ($Open) { $z.Base })
+            if (-not $Now -and $held) {
+                # Past Strongbox where the server has nothing: the newest is in force.
+                $story.Item.Conflict.inForce | Should -Be $w.Base
+            }
+            else {
+                $story.Item.Conflict.inForce | Should -Be $y.Base
+                $story.Item.Held.Base | Should -Be $y.Base
+            }
+            Get-KeptBase $story.Item | Should -Be $expected
+            [long]$story.Item.State.revision | Should -Be $Now
+        }
+    }
+
+    It 'stays what it was when a rewound item finds what the device holds among the kept values' {
+        $lost = New-Envelope 5 $w
+        $conflict = New-Conflict $x @((New-Kept new $z), (New-Kept old $w)) new 5L
+        $story = Get-Story (New-Item -History @($e1) -Server $e1 -State (New-State $lost @($e1, $lost)) -Held $w -Conflict $conflict)
+        $story.Item.Conflict.inForce | Should -Be 'new'
+        $story.Item.Held.Base | Should -Be $z.Base
     }
 
     It 'is the content of the server again when the kept value in force closes, though an older one stays open' {
@@ -564,6 +775,24 @@ Describe 'Kept values that close, and those that stay' {
         $story.Item.Conflict.kept[0].madeAt | Should -Be 'time'
     }
 
+    It 'closes nothing by picks without a mark on a rewound item either' {
+        $lost = New-Envelope 5 $w
+        $pick = New-Envelope 2 $y r9 $z.Base
+        $item = New-Item -History @($e1, (New-KeptEnvelope $z), $pick) -Server $pick -State (New-State $lost @($e1, $lost)) -Held $y -Conflict (New-Conflict $w @(New-Kept k $z) 'server' $null)
+        $story = Get-Story $item
+        Get-KeptBase $story.Item | Should -Contain $z.Base
+        $story.Item.Conflict.comparedWith | Should -Be 2
+        # The record that joins asks for the mark too.
+        $item.Records = @(New-Record r1 $y $w $lost)
+        Get-KeptBase (Get-Story $item).Item | Should -Contain $z.Base
+    }
+
+    It 'counts the highest of several revisions that settle one content' {
+        $top = New-Envelope 5 $y r8 $z.Base
+        $item = New-Item -History @($e2, (New-KeptEnvelope $z), (New-Envelope 3 $x r9 $z.Base), $top) -Server $top -State (New-State $top) -Held $y -Conflict (New-Conflict $y @(New-Kept k $z) 'server' 4L)
+        (Get-Story $item).Item.Conflict | Should -BeNullOrEmpty
+    }
+
     It 'starts the mark at the revision of the server, and at 0 where it has nothing' {
         (Get-Story (New-Item -History @($e2) -Server $e2 -State (New-State $e2) -Held $w)).Item.Conflict.comparedWith | Should -Be 2
         (Get-Story (New-Item -Held $w)).Item.Conflict.comparedWith | Should -Be 0
@@ -598,6 +827,9 @@ Describe 'Kept values that close, and those that stay' {
         $story.Item.Conflict.inForce | Should -Be 'k'
         $story.Item.Conflict.server.Base | Should -Be $w.Base
         Get-KeptBase (Get-Story (New-Item -History @($e2, $e3) -Server $e3 -State (New-State $e3) -Held $z -Conflict $conflict)).Item | Should -Be $z.Base
+        # A removal there holds no value, so nothing of it is kept.
+        $conflict = New-Conflict $gone @(New-Kept k $z) k 2L
+        Get-KeptBase (Get-Story (New-Item -History @($e3) -Server $e3 -State (New-State $e3) -Held $z -Conflict $conflict)).Item | Should -Be $z.Base
     }
 
     It 'keeps the last content the device had on a rewound item, and a removal it had seen' {
@@ -678,6 +910,40 @@ Describe 'A content without the form' {
         (Get-Story $item).Names | Should -Be 'wait'
     }
 
+    It 'is not among the kept envelopes, and nothing follows, when it is <Name>' -ForEach @(
+        @{ Name = 'in the vault, a known value with other notes'; Make = { New-Item -History @($e1) -Server $e1 -State (New-State $e1) -Held $edited } }
+        @{ Name = 'the before of a record that is equal'; Make = { New-Item -History @($e1, $e2) -Server $e2 -State (New-State $e1) -Held $y -Records (New-Record r1 $y $edited $e1) } }
+        @{ Name = 'the before of a record that joins'; Make = { New-Item -History @($e1, $e2) -Server $e2 -State (New-State $e2) -Held $z -Conflict (New-Conflict $y @(New-Kept k $w) 'server' 2L) -Records (New-Record r1 $z $edited $e2) } }
+        @{ Name = 'the before of a record that conflicts'; Make = { New-Item -History @($e1, $e2) -Server $e2 -State (New-State $e1) -Held $z -Records (New-Record r1 $z $edited $e1) } }
+        @{ Name = 'the before of an accepted record'; Make = { New-Item -History @($e1, (New-Envelope 2 $y r1)) -Server (New-Envelope 2 $y r1) -State (New-State $e1) -Held $y -Records (New-Record r1 $y $edited $e1) } }
+        @{ Name = 'the content of a settled record'; Make = {
+                $answer = New-Envelope 2 $y '' $edited.Base
+                $item = New-Item -History @($e1, $answer) -Server $answer -State (New-State $e1) -Held $y -Records (New-Record r1 $edited $x $e1)
+                $item.Answered = [pscustomobject]@{ EnvelopeHash = 'hash-2'; RecordIds = @('r1') }
+                $item
+            }
+        }
+        @{ Name = 'a value that an accepted pick did not choose'; Make = {
+                $record = New-Record r1 $y $x $e1 -Pick -Settles $y.Base, $edited.Base -AlsoKeep $edited
+                New-Item -History @($e1, (New-Envelope 2 $y r1)) -Server (New-Envelope 2 $y r1) -State (New-State $e1) -Held $y -Records $record
+            }
+        }
+        @{ Name = 'the side of the server in a conflict'; Make = {
+                New-Item -History @($e1) -Server $e1 -State (New-State $e1) -Held (New-Content x other) -Conflict (New-Conflict $big @(New-Kept k $z) 'server' 1L)
+            }
+        }
+    ) {
+        $edited = New-Content x edited $false
+        $story = Get-Story (& $Make)
+        $story.Names | Should -Be 'wait'
+        $story.Last.Reason | Should -BeLike '*cannot be sent*'
+    }
+
+    It 'stops a pick that has it among the values that were not picked' {
+        $record = New-Record r1 $y $x $e1 -Pick -Settles $y.Base, $big.Base -AlsoKeep $big
+        (Get-Story (New-Item -History @($e1) -Server $e1 -State (New-State $e1) -Held $y -Records $record)).Names | Should -Be 'wait'
+    }
+
     It 'goes into the conflict when it is written over, and sets and removals still join there' {
         $story = Get-Story (New-Item -History @($e1) -Server $e1 -State (New-State $e1) -Held $big)
         $story.Names | Should -Be 'plan wait'
@@ -706,6 +972,7 @@ Describe 'Long lists' {
         $step.Step | Should -Be 'plan'
         $step.Conflict.After.kept.Count | Should -Be 1001
         $watch.Elapsed.TotalSeconds | Should -BeLessThan 20
+        Assert-Carried $item $step
     }
 }
 
@@ -795,7 +1062,7 @@ Describe 'Get-StrongboxPlanState' {
         }
         $script:is = [pscustomobject]@{
             vaultId = 'vault-1'; vault = $vaultOld; manifest = @{ purpose = 'mail' }; conflict = $null; state = @{ revision = 1L; seen = @() }
-            records = @(@{ recordId = 'r1'; basedOn = 1L; basedOnHash = 'h1' }, @{ recordId = 'r2'; basedOn = 1L; basedOnHash = 'h1'; after = 'r1' })
+            records = @(@{ recordId = 'r1'; basedOn = 1L; basedOnHash = 'h1'; after = $null }, @{ recordId = 'r2'; basedOn = 1L; basedOnHash = 'h1'; after = 'r1' })
         }
     }
 
@@ -825,12 +1092,12 @@ Describe 'Get-StrongboxPlanState' {
     }
 
     It 'drops a plan when <Name>' -ForEach @(
-        @{ Name = 'the vault holds another value'; Break = { $is.vault = @{ value = 'three' } } }
+        @{ Name = 'the vault holds another value'; Break = { $is.vault = @{ value = 'three'; notes = $null } } }
         @{ Name = 'the vault holds the value with other notes'; Break = { $is.vault = @{ value = 'one'; notes = @{ owner = 'eve' } } } }
         @{ Name = 'the vault holds the new value with other notes'; Break = { $is.vault = @{ value = 'two'; notes = @{ owner = 'eve' } } } }
-        @{ Name = 'the vault holds the value before without its notes'; Break = { $is.vault = @{ value = 'one' } } }
+        @{ Name = 'the vault holds the value before without its notes'; Break = { $is.vault = @{ value = 'one'; notes = $null } } }
         @{ Name = 'the vault holds nothing'; Break = { $is.vault = $null } }
-        @{ Name = 'the vault holds a value that differs in case'; Break = { $is.vault = @{ value = 'TWO' } } }
+        @{ Name = 'the vault holds a value that differs in case'; Break = { $is.vault = @{ value = 'TWO'; notes = $null } } }
         @{ Name = 'the manifest was edited'; Break = { $is.manifest = @{ purpose = 'else' } } }
         @{ Name = 'the entry is new and the value old'; Break = { $is.manifest = @{ purpose = 'post' } } }
         @{ Name = 'the conflict is another'; Break = { $is.conflict = @{ inForce = 'k'; kept = @(@{ id = 'k'; content = @{ base = 'B' } }) } } }
@@ -838,16 +1105,64 @@ Describe 'Get-StrongboxPlanState' {
         @{ Name = 'the last seen is gone'; Break = { $is.state = $null } }
         @{ Name = 'a record is based on something else'; Break = { $is.records[1].basedOnHash = 'h3' } }
         @{ Name = 'a record that stays is gone'; Break = { $is.records = @($is.records[0]) } }
-        @{ Name = 'there is a record it does not know'; Break = { $is.records += @{ recordId = 'r3'; basedOn = 0L } } }
+        @{ Name = 'there is a record it does not know'; Break = { $is.records += @{ recordId = 'r3'; basedOn = 0L; basedOnHash = $null; after = $null } } }
         @{ Name = 'it is of another vault'; Break = { $is.vaultId = 'vault-2' } }
         @{ Name = 'it does not write the vault, and notes there are gone'; Break = {
                 $plan.parts.vault.after = $vaultOld
                 $plan.parts.manifest.after = $plan.parts.manifest.before
-                $is.vault = @{ value = 'one' }
+                $is.vault = @{ value = 'one'; notes = $null }
             }
         }
     ) {
         . $Break
         Get-StrongboxPlanState -Plan $plan -Held $is | Should -Be 'drop'
+    }
+
+    It 'takes the state and the conflict as their files hold them' {
+        $plan.parts.conflict.before = @{ inForce = 'k'; kept = @(@{ id = 'k'; content = @{ base = 'a' } }) }
+        $is.state = @{ itemId = 'item-1'; internalName = 'made.up'; revision = 1; seen = @() }
+        $is.conflict = @{ format = 1; itemId = 'item-1'; internalName = 'made.up'; foundAt = 'time'; inForce = 'k'; kept = @(@{ id = 'k'; content = @{ base = 'a' } }) }
+        Get-StrongboxPlanState -Plan $plan -Held $is | Should -Be 'carry'
+        # Only at the top, and no other field.
+        $is.conflict.kept[0].itemId = 'item-1'
+        Get-StrongboxPlanState -Plan $plan -Held $is | Should -Be 'drop'
+        $is.conflict.kept[0].Remove('itemId')
+        $is.conflict.comparedWith = 2
+        Get-StrongboxPlanState -Plan $plan -Held $is | Should -Be 'drop'
+    }
+
+    It 'throws and names <Name> when it is left out' -ForEach @(
+        foreach ($name in 'vaultId', 'vault', 'manifest', 'conflict', 'state', 'records') { @{ Name = "Held.$name"; Field = $name; From = { $is } } }
+        foreach ($name in 'vaultId', 'parts') { @{ Name = "Plan.$name"; Field = $name; From = { $plan } } }
+        foreach ($name in 'vault', 'manifest', 'conflict', 'state', 'records') { @{ Name = "Plan.parts.$name"; Field = $name; From = { $plan.parts } } }
+        foreach ($name in 'before', 'after') {
+            @{ Name = "Plan.parts.vault.$name"; Field = $name; From = { $plan.parts.vault } }
+            @{ Name = "Plan.parts.manifest.$name"; Field = $name; From = { $plan.parts.manifest } }
+            @{ Name = "Plan.parts.conflict.$name"; Field = $name; From = { $plan.parts.conflict } }
+            @{ Name = "Plan.parts.state.$name"; Field = $name; From = { $plan.parts.state } }
+            @{ Name = "Plan.parts.records.$name"; Field = $name; From = { $plan.parts.records[0] } }
+        }
+        foreach ($name in 'recordId', 'basedOn', 'basedOnHash', 'after') { @{ Name = "Held.records.$name"; Field = $name; From = { $is.records[1] } } }
+        foreach ($name in 'value', 'notes') {
+            @{ Name = "Held.vault.$name"; Field = $name; From = { $is.vault } }
+            @{ Name = "Plan.parts.vault.after.$name"; Field = $name; From = { $plan.parts.vault.after } }
+        }
+    ) {
+        $from = . $From
+        if ($from -is [hashtable]) { $from.Remove($Field) } else { $from.PSObject.Properties.Remove($Field) }
+        { Get-StrongboxPlanState -Plan $plan -Held $is } | Should -Throw -ErrorId 'StrongboxSyncInputUnfit*' -ExpectedMessage "*$Name*"
+    }
+
+    It 'throws for a vaultId, records or a list of records that are null' {
+        $plan.vaultId = $is.vaultId = $null
+        { Get-StrongboxPlanState -Plan $plan -Held $is } | Should -Throw -ErrorId 'StrongboxSyncInputUnfit*'
+        $plan.vaultId = $is.vaultId = 'vault-1'
+        foreach ($none in $null, @($null)) {
+            $is.records = $none
+            { Get-StrongboxPlanState -Plan $plan -Held $is } | Should -Throw -ErrorId 'StrongboxSyncInputUnfit*' -ExpectedMessage '*Held.records*'
+        }
+        $is.records = @()
+        $plan.parts.records = $null
+        { Get-StrongboxPlanState -Plan $plan -Held $is } | Should -Throw -ErrorId 'StrongboxSyncInputUnfit*' -ExpectedMessage '*Plan.parts.records*'
     }
 }
