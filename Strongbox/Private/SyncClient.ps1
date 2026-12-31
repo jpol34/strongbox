@@ -63,20 +63,25 @@ function Read-StrongboxSyncPages {
         Reads all pages of a route and returns Status and Entries.
     .DESCRIPTION
         Entries is null when Status is not 200. Throws StrongboxNoAnswer when the pages do not come
-        whole, so a part is never taken for everything.
+        whole, so a part is never taken for everything. A 403 here always means stopped.
+    .PARAMETER Before
+        Called before each page. What it throws ends the reading, so a run can break off for one that
+        waits, also when a server names new pages without end.
     #>
     param(
         [Parameter(Mandatory)] [string] $Path,
         [Parameter(Mandatory)] [ValidateSet('items', 'entries', 'conflicts')] [string] $Field,
         [Parameter(Mandatory)] [AllowEmptyString()] [string] $ServerUrl,
         # Untyped, because PowerShell's own conversion error would show the token.
-        [Parameter(Mandatory)] $Token
+        [Parameter(Mandatory)] $Token,
+        [scriptblock] $Before
     )
     $ErrorActionPreference = 'Stop'
     $entries = [System.Collections.Generic.List[object]]::new()
     $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
     $page = $Path
     while ($true) {
+        if ($Before) { $null = & $Before }
         $answer = Invoke-StrongboxSyncRequest -Method GET -Path $page -ServerUrl $ServerUrl -Token $Token
         if ($answer.Status -ne 200) { return [pscustomobject]@{ Status = $answer.Status; Entries = $null } }
 

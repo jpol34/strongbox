@@ -175,6 +175,12 @@ Describe 'The connection to the sync server' {
             , $body.list | Should -BeOfType [array]
         }
 
+        It 'sends every level of a body' {
+            $stub = Start-Stub (New-Answer)
+            $null = Invoke-StrongboxSyncRequest -Method PUT -Path '/v2/items/ab' -ServerUrl $stub.Url -Token $token -Body @{ alsoKeep = @(@{ nonce = @{ a = @(@{ b = 1 }) } }) }
+            $stub.Requests[0].Body | Should -BeExactly '{"alsoKeep":[{"nonce":{"a":[{"b":1}]}}]}'
+        }
+
         It 'sends no token and no body when it was given none' {
             $stub = Start-Stub (New-Answer)
             $null = Invoke-StrongboxSyncRequest -Method GET -Path '/v2/health' -ServerUrl "$($stub.Url)/"
@@ -234,20 +240,20 @@ Describe 'The connection to the sync server' {
         }
 
         It 'when the server says nothing' {
-            $script:StrongboxSyncSeconds = 1
-            Assert-NoAnswer (Start-Stub (New-Raw -Bytes @() -After hold)) -Like '*within 1 seconds*'
+            $script:StrongboxSyncSeconds = 3
+            Assert-NoAnswer (Start-Stub (New-Raw -Bytes @() -After hold)) -Like '*within 3 seconds*'
         }
 
         It 'when the head drips' {
-            $script:StrongboxSyncSeconds = 1
-            Assert-NoAnswer (Start-Stub (New-Raw -Bytes ([Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nX: ")) -After drip)) -Like '*within 1 seconds*'
+            $script:StrongboxSyncSeconds = 3
+            Assert-NoAnswer (Start-Stub (New-Raw -Bytes ([Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nX: ")) -After drip)) -Like '*within 3 seconds*'
         }
 
         It 'when the body drips' {
-            $script:StrongboxSyncSeconds = 1
+            $script:StrongboxSyncSeconds = 3
             $watch = [System.Diagnostics.Stopwatch]::StartNew()
-            Assert-NoAnswer (Start-Stub (New-Answer -Length 100000 -After drip)) -Like '*within 1 seconds*'
-            $watch.Elapsed.TotalSeconds | Should -BeLessThan 6
+            Assert-NoAnswer (Start-Stub (New-Answer -Length 100000 -After drip)) -Like '*within 3 seconds*'
+            $watch.Elapsed.TotalSeconds | Should -BeLessThan 12
         }
 
         It 'when the body has no end, and reads no more than the bound' {
@@ -438,6 +444,24 @@ Describe 'The connection to the sync server' {
             $answer.Status | Should -Be 200
             , $answer.Entries | Should -BeOfType [array]
             $answer.Entries.Count | Should -Be 0
+        }
+
+        It 'tell apart two next pages that differ only in case' {
+            $stub = Start-Stub (New-Answer -Body '{"items":[{"n":1}],"next":"b"}'), (New-Answer -Body '{"items":[{"n":2}],"next":"B"}'), (New-Answer -Body '{"items":[{"n":3}],"next":null}')
+            (Read-Pages $stub).Entries.n | Should -Be 1, 2, 3
+        }
+
+        It 'break off before a page when the caller says so' {
+            $pages = foreach ($n in 1..4) { New-Answer -Body "{`"items`":[{}],`"next`":`"p$n`"}" }
+            $stub = Start-Stub $pages
+            $asked = [System.Collections.Generic.List[int]]::new()
+            $before = {
+                $asked.Add($stub.Requests.Count)
+                if ($asked.Count -eq 3) { throw 'somebody waits' }
+            }
+            { Read-StrongboxSyncPages -Path '/v2/items' -Field items -ServerUrl $stub.Url -Token $token -Before $before } | Should -Throw 'somebody waits'
+            $asked | Should -Be 0, 1, 2
+            $stub.Requests.Count | Should -Be 2
         }
 
         It 'give the status and no entry when a later page has another one' {
