@@ -20,13 +20,20 @@ function Get-StrongboxSyncFirstRefusal {
     Get-StrongboxSyncFailureAnswer -DbPath $Request.DbPath -Call $Request.Call -Now $Request.Now
 }
 
+function Test-StrongboxSyncListReadable {
+    # The server reads its stored list as a RequestBody. A list that this one refuses could never be replaced.
+    param([string] $List)
+    -not [Strongbox.Sync.RequestBody]::new([Convert]::FromBase64String($List)).Refused
+}
+
 function Save-StrongboxSyncFirstAnswer {
     param($Request)
     $body = [Strongbox.Sync.RequestBody]::new($Request.Call.Body).Texts('list', 'signature')
     if (-not $body) { return New-StrongboxSyncAnswer 400 'bad-request' }
     $found = Test-StrongboxList -List $body.list -Signature $body.signature
     $list = $found.Content
-    if (-not $found.Right -or $list.version -ne 1 -or $list.members.Count -ne 1 -or $list.former.Count -or $list.vouched.Count) {
+    if (-not $found.Right -or $list.version -ne 1 -or $list.members.Count -ne 1 -or $list.former.Count -or $list.vouched.Count -or
+        -not (Test-StrongboxSyncListReadable $body.list)) {
         return New-StrongboxSyncAnswer 400 'bad-request'
     }
     $saved = Save-StrongboxSyncFirstList -DbPath $Request.DbPath -List ([Convert]::FromBase64String($body.list)) -Signature $body.signature `
@@ -59,7 +66,7 @@ function Save-StrongboxSyncListAnswer {
     if ($found.Fault -ceq 'not-signed') { return New-StrongboxSyncAnswer 401 'unauthorized' }
     if ($null -ne $body.madeFrom -and -not (Test-StrongboxListText $body.madeFrom hash)) { return New-StrongboxSyncAnswer 400 'bad-request' }
     if ($found.Fault -ceq 'too-many-devices') { return New-StrongboxSyncAnswer 409 'too-many-devices' }
-    if (-not $found.Right) { return New-StrongboxSyncAnswer 400 'bad-request' }
+    if (-not $found.Right -or -not (Test-StrongboxSyncListReadable $body.list)) { return New-StrongboxSyncAnswer 400 'bad-request' }
 
     $saved = Save-StrongboxSyncNextList -DbPath $Request.DbPath -List ([Convert]::FromBase64String($body.list)) -Signature $body.signature `
         -ListHash $found.ListHash -Version $found.Content.version -Members $found.Content.members -MadeFrom $body.madeFrom

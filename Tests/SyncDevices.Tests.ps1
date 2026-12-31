@@ -457,6 +457,21 @@ Describe 'PUT /v2/list' {
         Assert-Answer (Send PUT '/v2/list' -Body ($Body ?? $Text) -NoToken) 400 'bad-request'
         Get-Stored failures | Should -Be 0
     }
+    It 'takes no list with half of a surrogate pair in <Where>, which would be the last one' -ForEach @(
+        @{ Where = 'a text'; More = 'made-1' }
+        @{ Where = 'a name'; More = @{ 'made-1' = 1 } }
+    ) {
+        function New-Broken([long] $Version) {
+            $list = New-Signed $Version 1 -Edit { $l.more = $More }
+            New-SignedText ([System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($list.Body.list)).Replace('made-1', '\ud800'))
+        }
+        Clear-Server $server
+        Assert-Answer (Send-First (New-Broken 1).Body) 400 'bad-request'
+        Reset-Vault 1 | Out-Null
+        Assert-Answer (Send-List (New-Broken 2)) 400 'bad-request'
+        $next = New-Signed 2 1, 2
+        Assert-Stored (Send-List $next) $next
+    }
     It 'ends at the first field whose name is no text' {
         # A body with 90,000 such names comes from a stranger and may cost no more than one with as many good names.
         $times = foreach ($name in '\ud800', 'made-1') {
