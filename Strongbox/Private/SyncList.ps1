@@ -213,7 +213,8 @@ function New-StrongboxListContent {
         and vouchedThere. It has to be given when a member goes, also one that is former here and still on the list.
     .PARAMETER Kept
         What the device keeps. It has to hold all that the list brings, so Resolve-StrongboxTrust is called first. This
-        function throws when a device or the vault key of the list itself is missing, and does not see an older key.
+        function throws when a device is missing or no vault key has the version of the list as its epoch. Only
+        Resolve-StrongboxTrust tells two keys of one epoch apart, and only it sees that an older key is missing.
     .PARAMETER Add
         The device to add, with deviceId, name, publicKey, signingKey and tokenHash.
     #>
