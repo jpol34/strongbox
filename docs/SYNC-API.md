@@ -57,7 +57,7 @@ An error answer is `{ "error": "<word>" }` and holds no other detail, but for th
 | 503 | `busy` | The database stayed busy for 5 seconds, or the server holds as many requests as it can, see "Limits". Nothing was stored |
 | 507 | `no-room` | The device has used up its room. Nothing was stored |
 
-Checks run in the order 409 of `POST /v2/first`, 401 or 429, 403 `stopped`, 413, 400, 403 `forbidden`, 404, 409, 507. Before all of them come 400 for what is no HTTP request, and 503 when the server holds as many requests as it can. Two routes differ. `PUT /v2/list` needs no token and has its own order, which stands there. `POST /v2/first` answers a wrong signature with 400, because its sign-in is the admin token and the server knows no owner key yet.
+Checks run in the order 409 of `POST /v2/first`, 401 or 429, 403 `stopped`, 413, 400, 403 `forbidden`, 404, 409, 507. Before all of them come 400 for what is no HTTP request, and 503 when the server holds as many requests as it can. The 503 for an answer without room, see "Limits", comes last. Two routes differ. `PUT /v2/list` needs no token and has its own order, which stands there. `POST /v2/first` answers a wrong signature with 400, because its sign-in is the admin token and the server knows no owner key yet.
 
 A client tries 5xx, but not 507, again twice with growing pauses. No answer at all leaves open whether the request was stored, see "Lost answers".
 
@@ -624,7 +624,7 @@ Replaces the calling device's own health report.
 }
 ```
 
-`level` is `ok`, `note` or `bad`. The server can read this report, so no text in it holds a value, or the name or project of a secret. `recoveryFingerprint` is null on a device without a recovery key.
+`level` is `ok`, `note` or `bad`. The server can read this report, so no text in it holds a value, or the name or project of a secret. `recoveryFingerprint` is null on a device without a recovery key. The server stores these fields and no other. A field that is missing or of another type, and two checks of one name, in whatever case, give 400, because every device reads the report. So does a `deviceId` that is not the ID in the path. `at` and each `since` have exactly the form of the example, with whole seconds and `Z`, and name a time that exists. `since` is never null. The name and the text of a check can hold every control character but NUL, those that steer a terminal too, so whoever prints them masks these. The `name` of the report is what the device calls itself. The list says who it is.
 
 Answer 200: `{ "ok": true }`. Answer 403: the ID in the path is not the caller's.
 
@@ -632,7 +632,7 @@ Statuses: 200, 400, 401, 403, 413, 429, 500, 503.
 
 ### `GET /v2/status`
 
-The last report of each member that has sent one, the health file of the machine the server runs on, and in `stored` how much of its room the calling device has used. A device says so from 80 percent on. `server` is null when that file is missing or unreadable. No request body.
+The last report of each member that has sent one, the health file of the machine the server runs on, and in `stored` how much of its room the calling device has used. A device says so from 80 percent on. `server` is null when that file is missing or unreadable, has more than 1 MB (1,048,576 bytes) or lacks the form of the example. No request body.
 
 Answer 200:
 
@@ -885,7 +885,7 @@ Bounds:
 
 - A vault has at most ten members. Each time the owner key is typed, a list and its vault key are added for good. After the number of lists under "Making a list" none can be made that adds a device or changes nothing. Removals still fit, also one that brings in some 30 lists which the server had lost. From 900,000 bytes on, computed in the same way, a device that makes a list says how many bytes are left. The way out is a new vault.
 - When the disk of the server is full, everything that stores gives 500, a list too. Members can fill 100 MB for each ID there ever was, so the server needs a disk with more.
-- The server serves 800 connections at once, 20 of them for one address, and holds 64 MB of bodies, 12 MB of them for one address. The address is that of failed sign-ins. Beyond the 800, a connection waits, and when some hundred wait, one more gets none. Beyond the others, the answer is 503, and the body is not kept.
+- The server serves 800 connections at once, 20 of them for one address, and holds 64 MB of bodies, 12 MB of them for one address, and 64 MB of answers on their way, 12 MB of them for one address. The address is that of failed sign-ins. Beyond the 800, a connection waits, and when some hundred wait, one more gets none. Beyond the others, the answer is 503, and the body is not kept. Of the answers, only one to a `GET` with more than 16 KB counts and can become a 503. The answer to any other request is always sent, because the request may have stored something.
 - A head has 30 seconds to arrive, a body 120 seconds, and an answer 120 seconds to be read, with at most 30 seconds between two parts. After that the server closes the connection. It drops a request whose client closed the connection, or its own side of it, before a route began to work on it.
-- Whoever can reach the server can slow it down with requests, valid or not. It takes 40 addresses to use up its connections and 6 to use up its room for bodies, and devices wait or get 503 as long as that goes on. The 40 are for connections that stay. A connection that gets 503 because its address has its share can still last 2 seconds, so one address that opens hundreds each second can use them up too. An IPv6 address counts by its first 64 bits, and one home can have that many of them. The machine of the server reaches it without the proxy, so a list can be made there.
+- Whoever can reach the server can slow it down with requests, valid or not. It takes 40 addresses to use up its connections and 6 to use up its room for bodies, and devices wait or get 503 as long as that goes on. The 40 are for connections that stay. A connection that gets 503 because its address has its share can still last 2 seconds, so one address that opens hundreds each second can use them up too. The room for answers takes 6 addresses that read slowly, and the token of a member. A stopped member gets no large answer but the list, so its token is enough only when the list is large. As long as that goes on, devices get 503 for what has more than 16 KB. It ends within 120 seconds after a list removed that member. When the list itself has more than 16 KB, the removal can need the machine of the server, with the proxy stopped. An IPv6 address counts by its first 64 bits, and one home can have that many of them. The machine of the server reaches it without the proxy, so a list can be made there.
 - `CF-Connecting-IP` is believed as it comes, because only the proxy and programs on the same machine can reach the server. Such a program can get around the count of failed sign-ins.
