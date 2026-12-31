@@ -731,7 +731,7 @@ A record is a set, a removal or a **pick**, which decides a conflict. It is base
 | `conflict` | Both contents are kept, and a person picks. On a rewound item the server's revision becomes the last seen |
 | `ask-again` | The pick is not sent. Its values stay an open conflict, and the person is asked again |
 
-- While an item has an open conflict, a set or a removal joins it and is not sent.
+- While an item has an open conflict, a set or a removal joins it and is not sent. On a rewound item the server's revision becomes the last seen then too, because the record is the newer choice of the person.
 - Without a record, "same content" for a rewound item compares the server with what the device holds. Where the device holds no value, that is a removal if it last saw a tombstone. If the device merely lost the item, the server's value is put back.
 - A content that is missing, in a vault or in an answer, is never taken for a removal.
 
