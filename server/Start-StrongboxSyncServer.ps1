@@ -1,174 +1,85 @@
 #Requires -Version 7.0
+#Requires -Modules @{ ModuleName = 'Pode'; RequiredVersion = '2.14.1' }
 <#
 .SYNOPSIS
-    Reference BYOC sync server - zero-knowledge storage for opt-in Strongbox secret sync.
+    The server of sync protocol 2, on 127.0.0.1 only. docs/SYNC-API.md is its contract.
 .DESCRIPTION
-    Stores only ciphertext plus non-secret metadata; the encryption key never leaves a client.
-    Meant to be reachable off-LAN, unlike the local web UI - every request past POST /devices
-    carries a per-device bearer token, and TLS is a real deployment requirement documented in
-    docs/SYNC-API.md, not optional cosmetic HTTPS.
-
-    Port/cert/token values are baked into the server scriptblock as literal string values (via
-    ExpandString) rather than captured through $using:/-ArgumentList, since Pode invokes route
-    and middleware scriptblocks through its own internal mechanism that does not support
-    PowerShell's $using: scoping - same constraint as ui/Start-StrongboxUi.ps1. The storage and
-    device-token helpers live in the StrongboxSync module instead, and are imported (not
-    dot-sourced) before Start-PodeServer runs - Pode's runspace pool only inherits commands from
-    imported modules and functions declared directly in the server scriptblock's own text, not
-    from files dot-sourced at setup time.
+    Reads the admin token as one line from stdin and keeps only its hash, in memory. It answers until its
+    process ends. Its database is strongbox-sync-2.db and its log sync-server.log, both in the data folder.
+.PARAMETER RoomBytes
+    How many bytes of envelopes one device can store.
+.PARAMETER RoomItems
+    How many new items one device can store.
+.PARAMETER LogBytes
+    The most that the log grows to. Its newest part is kept.
+.PARAMETER ClockFile
+    For tests: a file that holds the time, such as 2030-01-05T09:30:00Z.
+.PARAMETER GateBounds
+    For tests: other values for the public fields of the gate, by their names in Gate.cs.
 #>
 param(
-    [int] $Port = $(if ($env:STRONGBOX_SYNC_PORT) { [int]$env:STRONGBOX_SYNC_PORT } else { 8080 }),
-    [string] $DataDir = $(if ($env:STRONGBOX_SYNC_DATA_DIR) { $env:STRONGBOX_SYNC_DATA_DIR } else { '/data' }),
-    [string] $CertificateFile = $env:STRONGBOX_SYNC_CERT_FILE,
-    [string] $CertificatePassword = $env:STRONGBOX_SYNC_CERT_PASSWORD
+    [Parameter(Mandatory)][ValidateRange(1, 65535)][int] $Port,
+    [Parameter(Mandatory)][string] $DataFolder,
+    [ValidateRange(0, [long]::MaxValue)][long] $RoomBytes = 100000000,
+    [ValidateRange(0, [long]::MaxValue)][long] $RoomItems = 1000,
+    [ValidateRange(1000, [long]::MaxValue)][long] $LogBytes = 20000000,
+    [string] $ClockFile,
+    [hashtable] $GateBounds = @{}
 )
 $ErrorActionPreference = 'Stop'
 
-Import-Module Pode -ErrorAction Stop
-Import-Module (Join-Path $PSScriptRoot 'StrongboxSync.psm1') -ErrorAction Stop
+$adminToken = [Console]::In.ReadLine()
+if ([string]::IsNullOrWhiteSpace($adminToken)) { throw 'The admin token has to come on stdin, as one line.' }
 
-New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
-$dbPath = Join-Path $DataDir 'strongbox-sync.db'
-$bootstrapTokenPath = Join-Path $DataDir 'admin-bootstrap-token'
+Import-Module Pode -RequiredVersion 2.14.1
+Import-Module (Join-Path $PSScriptRoot 'StrongboxSync.psm1') -DisableNameChecking
+Add-Type -Path (Join-Path $PSScriptRoot 'Gate.cs') -ReferencedAssemblies @(
+    [Pode.Protocols.Http.PodeHttpListener].Assembly.Location
+    'System.Net.Sockets', 'System.Net.Primitives', 'System.Text.Json', 'System.Collections', 'System.Linq', 'System.Memory', 'System.Runtime', 'System.Threading'
+    'System.Private.Uri', 'Microsoft.Win32.Primitives', 'System.ComponentModel.Primitives', 'System.Collections.NonGeneric', 'System.Runtime.Extensions', 'System.Text.Encoding.Extensions'
+) -CompilerOptions '-nowarn:CS1701'
 
-Initialize-StrongboxSyncDatabase -DbPath $dbPath
-$bootstrapToken = Get-StrongboxSyncBootstrapToken -Path $bootstrapTokenPath
-
-Write-Host ""
-Write-Host "Strongbox sync server starting on port $Port" -ForegroundColor Cyan
-Write-Host "Admin bootstrap token (needed once per device registration; also saved to $bootstrapTokenPath):" -ForegroundColor Yellow
-Write-Host $bootstrapToken -ForegroundColor Yellow
-Write-Host ""
-
-$endpointLine = if ($CertificateFile) {
-    "Add-PodeEndpoint -Address 0.0.0.0 -Port __PORT__ -Protocol Https -Certificate '__CERT_FILE__' -CertificatePassword '__CERT_PASSWORD__'"
-} else {
-    "Add-PodeEndpoint -Address 0.0.0.0 -Port __PORT__ -Protocol Http"
+$DataFolder = $PSCmdlet.GetUnresolvedProviderPathFromPSPath($DataFolder)
+if (-not [System.IO.Directory]::Exists($DataFolder)) {
+    if ($IsWindows) { [System.IO.Directory]::CreateDirectory($DataFolder) | Out-Null }
+    else { [System.IO.Directory]::CreateDirectory($DataFolder, [System.IO.UnixFileMode]'UserRead, UserWrite, UserExecute') | Out-Null }
 }
-
-$serverScriptText = @'
-__ENDPOINT_LINE__
-
-Add-PodeMiddleware -Name 'SecurityHeaders' -ScriptBlock {
-    Add-PodeHeader -Name 'X-Content-Type-Options' -Value 'nosniff'
-    return $true
+$settings = @{
+    DbPath         = Join-Path $DataFolder 'strongbox-sync-2.db'
+    RoomBytes      = $RoomBytes
+    RoomItems      = $RoomItems
+    ClockFile      = $ClockFile ? $PSCmdlet.GetUnresolvedProviderPathFromPSPath($ClockFile) : $null
+    AdminTokenHash = Get-StrongboxSyncTokenHashHex $adminToken
+    Log            = [Strongbox.Sync.Log]::new((Join-Path $DataFolder 'sync-server.log'), $LogBytes)
 }
+$adminToken = $null
+Initialize-StrongboxSyncStore -DbPath $settings.DbPath
 
-Add-PodeRoute -Method Post -Path '/devices' -ScriptBlock {
-    $auth = [string]$WebEvent.Request.Headers['Authorization']
-    $expected = 'Bearer __BOOTSTRAP_TOKEN__'
-    # Constant-time comparison, same idiom as the local UI's bearer-token check - this token
-    # crosses a real network, unlike the loopback-only UI token, so it's worth doing properly.
-    $authBytes = [System.Text.Encoding]::UTF8.GetBytes($auth)
-    $expectedBytes = [System.Text.Encoding]::UTF8.GetBytes($expected)
-    $authMatches = ($authBytes.Length -eq $expectedBytes.Length) -and
-        [System.Security.Cryptography.CryptographicOperations]::FixedTimeEquals($authBytes, $expectedBytes)
-    if (-not $authMatches) {
-        Set-PodeResponseStatus -Code 401
-        Write-PodeJsonResponse -Value @{ error = 'unauthorized' }
-        return
-    }
-    $deviceName = $WebEvent.Data.deviceName
-    if (-not $deviceName) {
-        Set-PodeResponseStatus -Code 400
-        Write-PodeJsonResponse -Value @{ error = 'deviceName is required' }
-        return
-    }
-    $device = New-StrongboxSyncDevice -DbPath '__DB_PATH__' -DeviceName $deviceName
-    Write-PodeJsonResponse -Value @{ deviceId = $device.deviceId; token = $device.token }
-}
+try { $gate = [Strongbox.Sync.Gate]::new($Port, $settings.Log) }
+catch [System.Net.Sockets.SocketException] { throw "Port $Port of 127.0.0.1 cannot be used: $($_.Exception.InnerException.SocketErrorCode)." }
+foreach ($name in $GateBounds.Keys) { $gate.$name = $GateBounds[$name] }
 
-Add-PodeRoute -Method Get -Path '/secrets' -ScriptBlock {
-    if (-not (Assert-StrongboxSyncDeviceAuth -DbPath '__DB_PATH__')) { return }
-    Add-PodeHeader -Name 'Cache-Control' -Value 'no-store'
-    Write-PodeJsonResponse -Value @(Get-BlobMetadataList -DbPath '__DB_PATH__')
-}
+# Pode needs a port of its own to start. The gate closes it before it lets a request in.
+$finder = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+$finder.Start()
+$podePort = $finder.LocalEndpoint.Port
+$finder.Stop()
 
-Add-PodeRoute -Method Get -Path '/secrets/:name' -ScriptBlock {
-    if (-not (Assert-StrongboxSyncDeviceAuth -DbPath '__DB_PATH__')) { return }
-    $name = $WebEvent.Parameters['name']
-    $q = Get-StrongboxSyncQueryScope
-    $blob = Get-Blob -DbPath '__DB_PATH__' -Name $name -Scope $q.Scope -Project $q.Project
-    if (-not $blob) {
-        Set-PodeResponseStatus -Code 404
-        Write-PodeJsonResponse -Value @{ error = 'not found' }
-        return
-    }
-    Write-PodeJsonResponse -Value $blob
-}
-
-Add-PodeRoute -Method Post -Path '/secrets/:name' -ScriptBlock {
-    $device = Assert-StrongboxSyncDeviceAuth -DbPath '__DB_PATH__'
-    if (-not $device) { return }
-    $name = $WebEvent.Parameters['name']
-    $body = $WebEvent.Data
-    foreach ($field in 'scope', 'expectedVersion', 'salt', 'nonce', 'tag', 'ciphertext') {
-        if ($null -eq $body.$field) {
-            Set-PodeResponseStatus -Code 400
-            Write-PodeJsonResponse -Value @{ error = "$field is required" }
-            return
+$threads = 2
+try {
+    # Pode finds commands of imported modules in its runspaces, and none that this script defines.
+    Start-PodeServer -Threads $threads -Daemon -IgnoreServerConfig -ScriptBlock {
+        Add-PodeEndpoint -Address 127.0.0.1 -Port $podePort -Protocol Http
+        Set-PodeState -Name 'StrongboxSync' -Value $settings | Out-Null
+        foreach ($add in Get-Command -Module StrongboxSync -Name 'Add-Strongbox*Route' -CommandType Function) { & $add }
+        Register-PodeEvent -Type Running -Name 'OpenGate' -ArgumentList $gate, $Port, $threads -ScriptBlock {
+            param($Gate, $Port, $Threads)
+            # Pode logs an error of an event and goes on, but a server with its gate closed is of no use.
+            try { $Gate.Open((& (Get-Module Pode) { $PodeContext.Server.Http.Listener }), $Threads) }
+            catch { [Console]::Error.WriteLine('The gate does not open.'); [Environment]::Exit(1) }
+            [Console]::WriteLine("The sync server answers on 127.0.0.1:$Port.")
         }
     }
-    if ($body.scope -notin 'global', 'project') {
-        Set-PodeResponseStatus -Code 400
-        Write-PodeJsonResponse -Value @{ error = "scope must be 'global' or 'project'" }
-        return
-    }
-    if ($body.scope -eq 'project' -and -not $body.project) {
-        Set-PodeResponseStatus -Code 400
-        Write-PodeJsonResponse -Value @{ error = 'project is required when scope is project' }
-        return
-    }
-    $expectedVersion = 0
-    if (-not [int]::TryParse([string]$body.expectedVersion, [ref] $expectedVersion)) {
-        Set-PodeResponseStatus -Code 400
-        Write-PodeJsonResponse -Value @{ error = 'expectedVersion must be an integer' }
-        return
-    }
-    $project = if ($body.scope -eq 'project') { $body.project } else { '' }
-    $result = Put-Blob -DbPath '__DB_PATH__' -Name $name -Scope $body.scope -Project $project `
-        -ExpectedVersion $expectedVersion -DeviceId $device.deviceId `
-        -Salt $body.salt -Nonce $body.nonce -Tag $body.tag -Ciphertext $body.ciphertext
-    if ($result.conflict) {
-        Set-PodeResponseStatus -Code 409
-        Write-PodeJsonResponse -Value @{ error = 'version conflict, pull first'; version = $result.version }
-        return
-    }
-    Write-PodeJsonResponse -Value @{ name = $name; version = $result.version }
+} finally {
+    $gate.Dispose()
 }
-
-Add-PodeRoute -Method Delete -Path '/secrets/:name' -ScriptBlock {
-    if (-not (Assert-StrongboxSyncDeviceAuth -DbPath '__DB_PATH__')) { return }
-    $name = $WebEvent.Parameters['name']
-    $q = Get-StrongboxSyncQueryScope
-    $removed = Remove-Blob -DbPath '__DB_PATH__' -Name $name -Scope $q.Scope -Project $q.Project
-    if (-not $removed) {
-        Set-PodeResponseStatus -Code 404
-        Write-PodeJsonResponse -Value @{ error = 'not found' }
-        return
-    }
-    Write-PodeJsonResponse -Value @{ name = $name; ok = $true }
-}
-'@
-
-# Every substituted value below lands inside a single-quoted PowerShell string literal in the
-# script text - doubling any embedded single quote is that literal's own escape sequence, so an
-# operator-supplied cert path/password or a data-dir path containing a quote can't break out of
-# the literal and corrupt the generated script.
-function ConvertTo-PodeStringLiteralSafe {
-    param([string] $Value)
-    if ($null -eq $Value) { return '' }
-    $Value.Replace("'", "''")
-}
-
-$serverScriptText = $serverScriptText.
-    Replace('__ENDPOINT_LINE__', $endpointLine).
-    Replace('__PORT__', $Port).
-    Replace('__CERT_FILE__', (ConvertTo-PodeStringLiteralSafe $CertificateFile)).
-    Replace('__CERT_PASSWORD__', (ConvertTo-PodeStringLiteralSafe $CertificatePassword)).
-    Replace('__DB_PATH__', (ConvertTo-PodeStringLiteralSafe $dbPath)).
-    Replace('__BOOTSTRAP_TOKEN__', (ConvertTo-PodeStringLiteralSafe $bootstrapToken))
-
-$serverScript = [scriptblock]::Create($serverScriptText)
-Start-PodeServer -Threads 2 -ScriptBlock $serverScript

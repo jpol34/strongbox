@@ -28,7 +28,7 @@ The server listens on `127.0.0.1` only. Other devices reach it through a proxy t
 - **Admin token.** Whoever starts the server gives it on stdin. The server writes it nowhere. Only `POST /v2/first` accepts it, in the same header.
 - **Routes without a token.** `GET /v2/health`, `POST /v2/join`, `GET /v2/join/:id` and `PUT /v2/list` need none and ignore one that is sent. All others but `POST /v2/first` need the token of a member. A missing token, a wrong one and that of a removed device give the same 401.
 - **Stopped devices.** The token of a stopped member works for `GET /v2/list` only. Every other route that needs a token answers it with 403 `stopped`.
-- **Failed sign-ins.** An answer 401 counts as a failure of the sender's address, which is the header `CF-Connecting-IP` when present and else the address of the connection. After 10 failures within 10 minutes, the server gives 429 in place of 401 to that address until 10 minutes have passed since the first of them. The token, or the owner's signature on a list, is checked first, and what is valid passes whatever the count says. A 429 is not counted. The server keeps the counts of 1,000 addresses. For one more it drops the one whose first failure is the oldest.
+- **Failed sign-ins.** An answer 401 counts as a failure of the sender's address, which is the header `CF-Connecting-IP` when present and else the address of the connection. An IPv6 address counts by its first 64 bits, because one host usually has all that begin with them. After 10 failures within 10 minutes, the server gives 429 in place of 401 to that address until 10 minutes have passed since the first of them. The token, or the owner's signature on a list, is checked first, and what is valid passes whatever the count says. A 429 is not counted. The server keeps the counts of 1,000 addresses. For one more it drops the one whose first failure is the oldest.
 - **Body size.** The server reads a body up to its limit and refuses a longer one: 65,536 bytes for `POST /v2/invites`, `POST /v2/join` and `PUT /v2/devices/:id/health`, and 1 MB (1,048,576 bytes) for all others.
 - **Size of an envelope.** The size of a content is the number of bytes of its normal form, with name and project in the spelling as saved, and 80 for its two times, whatever they hold. Each `"` and `\` of its texts counts as 2 and each control character (U+0000 to U+001F) as 6. The size is at most 64,000. The `ciphertext` of an item or a kept content has at most 72,000 bytes, which holds such a content with its `settles`, and that of a conflict envelope at most 750,000. The server refuses more with 413.
 - **Room of a device.** For each device ID the server stores at most 100,000,000 bytes of envelopes and at most 1,000 new items, which are envelopes stored with `expectedRevision` 0. It counts every envelope that came with the token of that ID and is still stored, as JSON text. Beyond either number it answers 507 and stores nothing of the request. A pick stores what only an open conflict envelope holds in the room of the device on which it is made. Lists, stops, invites and health reports need no room.
@@ -54,10 +54,10 @@ An error answer is `{ "error": "<word>" }` and holds no other detail, but for th
 | 413 | `too-large` | The body or an envelope is above its limit |
 | 429 | `too-many-failures` | As 401, after too many failures from this address |
 | 500 | `server-error` | The request failed. Nothing of it was stored |
-| 503 | `busy` | The database stayed busy for 5 seconds. Nothing was stored |
+| 503 | `busy` | The database stayed busy for 5 seconds, or the server holds as many requests as it can, see "Limits". Nothing was stored |
 | 507 | `no-room` | The device has used up its room. Nothing was stored |
 
-Checks run in the order 409 of `POST /v2/first`, 401 or 429, 403 `stopped`, 413, 400, 403 `forbidden`, 404, 409, 507. Two routes differ. `PUT /v2/list` needs no token and has its own order, which stands there. `POST /v2/first` answers a wrong signature with 400, because its sign-in is the admin token and the server knows no owner key yet.
+Checks run in the order 409 of `POST /v2/first`, 401 or 429, 403 `stopped`, 413, 400, 403 `forbidden`, 404, 409, 507. Before all of them come 400 for what is no HTTP request, and 503 when the server holds as many requests as it can. Two routes differ. `PUT /v2/list` needs no token and has its own order, which stands there. `POST /v2/first` answers a wrong signature with 400, because its sign-in is the admin token and the server knows no owner key yet.
 
 A client tries 5xx, but not 507, again twice with growing pauses. No answer at all leaves open whether the request was stored, see "Lost answers".
 
@@ -487,7 +487,7 @@ Tells that the server runs, and nothing else. No request body.
 
 Answer 200: `{ "ok": true }`
 
-Statuses: 200, 500.
+Statuses: 200, 500, 503.
 
 ### `POST /v2/first`
 
@@ -884,5 +884,7 @@ Bounds:
 
 - A vault has at most ten members. Each time the owner key is typed, a list and its vault key are added for good. After the number of lists under "Making a list" none can be made that adds a device or changes nothing. Removals still fit, also one that brings in some 30 lists which the server had lost. From 900,000 bytes on, computed in the same way, a device that makes a list says how many bytes are left. The way out is a new vault.
 - When the disk of the server is full, everything that stores gives 500, a list too. Members can fill 100 MB for each ID there ever was, so the server needs a disk with more.
-- Whoever can reach the server can slow it down with requests, valid or not. The machine of the server reaches it without the proxy, so a list can be made there.
+- The server serves 800 connections at once, 20 of them for one address, and holds 64 MB of bodies, 12 MB of them for one address. The address is that of failed sign-ins. Beyond the 800, a connection waits, and when some hundred wait, one more gets none. Beyond the others, the answer is 503, and the body is not kept.
+- A head has 30 seconds to arrive, a body 120 seconds, and an answer 120 seconds to be read, with at most 30 seconds between two parts. After that the server closes the connection. It drops a request whose client closed the connection, or its own side of it, before a route began to work on it.
+- Whoever can reach the server can slow it down with requests, valid or not. It takes 40 addresses to use up its connections and 6 to use up its room for bodies, and devices wait or get 503 as long as that goes on. The 40 are for connections that stay. A connection that gets 503 because its address has its share can still last 2 seconds, so one address that opens hundreds each second can use them up too. An IPv6 address counts by its first 64 bits, and one home can have that many of them. The machine of the server reaches it without the proxy, so a list can be made there.
 - `CF-Connecting-IP` is believed as it comes, because only the proxy and programs on the same machine can reach the server. Such a program can get around the count of failed sign-ins.

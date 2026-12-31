@@ -40,4 +40,4 @@ EXPOSE 8080
 
 USER strongbox:strongbox
 
-ENTRYPOINT ["pwsh", "-NoProfile", "-File", "/app/server/Start-StrongboxSyncServer.ps1"]
+ENTRYPOINT ["pwsh", "-NoProfile", "-File", "/app/server/Start-StrongboxSyncServer1.ps1"]

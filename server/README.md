@@ -35,7 +35,8 @@ noted for the local UI - this script is the practical minimum instead of full un
 
 ## Layout
 
-- `Start-StrongboxSyncServer.ps1` - entry point (also the Dockerfile's `ENTRYPOINT`)
+- `Start-StrongboxSyncServer.ps1` - entry point of sync protocol 2 (`../docs/SYNC-API.md`), with `Gate.cs`
+- `Start-StrongboxSyncServer1.ps1` - entry point of the first protocol (also the Dockerfile's `ENTRYPOINT`)
 - `StrongboxSync.psm1` - imports everything under `Private/` as a real module, so its commands are
   visible inside Pode's route scriptblocks (Pode's runspace pool only inherits commands from
   imported modules and functions declared in the server scriptblock's own text, not from files
